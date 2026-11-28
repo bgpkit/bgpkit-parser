@@ -169,8 +169,10 @@ pub const RTR_END_OF_DATA_V1_LEN: u32 = 24;
 /// Cache Reset PDU length
 pub const RTR_CACHE_RESET_LEN: u32 = 8;
 
-/// Router Key PDU minimum length (header(8) + flags(1) + zero(1) + SKI(20) + ASN(4) = 34)
-pub const RTR_ROUTER_KEY_MIN_LEN: u32 = 34;
+/// Router Key PDU fixed layout length (RFC 8210 §5.10):
+/// header(8) + SKI(20) + ASN(4) = 32, with `flags` in header byte 2 and
+/// `zero` in header byte 3 (followed by the Subject Public Key Info).
+pub const RTR_ROUTER_KEY_MIN_LEN: u32 = 32;
 
 /// Practical maximum length of an RTR PDU other than Error Report.
 ///
@@ -384,19 +386,12 @@ pub fn parse_rtr_pdu(input: &[u8]) -> Result<(RtrPdu, usize), RtrError> {
                 });
             }
 
-            let flags = input[8];
-            // input[9] is zero
+            let flags = input[2];
+            // input[3] is the reserved zero byte in the header (left unvalidated)
             let mut ski = [0u8; 20];
-            ski.copy_from_slice(&input[10..30]);
-            let asn = u32::from_be_bytes([input[30], input[31], input[32], input[33]]);
-
-            // SPKI is the rest of the PDU (34 bytes of header + fixed fields already parsed)
-            let spki_len = (length as usize) - 34;
-            let spki = if spki_len > 0 {
-                input[34..34 + spki_len].to_vec()
-            } else {
-                Vec::new()
-            };
+            ski.copy_from_slice(&input[8..28]);
+            let asn = u32::from_be_bytes([input[28], input[29], input[30], input[31]]);
+            let spki = input[32..length_usize].to_vec();
 
             RtrPdu::RouterKey(RtrRouterKey {
                 version,
@@ -713,10 +708,9 @@ impl RtrEncode for RtrRouterKey {
         let mut buf = Vec::with_capacity(length as usize);
         buf.push(self.version.to_u8());
         buf.push(RtrPduType::RouterKey.to_u8());
-        buf.extend_from_slice(&[0, 0]); // zero (session_id field is zero for Router Key)
-        buf.extend_from_slice(&length.to_be_bytes());
         buf.push(self.flags);
-        buf.push(0); // zero
+        buf.push(0); // reserved zero byte
+        buf.extend_from_slice(&length.to_be_bytes());
         buf.extend_from_slice(&self.subject_key_identifier);
         buf.extend_from_slice(&self.asn.to_u32().to_be_bytes());
         buf.extend_from_slice(&self.subject_public_key_info);
@@ -1002,6 +996,62 @@ mod tests {
         assert!(matches!(pdu, RtrPdu::CacheReset(_)));
     }
 
+    // Golden Router Key PDU serialized with `rpki` 0.18.6 (`rtr::pdu::RouterKey`, NLnetLabs):
+    // version = 1, flags = 1, SKI = 01..=14, ASN = 64496, plus 49 DER-shaped SPKI test bytes
+    // (32 fixed + 49 SPKI = 81 bytes).
+    const GOLDEN_ROUTER_KEY_SKI: [u8; 20] = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14,
+    ];
+
+    const GOLDEN_ROUTER_KEY_SPKI: [u8; 49] = [
+        0x30, 0x2a, 0x30, 0x07, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1e, 0x30, 0x1f, 0x03, 0x21,
+        0x00, 0x0f, 0xe1, 0x2d, 0xc4, 0x7a, 0x8b, 0x06, 0x3f, 0x94, 0x1c, 0xd5, 0x22, 0x81, 0x37,
+        0xab, 0x4e, 0x09, 0x6c, 0xf8, 0x13, 0x52, 0xb7, 0x90, 0x24, 0x8a, 0x6d, 0xe5, 0x71, 0x03,
+        0x9f, 0x48, 0xcb, 0x20,
+    ];
+
+    const GOLDEN_ROUTER_KEY_PDU: [u8; 81] = [
+        0x01, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x51, // header: v1, type=9, flags=1, zero=0, len=81
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, // SKI (20 bytes)
+        0x00, 0x00, 0xfb, 0xf0, // ASN = 64496
+        0x30, 0x2a, 0x30, 0x07, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1e, 0x30, 0x1f, 0x03, 0x21,
+        0x00, 0x0f, 0xe1, 0x2d, 0xc4, 0x7a, 0x8b, 0x06, 0x3f, 0x94, 0x1c, 0xd5, 0x22, 0x81, 0x37,
+        0xab, 0x4e, 0x09, 0x6c, 0xf8, 0x13, 0x52, 0xb7, 0x90, 0x24, 0x8a, 0x6d, 0xe5, 0x71, 0x03,
+        0x9f, 0x48, 0xcb, 0x20, // SPKI (49 bytes)
+    ];
+
+    #[test]
+    fn test_router_key_golden_parse() {
+        let (pdu, consumed) = parse_rtr_pdu(&GOLDEN_ROUTER_KEY_PDU).unwrap();
+        assert_eq!(consumed, 81);
+        match pdu {
+            RtrPdu::RouterKey(k) => {
+                assert_eq!(k.version, RtrProtocolVersion::V1);
+                assert_eq!(k.flags, 1);
+                assert!(k.is_announcement());
+                assert_eq!(k.subject_key_identifier, GOLDEN_ROUTER_KEY_SKI);
+                assert_eq!(k.asn, Asn::from(64496u32));
+                assert_eq!(k.subject_public_key_info, GOLDEN_ROUTER_KEY_SPKI);
+            }
+            _ => panic!("Expected RouterKey"),
+        }
+    }
+
+    #[test]
+    fn test_router_key_golden_encode() {
+        let key = RtrRouterKey {
+            version: RtrProtocolVersion::V1,
+            flags: 1,
+            subject_key_identifier: GOLDEN_ROUTER_KEY_SKI,
+            asn: Asn::from(64496u32),
+            subject_public_key_info: GOLDEN_ROUTER_KEY_SPKI.to_vec(),
+        };
+        assert_eq!(key.encode().as_slice(), &GOLDEN_ROUTER_KEY_PDU[..]);
+    }
+
     #[test]
     fn test_router_key_roundtrip() {
         let key = RtrRouterKey {
@@ -1014,9 +1064,10 @@ mod tests {
             subject_public_key_info: vec![0xAB, 0xCD, 0xEF],
         };
         let bytes = key.encode();
-        assert_eq!(bytes.len(), 37); // 34 min + 3 SPKI
+        assert_eq!(bytes.len(), 35); // 32 fixed + 3 SPKI
 
-        let (pdu, _) = parse_rtr_pdu(&bytes).unwrap();
+        let (pdu, consumed) = parse_rtr_pdu(&bytes).unwrap();
+        assert_eq!(consumed, 35);
         match pdu {
             RtrPdu::RouterKey(k) => {
                 assert!(k.is_announcement());
@@ -1031,20 +1082,35 @@ mod tests {
 
     #[test]
     fn test_router_key_in_v0_error() {
-        // Manually construct a Router Key PDU with v0 version
+        // Manually construct a Router Key PDU with v0 version using the RFC 8210 layout
         let mut bytes = vec![
             0, // version 0
             9, // type 9 (Router Key)
-            0, 0, // zero
-            0, 0, 0, 34, // length = 34 (minimum)
-            1,  // flags
-            0,  // zero
+            1, // flags (header byte 2)
+            0, // reserved zero (header byte 3)
+            0, 0, 0, 33, // length = 33 (32 fixed + 1 SPKI)
         ];
         bytes.extend_from_slice(&[0u8; 20]); // SKI
         bytes.extend_from_slice(&[0, 0, 0, 1]); // ASN
+        bytes.push(0x30); // non-empty SPKI
 
         let result = parse_rtr_pdu(&bytes);
         assert!(matches!(result, Err(RtrError::RouterKeyInV0)));
+
+        // Version check precedes the empty-SPKI and minimum-length checks
+        let mut v0_min = vec![
+            0, // version 0
+            9, // type 9 (Router Key)
+            1, // flags
+            0, // reserved zero
+            0, 0, 0, 32, // length = 32 (empty SPKI)
+        ];
+        v0_min.extend_from_slice(&[0u8; 20]);
+        v0_min.extend_from_slice(&[0, 0, 0, 1]);
+        assert!(matches!(
+            parse_rtr_pdu(&v0_min),
+            Err(RtrError::RouterKeyInV0)
+        ));
     }
 
     #[test]
@@ -1416,23 +1482,109 @@ mod tests {
 
     #[test]
     fn test_parse_router_key_empty_spki() {
-        // Router Key with no SPKI (minimum length)
+        // A Router Key PDU that ends right after the ASN carries no SPKI. The parser keeps the
+        // empty vector; whether to reject such a PDU is the caller's decision.
         let mut bytes = vec![
-            1, // version
+            1, // version 1
             9, // type (Router Key)
-            0, 0, // zero
-            0, 0, 0, 34, // length = 34 (minimum)
-            1,  // flags
-            0,  // zero
+            1, // flags
+            0, // reserved zero
+            0, 0, 0, 32, // length = 32 (header + SKI + ASN, no SPKI)
         ];
         bytes.extend_from_slice(&[0u8; 20]); // SKI
         bytes.extend_from_slice(&[0, 0, 0, 1]); // ASN = 1
 
         let (pdu, consumed) = parse_rtr_pdu(&bytes).unwrap();
-        assert_eq!(consumed, 34);
+        assert_eq!(consumed, 32);
         match pdu {
             RtrPdu::RouterKey(k) => {
                 assert!(k.subject_public_key_info.is_empty());
+            }
+            _ => panic!("Expected RouterKey"),
+        }
+    }
+
+    #[test]
+    fn test_parse_router_key_short_pdu() {
+        // Router Key with length 31 (< RTR_ROUTER_KEY_MIN_LEN = 32)
+        let mut bytes = vec![
+            1, // version 1
+            9, // type (Router Key)
+            1, // flags
+            0, // reserved zero
+            0, 0, 0, 31, // length = 31
+        ];
+        bytes.extend_from_slice(&[0u8; 23]); // 8 + 23 = 31 bytes available
+
+        let result = parse_rtr_pdu(&bytes);
+        assert!(matches!(
+            result,
+            Err(RtrError::InvalidLength {
+                expected: 32,
+                actual: 31,
+                pdu_type: 9,
+            })
+        ));
+    }
+
+    #[test]
+    fn test_parse_router_key_withdrawal() {
+        // Withdrawal (flags = 0 in header byte 2) with SKI[0] = 0x01: the old parser read
+        // input[8] (SKI[0]) as flags and treated this as an announcement.
+        let mut bytes_nonzero_ski = vec![
+            1, // version 1
+            9, // type (Router Key)
+            0, // flags = 0 (withdrawal)
+            0, // reserved zero
+            0, 0, 0, 35, // length = 35 (32 fixed + 3 SPKI)
+        ];
+        bytes_nonzero_ski.extend_from_slice(&GOLDEN_ROUTER_KEY_SKI); // starts with 0x01
+        bytes_nonzero_ski.extend_from_slice(&64496u32.to_be_bytes());
+        bytes_nonzero_ski.extend_from_slice(&[0x30, 0x01, 0x00]);
+
+        let (pdu, consumed) = parse_rtr_pdu(&bytes_nonzero_ski).unwrap();
+        assert_eq!(consumed, 35);
+        match pdu {
+            RtrPdu::RouterKey(k) => {
+                assert_eq!(k.flags, 0);
+                assert!(k.is_withdrawal());
+                assert!(!k.is_announcement());
+                assert_eq!(k.subject_key_identifier, GOLDEN_ROUTER_KEY_SKI);
+            }
+            _ => panic!("Expected RouterKey"),
+        }
+
+        // Withdrawal (flags = 0) with SKI[0] = 0x00 also parses as a withdrawal, while an
+        // announcement (flags = 1) with SKI[0] = 0x00 parses as an announcement.
+        let mut ski_zero_first = GOLDEN_ROUTER_KEY_SKI;
+        ski_zero_first[0] = 0x00;
+
+        let mut bytes_zero_ski_withdrawal = vec![1, 9, 0, 0, 0, 0, 0, 35];
+        bytes_zero_ski_withdrawal.extend_from_slice(&ski_zero_first);
+        bytes_zero_ski_withdrawal.extend_from_slice(&64496u32.to_be_bytes());
+        bytes_zero_ski_withdrawal.extend_from_slice(&[0x30, 0x01, 0x00]);
+
+        let (pdu, _) = parse_rtr_pdu(&bytes_zero_ski_withdrawal).unwrap();
+        match pdu {
+            RtrPdu::RouterKey(k) => {
+                assert_eq!(k.flags, 0);
+                assert!(k.is_withdrawal());
+                assert_eq!(k.subject_key_identifier[0], 0);
+            }
+            _ => panic!("Expected RouterKey"),
+        }
+
+        let mut bytes_zero_ski_announcement = vec![1, 9, 1, 0, 0, 0, 0, 35];
+        bytes_zero_ski_announcement.extend_from_slice(&ski_zero_first);
+        bytes_zero_ski_announcement.extend_from_slice(&64496u32.to_be_bytes());
+        bytes_zero_ski_announcement.extend_from_slice(&[0x30, 0x01, 0x00]);
+
+        let (pdu, _) = parse_rtr_pdu(&bytes_zero_ski_announcement).unwrap();
+        match pdu {
+            RtrPdu::RouterKey(k) => {
+                assert_eq!(k.flags, 1);
+                assert!(k.is_announcement());
+                assert_eq!(k.subject_key_identifier[0], 0);
             }
             _ => panic!("Expected RouterKey"),
         }
