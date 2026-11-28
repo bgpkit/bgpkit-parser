@@ -25,6 +25,9 @@ pub struct ElemRef<'a> {
     elem_type: ElemType,
     /// The next hop an update's elements share, decoded once for the record.
     update_next_hop: Option<IpAddr>,
+    /// The attribute the block ended at, when its value ran past the end: reported once, the first
+    /// time this element needs its attributes.
+    truncated: Option<(u8, u16, u32)>,
     warned_truncation: Cell<bool>,
 }
 
@@ -58,6 +61,7 @@ impl<'a> ElemRef<'a> {
         originated_time: u32,
         flags: u8,
         attr_bytes: &'a [u8],
+        truncated: Option<(u8, u16, u32)>,
     ) -> Self {
         Self {
             attr_bytes,
@@ -71,6 +75,7 @@ impl<'a> ElemRef<'a> {
             flags,
             elem_type: ElemType::ANNOUNCE,
             update_next_hop: None,
+            truncated,
             warned_truncation: Cell::new(false),
         }
     }
@@ -97,6 +102,8 @@ impl<'a> ElemRef<'a> {
             flags: entry.flags | FLAG_UPDATE,
             elem_type: entry.elem_type,
             update_next_hop: next_hop,
+            // An update's elements share one attribute block, which the record-level walk reports.
+            truncated: None,
             warned_truncation: Cell::new(false),
         }
     }
@@ -132,6 +139,14 @@ impl<'a> ElemRef<'a> {
     #[inline]
     fn is_add_path(&self) -> bool {
         (self.flags & FLAG_ADD_PATH) != 0
+    }
+
+    /// Report the attribute this element's block ended at, once.
+    #[inline]
+    fn note_truncation(&self) {
+        if let Some((code, declared, available)) = self.truncated {
+            self.warn_truncated_attr_once(code, declared as usize, available as usize);
+        }
     }
 
     #[cold]
@@ -316,8 +331,9 @@ impl<'a> ElemRef<'a> {
     /// Returns a zero-allocation view over the entry's standard, extended, and large communities.
     #[inline]
     pub fn communities(&self) -> CommunitiesView<'a> {
+        self.note_truncation();
         CommunitiesView {
-            attr_bytes: self.usable_attr_prefix(),
+            attr_bytes: self.attr_bytes,
         }
     }
 
@@ -418,7 +434,8 @@ impl<'a> ElemRef<'a> {
     /// Materialise this entry as an owned [`BgpElem`], for the fields the borrowed accessors do
     /// not expose.
     pub fn to_bgp_elem(&self) -> BgpElem {
-        let bytes = self.usable_attr_prefix();
+        self.note_truncation();
+        let bytes = self.attr_bytes;
         let afi = self.afi();
         let safi = self.safi();
         let is_add_path = self.is_add_path();
@@ -810,30 +827,5 @@ impl<'a> ElemRef<'a> {
             }
         }
         found
-    }
-
-    #[inline]
-    fn usable_attr_prefix(&self) -> &'a [u8] {
-        let bytes = self.attr_bytes;
-        let mut pos = 0usize;
-        loop {
-            match step_attr(bytes, pos) {
-                AttrStep::End => break,
-                AttrStep::Truncated {
-                    code,
-                    declared,
-                    available,
-                } => {
-                    self.warn_truncated_attr_once(code, declared, available);
-                    break;
-                }
-                AttrStep::Attr {
-                    value_end: val_end, ..
-                } => {
-                    pos = val_end;
-                }
-            }
-        }
-        &bytes[..pos]
     }
 }

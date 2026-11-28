@@ -609,11 +609,8 @@ pub(super) fn bytes_as_be_u32_words(bytes: &[u8]) -> &[BeU32] {
 /// integers in network byte order (big-endian), and split plain, extended, and large communities
 /// across distinct TLV attributes. Consequently, a native `&[u32]` slice cannot borrow the wire
 /// bytes directly on little-endian hosts without copying. Instead, `CommunitiesView` borrows the
-/// attribute bytes directly and exposes zero-allocation 32-bit word accessors ([`words`](Self::words),
-/// alongside typed in-place adapters
-/// ([`as_plain`](Self::as_plain), [`as_extended`](Self::as_extended),
-/// [`as_ipv6_extended`](Self::as_ipv6_extended), [`as_large`](Self::as_large), and
-/// [`iter`](Self::iter)).
+/// attribute bytes directly and exposes a zero-allocation [`iter`](Self::iter) that decodes each
+/// community in place.
 #[derive(Clone, Copy, Debug)]
 pub struct CommunitiesView<'a> {
     pub(super) attr_bytes: &'a [u8],
@@ -624,54 +621,6 @@ impl<'a> CommunitiesView<'a> {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.iter().next().is_none()
-    }
-
-    /// Iterates over all raw 32-bit big-endian words across all valid community attributes in wire
-    /// order (`1` word per plain community, `2` per extended, `5` per IPv6 extended, `3` per
-    /// large).
-    #[inline]
-    pub fn words(&self) -> CommunityWordsIter<'a> {
-        CommunityWordsIter {
-            rest_attrs: self.attr_bytes,
-            cur_words: &[],
-        }
-    }
-
-    /// Iterates over standard RFC 1997 [`Community`] values (`COMMUNITIES`, type 8).
-    #[inline]
-    pub fn as_plain(&self) -> PlainCommunitiesIter<'a> {
-        PlainCommunitiesIter {
-            rest_attrs: self.attr_bytes,
-            cur_words: &[],
-        }
-    }
-
-    /// Iterates over RFC 4360 [`ExtendedCommunity`] values (`EXTENDED_COMMUNITIES`, type 16).
-    #[inline]
-    pub fn as_extended(&self) -> ExtendedCommunitiesIter<'a> {
-        ExtendedCommunitiesIter {
-            rest_attrs: self.attr_bytes,
-            cur_bytes: &[],
-        }
-    }
-
-    /// Iterates over RFC 5701 [`Ipv6AddrExtCommunity`] values
-    /// (`IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES`, type 25).
-    #[inline]
-    pub fn as_ipv6_extended(&self) -> Ipv6ExtendedCommunitiesIter<'a> {
-        Ipv6ExtendedCommunitiesIter {
-            rest_attrs: self.attr_bytes,
-            cur_bytes: &[],
-        }
-    }
-
-    /// Iterates over RFC 8092 [`LargeCommunity`] values (`LARGE_COMMUNITIES`, type 32).
-    #[inline]
-    pub fn as_large(&self) -> LargeCommunitiesIter<'a> {
-        LargeCommunitiesIter {
-            rest_attrs: self.attr_bytes,
-            cur_words: &[],
-        }
     }
 
     /// Iterates over all [`MetaCommunity`] values in wire attribute order, matching
@@ -722,6 +671,60 @@ pub(super) enum AttrStep {
         value_start: usize,
         value_end: usize,
     },
+}
+
+/// How far into an attribute block a decoder can read, and what stopped it.
+pub(super) enum AttrBlockScan {
+    /// The block is usable up to `usable_len`. `truncated` is set when the attribute at that offset
+    /// declares more bytes than the block holds: the owned walker keeps what it already read there.
+    Usable {
+        usable_len: usize,
+        truncated: Option<(u8, usize, usize)>,
+    },
+    /// A header cannot be read at all, so the offset of the next attribute is unknown and the owned
+    /// path fails the record.
+    Unreadable,
+}
+
+/// Read an attribute block once, reporting where a decoder has to stop and why.
+///
+/// This is the only walk that decides where a block ends: `attribute_block_walks` asks it whether the
+/// record survives, and an element takes its usable prefix from it, so the decode loop cannot
+/// disagree with the gate that let the element exist.
+pub(super) fn scan_attr_block(bytes: &[u8]) -> AttrBlockScan {
+    let mut pos = 0usize;
+    loop {
+        // Fewer than three octets left: no header fits, and the owned walker accepts what it read.
+        if pos + 3 > bytes.len() {
+            return AttrBlockScan::Usable {
+                usable_len: pos,
+                truncated: None,
+            };
+        }
+        // Three octets with the extended-length flag set cannot even name the header's length.
+        if bytes[pos] & AttrFlags::EXTENDED.bits() != 0 && pos + 4 > bytes.len() {
+            return AttrBlockScan::Unreadable;
+        }
+        match step_attr(bytes, pos) {
+            AttrStep::End => {
+                return AttrBlockScan::Usable {
+                    usable_len: pos,
+                    truncated: None,
+                }
+            }
+            AttrStep::Truncated {
+                code,
+                declared,
+                available,
+            } => {
+                return AttrBlockScan::Usable {
+                    usable_len: pos,
+                    truncated: Some((code, declared, available)),
+                }
+            }
+            AttrStep::Attr { value_end, .. } => pos = value_end,
+        }
+    }
 }
 
 /// The type code, the offset the value starts at, and the offset it ends at, for the attribute at
@@ -778,160 +781,6 @@ pub(super) fn step_attr(bytes: &[u8], pos: usize) -> AttrStep {
 pub(super) fn next_attr_tlv(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (code, header_len, value_end) = next_attr_bounds(bytes, 0)?;
     Some((code, &bytes[header_len..value_end], &bytes[value_end..]))
-}
-
-/// Iterator over all raw 32-bit community words across an element's community attributes.
-#[derive(Clone, Debug)]
-pub struct CommunityWordsIter<'a> {
-    rest_attrs: &'a [u8],
-    cur_words: &'a [BeU32],
-}
-
-impl Iterator for CommunityWordsIter<'_> {
-    type Item = u32;
-
-    #[inline]
-    fn next(&mut self) -> Option<u32> {
-        loop {
-            if let Some((first, rest)) = self.cur_words.split_first() {
-                self.cur_words = rest;
-                return Some(first.get());
-            }
-            let (code, val, next_rest) = next_attr_tlv(self.rest_attrs)?;
-            self.rest_attrs = next_rest;
-            let valid = match AttrType::from(code) {
-                AttrType::COMMUNITIES => val.len().is_multiple_of(4),
-                AttrType::EXTENDED_COMMUNITIES => val.len().is_multiple_of(8),
-                AttrType::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES => {
-                    val.len().is_multiple_of(20)
-                }
-                AttrType::LARGE_COMMUNITIES => val.len().is_multiple_of(12),
-                _ => false,
-            };
-            if valid {
-                self.cur_words = bytes_as_be_u32_words(val);
-            }
-        }
-    }
-}
-
-/// Iterator over standard [`Community`] values from [`CommunitiesView::as_plain`].
-#[derive(Clone, Debug)]
-pub struct PlainCommunitiesIter<'a> {
-    rest_attrs: &'a [u8],
-    cur_words: &'a [BeU32],
-}
-
-impl Iterator for PlainCommunitiesIter<'_> {
-    type Item = Community;
-
-    #[inline]
-    fn next(&mut self) -> Option<Community> {
-        loop {
-            if let Some((first, rest)) = self.cur_words.split_first() {
-                self.cur_words = rest;
-                return Some(crate::parser::bgp::attributes::decode_regular_community(
-                    first.get(),
-                ));
-            }
-            let (code, val, next_rest) = next_attr_tlv(self.rest_attrs)?;
-            self.rest_attrs = next_rest;
-            if code == u8::from(AttrType::COMMUNITIES) && val.len().is_multiple_of(4) {
-                self.cur_words = bytes_as_be_u32_words(val);
-            }
-        }
-    }
-}
-
-/// Iterator over [`ExtendedCommunity`] values from [`CommunitiesView::as_extended`].
-#[derive(Clone, Debug)]
-pub struct ExtendedCommunitiesIter<'a> {
-    rest_attrs: &'a [u8],
-    cur_bytes: &'a [u8],
-}
-
-impl Iterator for ExtendedCommunitiesIter<'_> {
-    type Item = ExtendedCommunity;
-
-    #[inline]
-    fn next(&mut self) -> Option<ExtendedCommunity> {
-        loop {
-            if self.cur_bytes.len() >= 8 {
-                let mut chunk = &self.cur_bytes[..8];
-                self.cur_bytes = &self.cur_bytes[8..];
-                return Some(
-                    crate::parser::bgp::attributes::parse_extended_community_one(&mut chunk)
-                        .unwrap_or(ExtendedCommunity::Raw([0u8; 8])),
-                );
-            }
-            let (code, val, next_rest) = next_attr_tlv(self.rest_attrs)?;
-            self.rest_attrs = next_rest;
-            if code == u8::from(AttrType::EXTENDED_COMMUNITIES) && val.len().is_multiple_of(8) {
-                self.cur_bytes = val;
-            }
-        }
-    }
-}
-
-/// Iterator over [`Ipv6AddrExtCommunity`] values from [`CommunitiesView::as_ipv6_extended`].
-#[derive(Clone, Debug)]
-pub struct Ipv6ExtendedCommunitiesIter<'a> {
-    rest_attrs: &'a [u8],
-    cur_bytes: &'a [u8],
-}
-
-impl Iterator for Ipv6ExtendedCommunitiesIter<'_> {
-    type Item = Ipv6AddrExtCommunity;
-
-    #[inline]
-    fn next(&mut self) -> Option<Ipv6AddrExtCommunity> {
-        loop {
-            if self.cur_bytes.len() >= 20 {
-                let mut chunk = &self.cur_bytes[..20];
-                self.cur_bytes = &self.cur_bytes[20..];
-                return crate::parser::bgp::attributes::parse_ipv6_extended_community_one(
-                    &mut chunk,
-                )
-                .ok();
-            }
-            let (code, val, next_rest) = next_attr_tlv(self.rest_attrs)?;
-            self.rest_attrs = next_rest;
-            if code == u8::from(AttrType::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES)
-                && val.len().is_multiple_of(20)
-            {
-                self.cur_bytes = val;
-            }
-        }
-    }
-}
-
-/// Iterator over [`LargeCommunity`] values from [`CommunitiesView::as_large`].
-#[derive(Clone, Debug)]
-pub struct LargeCommunitiesIter<'a> {
-    rest_attrs: &'a [u8],
-    cur_words: &'a [BeU32],
-}
-
-impl Iterator for LargeCommunitiesIter<'_> {
-    type Item = LargeCommunity;
-
-    #[inline]
-    fn next(&mut self) -> Option<LargeCommunity> {
-        loop {
-            if self.cur_words.len() >= 3 {
-                let ga = self.cur_words[0].get();
-                let d0 = self.cur_words[1].get();
-                let d1 = self.cur_words[2].get();
-                self.cur_words = &self.cur_words[3..];
-                return Some(LargeCommunity::new(ga, [d0, d1]));
-            }
-            let (code, val, next_rest) = next_attr_tlv(self.rest_attrs)?;
-            self.rest_attrs = next_rest;
-            if code == u8::from(AttrType::LARGE_COMMUNITIES) && val.len().is_multiple_of(12) {
-                self.cur_words = bytes_as_be_u32_words(val);
-            }
-        }
-    }
 }
 
 #[derive(Clone, Debug)]

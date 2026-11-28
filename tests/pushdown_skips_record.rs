@@ -125,4 +125,42 @@ fn a_skipped_record_is_never_parsed() {
     let expected = elems(fixture_stream(), &filters);
     assert!(!expected.is_empty(), "the filter should keep some elements");
     assert_eq!(after_skip, expected);
+
+    // The record path (`-r`) runs the same decision before it parses. A record the filter cannot
+    // decide must still be parsed, so its error stays visible; one the filter decides is dropped
+    // without parsing. Both run here because the logger is process-global.
+    let mut mixed = malformed_bgp4mp_record([192, 0, 2, 99]);
+    mixed.extend(fixture_stream());
+    let unfiltered_records = BgpkitParser::from_reader(Cursor::new(mixed.clone()))
+        .into_record_iter()
+        .count();
+    assert!(
+        malformed_record_was_reported(),
+        "an unfiltered record run parses the malformed record and reports it"
+    );
+
+    install_logger();
+    let filtered_records = BgpkitParser::from_reader(Cursor::new(mixed.clone()))
+        .add_filters(&[Filter::OriginAsn(15169)])
+        .into_record_iter()
+        .count();
+    assert!(
+        malformed_record_was_reported(),
+        "a record the origin filter cannot decide must still be parsed and reported"
+    );
+    assert!(
+        filtered_records > 0 && filtered_records <= unfiltered_records,
+        "the record path yields records, and no more than the unfiltered run"
+    );
+
+    install_logger();
+    let by_peer_records = BgpkitParser::from_reader(Cursor::new(mixed))
+        .add_filters(&[Filter::PeerIp("192.0.2.1".parse().expect("peer ip"))])
+        .into_record_iter()
+        .count();
+    assert!(
+        !malformed_record_was_reported(),
+        "a record the peer filter rejects must not be parsed"
+    );
+    assert!(by_peer_records <= unfiltered_records);
 }

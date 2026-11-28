@@ -40,26 +40,10 @@ pub(super) fn parse_peer_index_vec(data: &[u8]) -> Result<Vec<Peer>, ParserError
 /// the next attribute begins: three octets left with the extended-length flag set is that case. A
 /// body that runs past the end is different — the owned path keeps the attributes it already read
 /// and records a finding — so that ends the walk instead of failing it.
-pub(super) fn attribute_block_walks(mut attrs: &[u8]) -> bool {
-    loop {
-        // The owned walker stops when fewer than three octets remain and accepts what it has, so a
-        // trailing fragment is not a defect; only an unreadable header is.
-        if attrs.len() < 3 {
-            return true;
-        }
-        let (header_len, body_len) = if attrs[0] & 0x10 != 0 {
-            if attrs.len() < 4 {
-                return false;
-            }
-            (4usize, u16::from_be_bytes([attrs[2], attrs[3]]) as usize)
-        } else {
-            (3usize, attrs[2] as usize)
-        };
-        match attrs.get(header_len + body_len..) {
-            Some(rest) => attrs = rest,
-            None => return true,
-        }
-    }
+pub(super) fn attribute_block_walks(attrs: &[u8]) -> bool {
+    // One scan answers both questions: an unreadable header fails the record, and a value that runs
+    // past the block ends the usable prefix instead.
+    matches!(scan_attr_block(attrs), AttrBlockScan::Usable { .. })
 }
 
 /// Append the prefixes of one NLRI section, using the same parser the owned path uses.

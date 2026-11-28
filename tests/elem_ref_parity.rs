@@ -10,51 +10,11 @@ use bgpkit_parser::models::{
     Origin, Peer, PeerIndexTable, RibAfiEntries, RibEntry, RouteDistinguisher, TableDumpMessage,
     TableDumpV2Message, TableDumpV2Type, TwoOctetAsExtCommunity,
 };
-use bgpkit_parser::{BgpkitParser, CommunitiesView, ElemRef};
+use bgpkit_parser::{BgpkitParser, ElemRef};
 use bytes::{BufMut, BytesMut};
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum CommunityKind {
-    Plain,
-    Extended,
-    Ipv6Extended,
-    Large,
-}
-
-fn tagged_communities_from_elem(elem: &BgpElem) -> Vec<(CommunityKind, MetaCommunity)> {
-    elem.communities
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .copied()
-        .map(|mc| {
-            let kind = match mc {
-                MetaCommunity::Plain(_) => CommunityKind::Plain,
-                MetaCommunity::Extended(_) => CommunityKind::Extended,
-                MetaCommunity::Ipv6Extended(_) => CommunityKind::Ipv6Extended,
-                MetaCommunity::Large(_) => CommunityKind::Large,
-            };
-            (kind, mc)
-        })
-        .collect()
-}
-
-fn tagged_communities_from_view(view: CommunitiesView<'_>) -> Vec<(CommunityKind, MetaCommunity)> {
-    view.iter()
-        .map(|mc| {
-            let kind = match mc {
-                MetaCommunity::Plain(_) => CommunityKind::Plain,
-                MetaCommunity::Extended(_) => CommunityKind::Extended,
-                MetaCommunity::Ipv6Extended(_) => CommunityKind::Ipv6Extended,
-                MetaCommunity::Large(_) => CommunityKind::Large,
-            };
-            (kind, mc)
-        })
-        .collect()
-}
 
 fn flattened_as_path(elem: &BgpElem) -> Vec<Asn> {
     elem.as_path
@@ -117,49 +77,67 @@ fn assert_elem_parity(index: usize, elem: &BgpElem, view: &ElemRef<'_>) {
         "elem #{index}: origin_asns len mismatch"
     );
 
-    // Communities: (kind, value) pairs in wire order, typed adapters, and raw u32 word count.
+    // Communities: full decode in wire order through `iter()` (the accessor `to_bgp_elem` and
+    // the filter use), per-family sequences, and the raw u32 word count the encoding implies.
     let comm_view = view.communities();
-    let expected_pairs = tagged_communities_from_elem(elem);
-    let actual_pairs = tagged_communities_from_view(comm_view);
+    let expected_communities: &[MetaCommunity] = elem.communities.as_deref().unwrap_or(&[]);
+    let view_communities: Vec<MetaCommunity> = comm_view.iter().collect();
     assert_eq!(
-        actual_pairs, expected_pairs,
-        "elem #{index}: communities (kind, value) mismatch"
+        view_communities, expected_communities,
+        "elem #{index}: communities mismatch"
     );
 
-    let expected_plain: Vec<Community> = elem
-        .communities
-        .as_deref()
-        .unwrap_or(&[])
+    let expected_plain: Vec<Community> = expected_communities
         .iter()
         .filter_map(|c| match c {
             MetaCommunity::Plain(v) => Some(*v),
             _ => None,
         })
         .collect();
-    let expected_ext: Vec<ExtendedCommunity> = elem
-        .communities
-        .as_deref()
-        .unwrap_or(&[])
+    let expected_ext: Vec<ExtendedCommunity> = expected_communities
         .iter()
         .filter_map(|c| match c {
             MetaCommunity::Extended(v) => Some(*v),
             _ => None,
         })
         .collect();
-    let expected_v6_ext: Vec<Ipv6AddrExtCommunity> = elem
-        .communities
-        .as_deref()
-        .unwrap_or(&[])
+    let expected_v6_ext: Vec<Ipv6AddrExtCommunity> = expected_communities
         .iter()
         .filter_map(|c| match c {
             MetaCommunity::Ipv6Extended(v) => Some(*v),
             _ => None,
         })
         .collect();
-    let expected_large: Vec<LargeCommunity> = elem
-        .communities
-        .as_deref()
-        .unwrap_or(&[])
+    let expected_large: Vec<LargeCommunity> = expected_communities
+        .iter()
+        .filter_map(|c| match c {
+            MetaCommunity::Large(v) => Some(*v),
+            _ => None,
+        })
+        .collect();
+
+    let view_plain: Vec<Community> = view_communities
+        .iter()
+        .filter_map(|c| match c {
+            MetaCommunity::Plain(v) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    let view_ext: Vec<ExtendedCommunity> = view_communities
+        .iter()
+        .filter_map(|c| match c {
+            MetaCommunity::Extended(v) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    let view_v6_ext: Vec<Ipv6AddrExtCommunity> = view_communities
+        .iter()
+        .filter_map(|c| match c {
+            MetaCommunity::Ipv6Extended(v) => Some(*v),
+            _ => None,
+        })
+        .collect();
+    let view_large: Vec<LargeCommunity> = view_communities
         .iter()
         .filter_map(|c| match c {
             MetaCommunity::Large(v) => Some(*v),
@@ -168,33 +146,38 @@ fn assert_elem_parity(index: usize, elem: &BgpElem, view: &ElemRef<'_>) {
         .collect();
 
     assert_eq!(
-        comm_view.as_plain().collect::<Vec<_>>(),
-        expected_plain,
-        "elem #{index}: as_plain() mismatch"
+        view_plain, expected_plain,
+        "elem #{index}: plain communities mismatch"
     );
     assert_eq!(
-        comm_view.as_extended().collect::<Vec<_>>(),
-        expected_ext,
-        "elem #{index}: as_extended() mismatch"
+        view_ext, expected_ext,
+        "elem #{index}: extended communities mismatch"
     );
     assert_eq!(
-        comm_view.as_ipv6_extended().collect::<Vec<_>>(),
-        expected_v6_ext,
-        "elem #{index}: as_ipv6_extended() mismatch"
+        view_v6_ext, expected_v6_ext,
+        "elem #{index}: ipv6 extended communities mismatch"
     );
     assert_eq!(
-        comm_view.as_large().collect::<Vec<_>>(),
-        expected_large,
-        "elem #{index}: as_large() mismatch"
+        view_large, expected_large,
+        "elem #{index}: large communities mismatch"
     );
 
+    // A plain, extended, IPv6 extended, and large community occupy 1, 2, 5, and 3 u32 words.
     let expected_words = expected_plain.len()
         + expected_ext.len() * 2
         + expected_v6_ext.len() * 5
         + expected_large.len() * 3;
+    let view_words: usize = view_communities
+        .iter()
+        .map(|c| match c {
+            MetaCommunity::Plain(_) => 1,
+            MetaCommunity::Extended(_) => 2,
+            MetaCommunity::Ipv6Extended(_) => 5,
+            MetaCommunity::Large(_) => 3,
+        })
+        .sum();
     assert_eq!(
-        comm_view.words().count(),
-        expected_words,
+        view_words, expected_words,
         "elem #{index}: raw u32 words count mismatch"
     );
 
@@ -550,10 +533,13 @@ fn exhaustive_rib_variants_parity_and_segment_views() {
                         ),
                     ]
                 );
-                // Counts are of communities now, not of the u32 words they are encoded in.
-                assert_eq!(elem_ref.communities().as_plain().count(), 4);
-                assert_eq!(elem_ref.communities().as_extended().count(), 10);
-                assert_eq!(elem_ref.communities().as_large().count(), 2);
+                // Counts are of communities, not of the u32 words they are encoded in.
+                let count = |want: fn(&MetaCommunity) -> bool| {
+                    elem_ref.communities().iter().filter(want).count()
+                };
+                assert_eq!(count(|c| matches!(c, MetaCommunity::Plain(_))), 4);
+                assert_eq!(count(|c| matches!(c, MetaCommunity::Extended(_))), 10);
+                assert_eq!(count(|c| matches!(c, MetaCommunity::Large(_))), 2);
             }
             idx += 1;
         }

@@ -6,8 +6,8 @@
 
 use bgpkit_parser::models::{
     AsPath, AsPathSegment, Asn, AttributeValue, Attributes, CommonHeader, Community, EntryType,
-    LargeCommunity, MrtMessage, MrtRecord, NetworkPrefix, Origin, Peer, PeerIndexTable,
-    RibAfiEntries, RibEntry, TableDumpV2Message, TableDumpV2Type,
+    LargeCommunity, MetaCommunity, MrtMessage, MrtRecord, NetworkPrefix, Origin, Peer,
+    PeerIndexTable, RibAfiEntries, RibEntry, TableDumpV2Message, TableDumpV2Type,
 };
 use bgpkit_parser::{AsPathView, AsnsView, BgpkitParser, CommunitiesView, ElemRef};
 use std::hint::black_box;
@@ -178,12 +178,18 @@ fn rss_stays_flat_across_one_million_borrowed_elems() {
             for origin in elem.origin_asns() {
                 acc = acc.wrapping_add(u32::from(origin) as u64);
             }
-            for c in elem.communities().as_plain() {
-                black_box(c);
-                acc = acc.wrapping_add(1);
-            }
-            for lc in elem.communities().as_large() {
-                acc = acc.wrapping_add(lc.global_admin as u64);
+            // One allocation-free pass over the communities; match on the variant.
+            for c in elem.communities().iter() {
+                match c {
+                    MetaCommunity::Plain(v) => {
+                        black_box(v);
+                        acc = acc.wrapping_add(1);
+                    }
+                    MetaCommunity::Large(lc) => {
+                        acc = acc.wrapping_add(lc.global_admin as u64);
+                    }
+                    MetaCommunity::Extended(_) | MetaCommunity::Ipv6Extended(_) => {}
+                }
             }
             if let Some(nh) = elem.next_hop() {
                 black_box(nh);

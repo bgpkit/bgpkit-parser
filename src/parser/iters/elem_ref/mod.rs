@@ -18,16 +18,14 @@ mod view;
 pub use element::ElemRef;
 pub use view::*;
 
-use update::{
-    attribute_block_walks, fill_update_entries, parse_peer_index_vec, update_record_elems,
-};
-use view::mp_reach_next_hop;
+use update::{fill_update_entries, parse_peer_index_vec, update_record_elems};
+use view::{mp_reach_next_hop, scan_attr_block, AttrBlockScan};
 
 use crate::error::ParserError;
 use crate::models::{
     get_deprecated_attr_type, Afi, AsPath, AsPathSegment, Asn, AsnLength, AttrFlags, AttrRaw,
-    AttrType, Bgp4MpType, BgpIdentifier, CommonHeader, Community, ElemType, ExtendedCommunity,
-    Ipv6AddrExtCommunity, LargeCommunity, MetaCommunity, NetworkPrefix, Origin, Peer, Safi,
+    AttrType, Bgp4MpType, BgpIdentifier, CommonHeader, ElemType, ExtendedCommunity, LargeCommunity,
+    MetaCommunity, NetworkPrefix, Origin, Peer, Safi,
 };
 use crate::parser::iters::handle_record_parse_error;
 use crate::parser::mrt::frame::{assemble_error_bytes, FrameError, Framer};
@@ -690,13 +688,33 @@ impl<'a> Iterator for ElemRefIter<'a> {
                     *remaining = 0;
                     return None;
                 };
-                // One unreadable attribute block fails the whole record on the owned path, so this
-                // record yields nothing rather than a subset the other path would not produce.
-                if !attribute_block_walks(attrs) {
-                    *remaining = 0;
-                    return None;
-                }
-                Some(ElemRef::new(*prefix, peer, originated_time, *flags, attrs))
+                // One walk decides both questions: whether the record survives (an unreadable header
+                // fails it, as it does on the owned path) and where its attributes end (a value that
+                // runs past the block stops the decode there, which is what the owned walker does
+                // with the attributes it already read).
+                let (usable_len, truncated) = match scan_attr_block(attrs) {
+                    AttrBlockScan::Usable {
+                        usable_len,
+                        truncated,
+                    } => (
+                        usable_len,
+                        truncated.map(|(code, declared, available)| {
+                            (code, declared as u16, available as u32)
+                        }),
+                    ),
+                    AttrBlockScan::Unreadable => {
+                        *remaining = 0;
+                        return None;
+                    }
+                };
+                Some(ElemRef::new(
+                    *prefix,
+                    peer,
+                    originated_time,
+                    *flags,
+                    &attrs[..usable_len],
+                    truncated,
+                ))
             }
             IterSource::Update {
                 entries,
