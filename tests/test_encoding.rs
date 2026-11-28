@@ -5,6 +5,7 @@ mod tests {
     use std::io::{Cursor, Write};
 
     #[test]
+    #[ignore = "downloads test data over the network"]
     fn test_encode_small() {
         let url = "https://spaces.bgpkit.org/parser/update-example.gz";
         let parser = BgpkitParser::new(url).unwrap();
@@ -23,7 +24,7 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "very long test, only run if necessary"]
+    #[ignore = "downloads test data over the network"]
     fn test_encode_ipv6() {
         let url = "http://archive.routeviews.org/route-views6/bgpdata/2023.10/UPDATES/updates.20231029.2115.bz2";
         let parser = BgpkitParser::new(url).unwrap();
@@ -43,7 +44,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "very long test, only run if necessary"]
+    #[ignore = "downloads test data over the network"]
     fn test_encode_large() {
         let url = "http://archive.routeviews.org/route-views.amsix/bgpdata/2023.05/UPDATES/updates.20230505.0330.bz2";
         let parser = BgpkitParser::new(url).unwrap();
@@ -55,7 +56,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "very long test, only run if necessary"]
+    #[ignore = "downloads test data over the network"]
     fn test_encode_table_dump_v1() {
         let url = "http://archive.routeviews.org/bgpdata/2002.01/RIBS/rib.20020101.0027.bz2";
         let input_records: Vec<MrtRecord> =
