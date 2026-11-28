@@ -97,12 +97,112 @@ fn validate_geo_peer_table(data: &[u8]) -> Result<(), ParserError> {
 
 /// Frame the next record, returning owned framing metadata and leaving the body in
 /// `elem_view_state.body_buf`, so no borrow outlives the call.
-fn frame_next<R: Read>(
+pub(crate) fn frame_next<R: Read>(
     parser: &mut BgpkitParser<R>,
 ) -> Result<(CommonHeader, HeaderBuf, usize), FrameError> {
     let state = &mut parser.elem_view_state;
     let frame = state.framer.next(&mut parser.reader, &mut state.body_buf)?;
     Ok((frame.header, frame.raw_header, frame.body.len()))
+}
+
+/// Frame the next record, consuming the peer index and geo peer tables into the state.
+///
+/// Every path that reads frames starts this way: frame a record, report a framing failure, and let
+/// the two table record kinds fill the state without reaching the caller. `None` means end of input.
+pub(crate) fn frame_body_record<R: Read>(
+    parser: &mut BgpkitParser<R>,
+) -> Option<(CommonHeader, HeaderBuf, usize)> {
+    use crate::parser::mrt::frame::{classify, RecordKind};
+
+    loop {
+        let (header, raw_header, body_len) = match frame_next(parser) {
+            Ok(framed) => framed,
+            Err(failure) => {
+                if matches!(failure.error, ParserError::EofExpected) {
+                    parser.elem_view_state.finished = true;
+                    return None;
+                }
+                if !handle_record_parse_error(parser, failure.error, failure.bytes) {
+                    parser.elem_view_state.finished = true;
+                    return None;
+                }
+                continue;
+            }
+        };
+        let body = &parser.elem_view_state.body_buf[..body_len];
+        match classify(&header, body) {
+            RecordKind::PeerIndex => match parse_peer_index_vec(body) {
+                Ok(peers) => parser.elem_view_state.peers = Some(peers),
+                Err(err) => {
+                    let raw = parser
+                        .core_dump
+                        .then(|| assemble_error_bytes(raw_header.as_slice(), body));
+                    if !handle_record_parse_error(parser, err, raw) {
+                        parser.elem_view_state.finished = true;
+                        return None;
+                    }
+                }
+            },
+            RecordKind::GeoPeer => {
+                let body = &parser.elem_view_state.body_buf[..body_len];
+                if let Err(err) = validate_geo_peer_table(body) {
+                    let raw = parser
+                        .core_dump
+                        .then(|| assemble_error_bytes(raw_header.as_slice(), body));
+                    if !handle_record_parse_error(parser, err, raw) {
+                        parser.elem_view_state.finished = true;
+                        return None;
+                    }
+                }
+            }
+            _ => return Some((header, raw_header, body_len)),
+        }
+    }
+}
+
+/// Whether a filter set proves this record yields no matching element.
+///
+/// Both record paths ask the same question of the same bytes: the header names the prefix for a dump
+/// record and the peer and time for an update, and `attr_scan` decides an origin predicate. A record
+/// this cannot decide is not excluded.
+pub(crate) fn record_excluded_by_filters<R: Read>(
+    parser: &BgpkitParser<R>,
+    header: &CommonHeader,
+    body_len: usize,
+) -> bool {
+    use crate::parser::mrt::frame::{classify, RecordKind};
+
+    let body = &parser.elem_view_state.body_buf[..body_len];
+    match classify(header, body) {
+        RecordKind::Rib {
+            prefix,
+            flags,
+            entries_offset,
+            ..
+        } => {
+            crate::parser::filter::rib_record_excluded(&parser.filters, &prefix)
+                || crate::parser::attr_scan::rib_record_excluded(
+                    &parser.filters,
+                    body,
+                    entries_offset,
+                    flags,
+                )
+        }
+        RecordKind::Bgp4Mp {
+            peer_ip,
+            peer_asn,
+            timestamp,
+        } => {
+            crate::parser::filter::peer_excludes_record(&parser.filters, &peer_ip, &peer_asn)
+                || crate::parser::filter::timestamp_excludes_record(&parser.filters, timestamp)
+                || crate::parser::attr_scan::bgp4mp_record_excluded(
+                    &parser.filters,
+                    body,
+                    header.entry_subtype,
+                )
+        }
+        RecordKind::PeerIndex | RecordKind::GeoPeer | RecordKind::Other => false,
+    }
 }
 
 /// What the borrowed element engine produced for the next record.
@@ -131,73 +231,22 @@ pub(crate) fn next_batch<R: Read>(parser: &mut BgpkitParser<R>) -> NextBatch<'_>
     }
 
     loop {
-        let (header, raw_header, body_len) = match frame_next(parser) {
-            Ok(framed) => framed,
-            Err(failure) => {
-                if matches!(failure.error, ParserError::EofExpected) {
-                    parser.elem_view_state.finished = true;
-                    return NextBatch::End;
-                }
-                if !handle_record_parse_error(parser, failure.error, failure.bytes) {
-                    parser.elem_view_state.finished = true;
-                    return NextBatch::End;
-                }
-                continue;
-            }
+        let (header, raw_header, body_len) = match frame_body_record(parser) {
+            Some(framed) => framed,
+            None => return NextBatch::End,
         };
-
-        let body = &parser.elem_view_state.body_buf[..body_len];
-        match classify(&header, body) {
-            RecordKind::PeerIndex => {
-                match parse_peer_index_vec(body) {
-                    Ok(peers) => parser.elem_view_state.peers = Some(peers),
-                    Err(err) => {
-                        let raw = parser
-                            .core_dump
-                            .then(|| assemble_error_bytes(raw_header.as_slice(), body));
-                        if !handle_record_parse_error(parser, err, raw) {
-                            parser.elem_view_state.finished = true;
-                            return NextBatch::End;
-                        }
-                    }
-                }
-                continue;
-            }
-            RecordKind::GeoPeer => {
-                if let Err(err) =
-                    validate_geo_peer_table(&parser.elem_view_state.body_buf[..body_len])
-                {
-                    let raw = parser.core_dump.then(|| {
-                        assemble_error_bytes(
-                            raw_header.as_slice(),
-                            &parser.elem_view_state.body_buf[..body_len],
-                        )
-                    });
-                    if !handle_record_parse_error(parser, err, raw) {
-                        parser.elem_view_state.finished = true;
-                        return NextBatch::End;
-                    }
-                }
-                continue;
-            }
+        // The same predicates the owned path applies, so a filtered run keeps the skips it had
+        // before it moved onto the framed path.
+        if record_excluded_by_filters(parser, &header, body_len) {
+            continue;
+        }
+        match classify(&header, &parser.elem_view_state.body_buf[..body_len]) {
             RecordKind::Rib {
                 prefix,
                 entry_count,
                 flags,
                 entries_offset,
             } => {
-                // The same two record-level predicates the owned path applies, so a filtered run
-                // keeps the skips it had before it moved onto the framed path.
-                if crate::parser::filter::rib_record_excluded(&parser.filters, &prefix)
-                    || crate::parser::attr_scan::rib_record_excluded(
-                        &parser.filters,
-                        body,
-                        entries_offset,
-                        flags,
-                    )
-                {
-                    continue;
-                }
                 if parser.elem_view_state.peers.is_none() {
                     error!("{}", ElemError::MissingPeerTable);
                     continue;
@@ -215,36 +264,15 @@ pub(crate) fn next_batch<R: Read>(parser: &mut BgpkitParser<R>) -> NextBatch<'_>
                 ));
             }
             // Hand the record back untouched: the caller owns the fallback and its error handling.
-            RecordKind::Bgp4Mp {
-                peer_ip,
-                peer_asn,
-                timestamp,
-            } => {
-                // The updates header answers the peer and time predicates, so a record they
-                // exclude is dropped without ever being parsed.
-                if crate::parser::filter::peer_excludes_record(&parser.filters, &peer_ip, &peer_asn)
-                    || crate::parser::filter::timestamp_excludes_record(&parser.filters, timestamp)
-                    || crate::parser::attr_scan::bgp4mp_record_excluded(
-                        &parser.filters,
-                        body,
-                        header.entry_subtype,
-                    )
-                {
-                    continue;
-                }
-                return NextBatch::Other {
-                    header,
-                    raw_header,
-                    body_len,
-                };
-            }
-            RecordKind::Other => {
+            RecordKind::Bgp4Mp { .. } | RecordKind::Other => {
                 return NextBatch::Other {
                     header,
                     raw_header,
                     body_len,
                 }
             }
+            // `frame_body_record` consumes both table kinds before returning.
+            RecordKind::PeerIndex | RecordKind::GeoPeer => continue,
         }
     }
 }
@@ -281,58 +309,9 @@ pub(crate) fn next_record_elems_impl<R: Read>(
     }
 
     let framed = loop {
-        let (common_header, raw_header, body_len) = match frame_next(parser) {
-            Ok(framed) => framed,
-            Err(failure) => {
-                if matches!(failure.error, ParserError::EofExpected) {
-                    parser.elem_view_state.finished = true;
-                    return None;
-                }
-                if !handle_record_parse_error(parser, failure.error, failure.bytes) {
-                    parser.elem_view_state.finished = true;
-                    return None;
-                }
-                continue;
-            }
-        };
-
+        let (common_header, raw_header, body_len) = frame_body_record(parser)?;
         let kind = classify(&common_header, &parser.elem_view_state.body_buf[..body_len]);
         match kind {
-            RecordKind::PeerIndex => {
-                match parse_peer_index_vec(&parser.elem_view_state.body_buf[..body_len]) {
-                    Ok(peers) => parser.elem_view_state.peers = Some(peers),
-                    Err(err) => {
-                        let raw = parser.core_dump.then(|| {
-                            assemble_error_bytes(
-                                raw_header.as_slice(),
-                                &parser.elem_view_state.body_buf[..body_len],
-                            )
-                        });
-                        if !handle_record_parse_error(parser, err, raw) {
-                            parser.elem_view_state.finished = true;
-                            return None;
-                        }
-                    }
-                }
-                continue;
-            }
-            RecordKind::GeoPeer => {
-                if let Err(err) =
-                    validate_geo_peer_table(&parser.elem_view_state.body_buf[..body_len])
-                {
-                    let raw = parser.core_dump.then(|| {
-                        assemble_error_bytes(
-                            raw_header.as_slice(),
-                            &parser.elem_view_state.body_buf[..body_len],
-                        )
-                    });
-                    if !handle_record_parse_error(parser, err, raw) {
-                        parser.elem_view_state.finished = true;
-                        return None;
-                    }
-                }
-                continue;
-            }
             RecordKind::Rib {
                 prefix,
                 entry_count,
@@ -415,6 +394,8 @@ pub(crate) fn next_record_elems_impl<R: Read>(
                     body_len,
                 };
             }
+            // `frame_body_record` consumes both table kinds before returning.
+            RecordKind::PeerIndex | RecordKind::GeoPeer => continue,
             RecordKind::Other => {
                 match parser.parse_framed_record(common_header, raw_header.as_slice(), body_len) {
                     Ok(_) => parser.options.warn_view_scope_once("other"),

@@ -204,10 +204,12 @@ fn entry_satisfies(facts: &EntryFacts<'_>, predicate: &AttrPredicate) -> Option<
 /// Where a `BGP4MP` UPDATE record keeps its path attributes, or `None` when this module should not
 /// guess. Only the fixed header and the two length prefixes are walked; nothing is decoded.
 fn bgp4mp_attributes(body: &[u8], subtype: u16) -> Option<&[u8]> {
-    let asn_len = match crate::parser::mrt::frame::bgp4mp_asn_len(subtype)? {
-        crate::models::AsnLength::Bits16 => 2,
-        crate::models::AsnLength::Bits32 => 4,
-    };
+    // A two-byte record carries a two-byte AS_PATH, which this module does not read.
+    match crate::parser::mrt::frame::bgp4mp_asn_len(subtype)? {
+        crate::models::AsnLength::Bits32 => {}
+        crate::models::AsnLength::Bits16 => return None,
+    }
+    let asn_len = 4;
     let mut rest = body.get(asn_len * 2..)?;
     if rest.len() < 4 {
         return None;
@@ -248,10 +250,12 @@ pub(crate) fn bgp4mp_record_excluded(filters: &[Filter], body: &[u8], subtype: u
     }
     // A record whose AS numbers are two bytes wide also carries a two-byte AS_PATH; this module reads
     // the four-byte form, so an origin predicate is left to the general path there.
-    let four_byte_asns = matches!(
+    if !matches!(
         crate::parser::mrt::frame::bgp4mp_asn_len(subtype),
         Some(crate::models::AsnLength::Bits32)
-    );
+    ) {
+        return false;
+    }
     let Some(attrs) = bgp4mp_attributes(body, subtype) else {
         return false;
     };
@@ -259,12 +263,9 @@ pub(crate) fn bgp4mp_record_excluded(filters: &[Filter], body: &[u8], subtype: u
     if facts.truncated {
         return false;
     }
-    predicates.iter().any(|predicate| {
-        if !four_byte_asns {
-            return false;
-        }
-        entry_satisfies(&facts, predicate) == Some(false)
-    })
+    predicates
+        .iter()
+        .any(|predicate| entry_satisfies(&facts, predicate) == Some(false))
 }
 
 /// Whether a RIB record provably yields no element that any of `filters` would keep.
@@ -417,6 +418,68 @@ mod tests {
         );
     }
 
+    /// A BGP4MP `MESSAGE_AS4` body: peer 65001, local 65002, IPv4, then one UPDATE carrying
+    /// `attributes` and a single /24 NLRI.
+    fn bgp4mp_update(attributes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&65001u32.to_be_bytes());
+        body.extend_from_slice(&65002u32.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&[10, 0, 0, 1]);
+        body.extend_from_slice(&[10, 0, 0, 2]);
+        // BGP header: marker, length, type = UPDATE.
+        body.extend_from_slice(&[0xff; 16]);
+        body.extend_from_slice(&(19u16 + 2 + 2 + attributes.len() as u16 + 4).to_be_bytes());
+        body.push(2);
+        // Withdrawn routes: none.
+        body.extend_from_slice(&0u16.to_be_bytes());
+        // Path attributes.
+        body.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
+        body.extend_from_slice(attributes);
+        // NLRI: 8.8.8.0/24.
+        body.extend_from_slice(&[24, 8, 8, 8]);
+        body
+    }
+
+    #[test]
+    fn a_bgp4mp_update_locates_its_attributes() {
+        let block = attrs(&[(1, &[0]), (2, &as_path(&[(2, &[174, 15169])]))]);
+        let body = bgp4mp_update(&block);
+        // 0x0004 is BGP4MP_MESSAGE_AS4.
+        let located = bgp4mp_attributes(&body, 4).expect("attributes located");
+        assert_eq!(located, block.as_slice());
+        assert!(!bgp4mp_record_excluded(
+            &[Filter::OriginAsn(15169)],
+            &body,
+            4
+        ));
+        assert!(bgp4mp_record_excluded(&[Filter::OriginAsn(3356)], &body, 4));
+        // `ORIGIN` needs no path width, and the record is four-byte ASNs, so it decides too.
+        assert!(!bgp4mp_record_excluded(
+            &[Filter::Origin(Origin::IGP)],
+            &body,
+            4
+        ));
+        assert!(bgp4mp_record_excluded(
+            &[Filter::Origin(Origin::INCOMPLETE)],
+            &body,
+            4
+        ));
+        // A subtype whose layout this module does not model stays undecided, and so does a body
+        // whose header does not line up with the subtype's widths.
+        assert!(bgp4mp_attributes(&body, 99).is_none());
+        assert!(!bgp4mp_record_excluded(
+            &[Filter::OriginAsn(3356)],
+            &body,
+            99
+        ));
+        assert!(
+            bgp4mp_attributes(&body, 6).is_none(),
+            "2-byte header against a 4-byte body"
+        );
+    }
+
     /// A valid attribute followed by a malformed duplicate keeps its value on the owned path: the
     /// duplicate becomes raw bytes and the earlier parse stands. The byte scan must agree.
     #[test]
@@ -530,21 +593,31 @@ mod tests {
         ));
     }
 
-    /// The byte-level answer must agree with what the element-level filters would decide.
+    /// The prefilter decides whole records and whole entries, so the only acceptable outcome is
+    /// the same element stream the element-level filters produce. The reference side runs
+    /// unfiltered, which takes the framing path that never consults this module.
     #[test]
     fn origin_prefilter_matches_the_element_level_semantics() {
+        use crate::parser::BgpkitParser;
+
+        // The entry-level reading of the same shapes first, including the ones a routeviews slice
+        // cannot pin down: a single-member AS_SET, an EGP origin, and a filter naming an origin
+        // the entry does not carry.
         let igp_15169 = attrs(&[(1, &[0]), (2, &as_path(&[(2, &[64512, 174, 15169])]))]);
         let egp_3356 = attrs(&[(1, &[1]), (2, &as_path(&[(2, &[64512, 3356])]))]);
         let single_member_set = attrs(&[(1, &[0]), (2, &as_path(&[(2, &[64512]), (1, &[15169])]))]);
         // A confederation at the end leaves no origin, which is a fact: no origin filter can match.
         let confederation = attrs(&[(1, &[0]), (2, &as_path(&[(2, &[64512]), (3, &[65001])]))]);
-
         assert_eq!(
             entry_satisfies(&read_entry(&igp_15169), &AttrPredicate::Asn(15169)),
             Some(true)
         );
         assert_eq!(
             entry_satisfies(&read_entry(&egp_3356), &AttrPredicate::Asn(3356)),
+            Some(true)
+        );
+        assert_eq!(
+            entry_satisfies(&read_entry(&egp_3356), &AttrPredicate::Value(Origin::EGP)),
             Some(true)
         );
         assert_eq!(
@@ -559,30 +632,94 @@ mod tests {
             Some(false)
         );
         assert_eq!(
-            entry_satisfies(&read_entry(&egp_3356), &AttrPredicate::Value(Origin::EGP)),
-            Some(true)
-        );
-        assert_eq!(
             entry_satisfies(
                 &read_entry(&igp_15169),
                 &AttrPredicate::Value(Origin::INCOMPLETE)
             ),
             Some(false)
         );
+
+        let fixture = "tests/fixtures/routeviews/bview.slice.gz";
+        let all: Vec<crate::models::BgpElem> = BgpkitParser::new(fixture)
+            .expect("open fixture")
+            .into_elem_iter()
+            .collect();
+        assert!(all.len() > 10_000, "fixture should hold a real slice");
+
+        let expected_for = |predicate: &dyn Fn(&crate::models::BgpElem) -> bool| -> Vec<_> {
+            all.iter().filter(|elem| predicate(elem)).cloned().collect()
+        };
+
+        for asn in [15169u32, 13335, 3356, 174, 64073, 9999] {
+            let expected = expected_for(&|elem| {
+                elem.origin_asns
+                    .as_ref()
+                    .is_some_and(|origins| origins.contains(&asn.into()))
+            });
+            let actual: Vec<_> = BgpkitParser::new(fixture)
+                .expect("open fixture")
+                .add_filters(&[Filter::OriginAsn(asn)])
+                .into_elem_iter()
+                .collect();
+            assert_eq!(expected, actual, "origin_asn {asn} diverged");
+        }
+
+        for origin in [Origin::IGP, Origin::INCOMPLETE] {
+            let expected = expected_for(&|elem| elem.origin == Some(origin));
+            let actual: Vec<_> = BgpkitParser::new(fixture)
+                .expect("open fixture")
+                .add_filters(&[Filter::Origin(origin)])
+                .into_elem_iter()
+                .collect();
+            assert_eq!(expected, actual, "origin {origin} diverged");
+        }
     }
 
+    /// Two origin conjuncts over one record: every entry is decided by both, and the per-conjunct
+    /// state must be kept apart. Entry one satisfies only `origin_asn=15169`, entry two only
+    /// `origin=egp`, so no entry satisfies both; the record still must not be skipped, because
+    /// the element-level filter is what decides the conjunction.
     #[test]
     fn conjuncts_are_decided_independently() {
-        // Two origin conjuncts that cannot hold at once: each is decided on its own.
-        let block = attrs(&[(1, &[0]), (2, &as_path(&[(2, &[64512, 15169])]))]);
-        let facts = read_entry(&block);
-        assert_eq!(
-            entry_satisfies(&facts, &AttrPredicate::Asn(3356)),
-            Some(false)
-        );
-        assert_eq!(
-            entry_satisfies(&facts, &AttrPredicate::Value(Origin::INCOMPLETE)),
-            Some(false)
-        );
+        let only_asn = attrs(&[(1, &[0]), (2, &as_path(&[(2, &[64512, 15169])]))]);
+        let only_origin = attrs(&[(1, &[1]), (2, &as_path(&[(2, &[64512, 3356])]))]);
+        let both = attrs(&[(1, &[1]), (2, &as_path(&[(2, &[3356, 15169])]))]);
+        let filters = [Filter::OriginAsn(15169), Filter::Origin(Origin::EGP)];
+
+        // Each conjunct is satisfied by some entry, so neither is certain to fail for the record.
+        assert!(!rib_record_excluded(
+            &filters,
+            &rib_body(&[203, 0, 113], &[only_asn.clone(), only_origin.clone()]),
+            4,
+            0
+        ));
+        // Either entry alone leaves the other conjunct with no matching entry, so the record goes.
+        assert!(rib_record_excluded(
+            &filters,
+            &rib_body(&[203, 0, 113], std::slice::from_ref(&only_asn)),
+            4,
+            0
+        ));
+        assert!(rib_record_excluded(
+            &filters,
+            &rib_body(&[203, 0, 113], std::slice::from_ref(&only_origin)),
+            4,
+            0
+        ));
+        // An entry that satisfies both keeps the record on its own.
+        assert!(!rib_record_excluded(
+            &filters,
+            &rib_body(&[203, 0, 113], std::slice::from_ref(&both)),
+            4,
+            0
+        ));
+        // And a record where neither conjunct can match is skipped.
+        let neither = attrs(&[(1, &[0]), (2, &as_path(&[(2, &[64512, 3356])]))]);
+        assert!(rib_record_excluded(
+            &filters,
+            &rib_body(&[203, 0, 113], std::slice::from_ref(&neither)),
+            4,
+            0
+        ));
     }
 }

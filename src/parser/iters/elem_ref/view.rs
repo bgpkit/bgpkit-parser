@@ -724,7 +724,8 @@ pub(super) enum AttrStep {
     },
 }
 
-/// The type code and value bounds of the attribute at `pos`, when it fits in the block.
+/// The type code, the offset the value starts at, and the offset it ends at, for the attribute at
+/// `pos`, when it fits in the block.
 pub(super) fn next_attr_bounds(bytes: &[u8], pos: usize) -> Option<(u8, usize, usize)> {
     match step_attr(bytes, pos) {
         AttrStep::Attr {
@@ -775,24 +776,8 @@ pub(super) fn step_attr(bytes: &[u8], pos: usize) -> AttrStep {
 
 #[inline]
 pub(super) fn next_attr_tlv(bytes: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    if bytes.len() < 3 {
-        return None;
-    }
-    let flags = bytes[0];
-    let code = bytes[1];
-    let (hdr_len, attr_len) = if (flags & AttrFlags::EXTENDED.bits()) == 0 {
-        (3usize, bytes[2] as usize)
-    } else {
-        if bytes.len() < 4 {
-            return None;
-        }
-        (4usize, u16::from_be_bytes([bytes[2], bytes[3]]) as usize)
-    };
-    let end = hdr_len + attr_len;
-    if end > bytes.len() {
-        return None;
-    }
-    Some((code, &bytes[hdr_len..end], &bytes[end..]))
+    let (code, header_len, value_end) = next_attr_bounds(bytes, 0)?;
+    Some((code, &bytes[header_len..value_end], &bytes[value_end..]))
 }
 
 /// Iterator over all raw 32-bit community words across an element's community attributes.

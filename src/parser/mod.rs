@@ -303,88 +303,22 @@ impl<R: Read> BgpkitParser<R> {
     /// one: a framing or parse error is reported exactly as [`Self::next_record`] reports it.
     fn next_record_prefiltered(&mut self) -> Result<MrtRecord, ParserErrorWithBytes> {
         loop {
-            let (header, raw_header, body_len) = {
-                let state = &mut self.elem_view_state;
-                match state.framer.next(&mut self.reader, &mut state.body_buf) {
-                    Ok(frame) => (frame.header, frame.raw_header, frame.body.len()),
-                    Err(failure) => {
-                        return Err(ParserErrorWithBytes {
-                            error: failure.error,
-                            bytes: failure.bytes,
-                        })
-                    }
-                }
-            };
-
-            // Record-level predicates: a dump record covers one prefix; an update names one peer
-            // and one time in its header. A record whose predicate is not decidable here falls
-            // through to the general parser unchanged.
-            match mrt::frame::classify(&header, &self.elem_view_state.body_buf[..body_len]) {
-                mrt::frame::RecordKind::Rib {
-                    prefix,
-                    flags,
-                    entries_offset,
-                    ..
-                } => {
-                    // A dump record whose every entry fails a prefix or origin constraint
-                    // contributes no element, so it is skipped before its body is parsed.
-                    if filter::rib_record_excluded(&self.filters, &prefix)
-                        || attr_scan::rib_record_excluded(
-                            &self.filters,
-                            &self.elem_view_state.body_buf[..body_len],
-                            entries_offset,
-                            flags,
-                        )
-                    {
-                        continue;
-                    }
-                }
-                mrt::frame::RecordKind::Bgp4Mp {
-                    peer_ip,
-                    peer_asn,
-                    timestamp,
-                } if filter::peer_excludes_record(&self.filters, &peer_ip, &peer_asn)
-                    || filter::timestamp_excludes_record(&self.filters, timestamp)
-                    || attr_scan::bgp4mp_record_excluded(
-                        &self.filters,
-                        &self.elem_view_state.body_buf[..body_len],
-                        header.entry_subtype,
-                    ) =>
-                {
-                    continue
-                }
-                _ => {}
-            }
-
-            let body = bytes::Bytes::copy_from_slice(&self.elem_view_state.body_buf[..body_len]);
-            let used_zebra_compat =
-                matches!(
-                    header.entry_type,
-                    crate::models::EntryType::BGP4MP | crate::models::EntryType::BGP4MP_ET
-                ) && mrt::messages::bgp4mp::uses_zebra_compat(header.entry_subtype, &body);
-            let message = match mrt::mrt_record::parse_mrt_body(
-                header.entry_type as u16,
-                header.entry_subtype,
-                body,
-            ) {
-                Ok(message) => message,
-                Err(error) => {
+            let (header, raw_header, body_len) = match iters::elem_ref::frame_next(self) {
+                Ok(framed) => framed,
+                Err(failure) => {
                     return Err(ParserErrorWithBytes {
-                        error,
-                        bytes: Some(mrt::frame::assemble_error_bytes(
-                            raw_header.as_slice(),
-                            &self.elem_view_state.body_buf[..body_len],
-                        )),
+                        error: failure.error,
+                        bytes: failure.bytes,
                     })
                 }
             };
-            if used_zebra_compat {
-                self.warn_zebra_compat_once();
+            // Record-level predicates: a dump record covers one prefix; an update names one peer
+            // and one time in its header. A record whose predicate is not decidable here falls
+            // through to the general parser unchanged.
+            if iters::elem_ref::record_excluded_by_filters(self, &header, body_len) {
+                continue;
             }
-            return Ok(MrtRecord {
-                common_header: header,
-                message,
-            });
+            return self.parse_framed_record(header, raw_header.as_slice(), body_len);
         }
     }
 
@@ -407,19 +341,24 @@ impl<R: Read> BgpkitParser<R> {
         body_len: usize,
     ) -> Result<MrtRecord, ParserErrorWithBytes> {
         let body = bytes::Bytes::copy_from_slice(&self.elem_view_state.body_buf[..body_len]);
-        if matches!(
-            header.entry_type,
-            crate::models::EntryType::BGP4MP | crate::models::EntryType::BGP4MP_ET
-        ) && mrt::messages::bgp4mp::uses_zebra_compat(header.entry_subtype, &body)
-        {
-            self.warn_zebra_compat_once();
-        }
+        let used_zebra_compat =
+            matches!(
+                header.entry_type,
+                crate::models::EntryType::BGP4MP | crate::models::EntryType::BGP4MP_ET
+            ) && mrt::messages::bgp4mp::uses_zebra_compat(header.entry_subtype, &body);
         match mrt::mrt_record::parse_mrt_body(header.entry_type as u16, header.entry_subtype, body)
         {
-            Ok(message) => Ok(MrtRecord {
-                common_header: header,
-                message,
-            }),
+            Ok(message) => {
+                // A record that parses is the only one worth warning about: a malformed one is
+                // reported as a parse error, and a warning about how it was written would be noise.
+                if used_zebra_compat {
+                    self.warn_zebra_compat_once();
+                }
+                Ok(MrtRecord {
+                    common_header: header,
+                    message,
+                })
+            }
             // A core dump must replay as MRT, so the header travels with the body.
             Err(error) => Err(ParserErrorWithBytes {
                 error,
