@@ -381,9 +381,12 @@ impl<R: Read> BgpkitParser<R> {
     /// # Scope
     ///
     /// Serves `TABLE_DUMP_V2` `RIB_AFI` records (`PeerIndexTable` records update the active peer
-    /// table internally) and `BGP4MP_AS4` message records, for both dumps and updates. Records that
-    /// carry no elements by design (a `KEEPALIVE`, a state change, another family) are skipped
-    /// silently. A record that would produce elements but is not served here, today a `BGP4MP`
+    /// table internally) and `BGP4MP_AS4` message records, for both dumps and updates. A record this
+    /// path does not serve at all is skipped silently. An update that yields no element — an
+    /// end-of-RIB marker, or a message whose only content is another address family — is returned as
+    /// an empty [`RecordElems`] rather than skipped, so a caller can tell "this record carries
+    /// nothing" from "the file ended"; [`RecordElems::is_empty`] is the test, and `continue` is the
+    /// usual response. A record that would produce elements but is not served here, today a `BGP4MP`
     /// record with 2-byte AS numbers, is skipped and logs one warning naming that reason, so a
     /// caller cannot mistake "this path does not cover this file" for "this file has no
     /// elements"; use [`into_elem_iter`](Self::into_elem_iter) for every record kind. Text-dump

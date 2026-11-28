@@ -576,6 +576,35 @@ mod tests {
         assert!(rib_record_excluded(&filters, &only_other, 4, 0));
     }
 
+    /// An ADD-PATH record carries twelve bytes before the attributes: a four-byte peer index, a
+    /// four-byte path identifier, the originated time and the length.
+    #[test]
+    fn an_add_path_record_is_read_with_the_longer_entry_head() {
+        use crate::parser::mrt::frame::FLAG_ADD_PATH;
+
+        let other = attrs(&[(1, &[0]), (2, &as_path(&[(2, &[64512, 3356])]))]);
+
+        let mut body = vec![(3u8) * 8];
+        body.extend_from_slice(&[203, 0, 113]);
+        for (index, entry) in [&other, &other].iter().enumerate() {
+            body.extend_from_slice(&(index as u16).to_be_bytes()); // peer index
+            body.extend_from_slice(&0u32.to_be_bytes()); // path identifier
+            body.extend_from_slice(&0u32.to_be_bytes()); // originated time
+            body.extend_from_slice(&(entry.len() as u16).to_be_bytes());
+            body.extend_from_slice(entry);
+        }
+
+        let filters = [Filter::OriginAsn(15169)];
+        assert!(
+            rib_record_excluded(&filters, &body, 4, FLAG_ADD_PATH),
+            "neither entry reaches 15169, so the record is skipped"
+        );
+
+        // The same bytes read with the short head put the length field in the wrong place, so the
+        // walk cannot complete and the record must not be excluded.
+        assert!(!rib_record_excluded(&filters, &body, 4, 0));
+    }
+
     #[test]
     fn an_undecidable_entry_prevents_exclusion() {
         // A multi-member AS_SET leaves the origin open.
