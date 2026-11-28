@@ -132,7 +132,17 @@ jobs:
         continue-on-error: true
         id: npm_publish
         working-directory: pkg
-        run: npm publish --access public --provenance
+        # npm refuses to publish a prerelease without an explicit dist-tag, so derive one from the
+        # version: 0.25.0-beta.1 publishes under `beta`, a plain 0.25.0 under `latest`. Without this,
+        # a beta tag publishes to crates.io and then fails here, blocking the GitHub release too.
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          case "$VERSION" in
+            *-*) DIST_TAG="${VERSION#*-}"; DIST_TAG="${DIST_TAG%%.*}" ;;
+            *)   DIST_TAG="latest" ;;
+          esac
+          echo "publishing ${VERSION} under npm dist-tag ${DIST_TAG}"
+          npm publish --access public --provenance --tag "$DIST_TAG"
       - name: Fail loudly if publication did not succeed on a tag push
         if: steps.npm_publish.outcome == 'failure'
         run: |
