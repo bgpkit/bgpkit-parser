@@ -752,3 +752,231 @@ fn filtered_parser_refuses_the_borrowed_path() {
         "a filtered parser must not return unfiltered borrowed elements"
     );
 }
+
+/// Attribute blocks whose bytes the typed model cannot express (a duplicate that the owned decoder
+/// stores as raw bytes, an `ORIGIN` outside 0..=2) and a record whose declared entry count disagrees
+/// with its body. Both paths must produce the same element for each.
+#[test]
+fn attribute_edge_cases_match_the_owned_path() {
+    fn block(items: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (code, value) in items {
+            out.push(0x40);
+            out.push(*code);
+            out.push(value.len() as u8);
+            out.extend_from_slice(value);
+        }
+        out
+    }
+    fn as_path(segments: &[(u8, &[u32])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (segment_type, asns) in segments {
+            out.push(*segment_type);
+            out.push(asns.len() as u8);
+            for asn in *asns {
+                out.extend_from_slice(&asn.to_be_bytes());
+            }
+        }
+        out
+    }
+
+    let mut peer_table = PeerIndexTable::default();
+    let peer = peer_table
+        .add_peer(Peer::new(
+            Ipv4Addr::new(192, 0, 2, 1),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            Asn::new_32bit(64501),
+        ))
+        .unwrap();
+    let pit = MrtRecord {
+        common_header: CommonHeader {
+            timestamp: 1_700_000_000,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::PeerIndexTable as u16,
+            length: 0,
+        },
+        message: MrtMessage::TableDumpV2Message(TableDumpV2Message::PeerIndexTable(peer_table)),
+    }
+    .encode()
+    .unwrap()
+    .to_vec();
+
+    let valid_path = as_path(&[(2, &[64501, 15169])]);
+    let mut bad_segment = vec![9u8, 1];
+    bad_segment.extend_from_slice(&64501u32.to_be_bytes());
+
+    let cases: Vec<(&str, Vec<u8>, u16, usize)> = vec![
+        (
+            "duplicate ORIGIN, the second out of range",
+            block(&[(1, &[0]), (1, &[99]), (2, &valid_path)]),
+            1,
+            1,
+        ),
+        (
+            "ORIGIN outside 0..=2",
+            block(&[(1, &[3]), (2, &valid_path)]),
+            1,
+            1,
+        ),
+        (
+            "valid AS_PATH followed by an invalid segment type",
+            block(&[(1, &[0]), (2, &valid_path), (2, &bad_segment)]),
+            1,
+            1,
+        ),
+        (
+            "declared two entries, one present",
+            block(&[(1, &[0]), (2, &valid_path)]),
+            2,
+            1,
+        ),
+    ];
+
+    for (index, (label, attrs, declared, present)) in cases.into_iter().enumerate() {
+        let mut body = BytesMut::new();
+        body.put_u32(1);
+        body.put_slice(&[24, 203, 0, 113]);
+        body.put_u16(declared);
+        for _ in 0..present {
+            body.put_u16(peer);
+            body.put_u32(1_699_999_900);
+            body.put_u16(attrs.len() as u16);
+            body.put_slice(&attrs);
+        }
+        let header = CommonHeader {
+            timestamp: 1_699_999_900,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::RibIpv4Unicast as u16,
+            length: body.len() as u32,
+        };
+        let mut wire = pit.clone();
+        wire.extend_from_slice(&header.encode());
+        wire.extend_from_slice(&body);
+
+        let owned: Vec<BgpElem> = BgpkitParser::from_reader(Cursor::new(wire.clone()))
+            .into_elem_iter()
+            .collect();
+        let mut view_parser = BgpkitParser::from_reader(Cursor::new(wire));
+        let mut view_elems = Vec::new();
+        while let Some(record) = view_parser.next_record_elems() {
+            for elem_ref in record.iter() {
+                view_elems.push(elem_ref.to_bgp_elem());
+            }
+        }
+
+        assert_eq!(
+            owned.len(),
+            view_elems.len(),
+            "case {index} ({label}): element count"
+        );
+        for (index, (elem, view)) in owned.iter().zip(view_elems.iter()).enumerate() {
+            assert_eq!(
+                (elem.origin, elem.as_path.as_ref().map(|p| p.to_string())),
+                (view.origin, view.as_path.as_ref().map(|p| p.to_string())),
+                "case {index} ({label}): origin and path"
+            );
+            assert_eq!(
+                elem.unknown
+                    .iter()
+                    .flatten()
+                    .map(|a| a.code)
+                    .collect::<Vec<_>>(),
+                view.unknown
+                    .iter()
+                    .flatten()
+                    .map(|a| a.code)
+                    .collect::<Vec<_>>(),
+                "case {index} ({label}): attributes kept as unknown"
+            );
+        }
+    }
+}
+
+/// A malformed `PEER_INDEX_TABLE` in the middle of a stream must leave the previous table in force on
+/// both paths, so the records behind it still resolve their peers.
+#[test]
+fn a_malformed_peer_table_keeps_the_previous_one() {
+    fn one_rib(peer: u16, timestamp: u32) -> Vec<u8> {
+        let mut body = BytesMut::new();
+        body.put_u32(1);
+        body.put_slice(&[24, 203, 0, 113]);
+        body.put_u16(1);
+        body.put_u16(peer);
+        body.put_u32(timestamp);
+        body.put_u16(6);
+        body.put_slice(&[0x40, 1, 1, 0, 0x40, 2, 0]);
+        let header = CommonHeader {
+            timestamp,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::RibIpv4Unicast as u16,
+            length: body.len() as u32,
+        };
+        let mut out = header.encode().to_vec();
+        out.extend_from_slice(&body);
+        out
+    }
+
+    let mut peer_table = PeerIndexTable::default();
+    let peer = peer_table
+        .add_peer(Peer::new(
+            Ipv4Addr::new(192, 0, 2, 1),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            Asn::new_32bit(64501),
+        ))
+        .unwrap();
+    let mut wire = MrtRecord {
+        common_header: CommonHeader {
+            timestamp: 1_700_000_000,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::PeerIndexTable as u16,
+            length: 0,
+        },
+        message: MrtMessage::TableDumpV2Message(TableDumpV2Message::PeerIndexTable(peer_table)),
+    }
+    .encode()
+    .unwrap()
+    .to_vec();
+    wire.extend_from_slice(&one_rib(peer, 1_700_000_001));
+
+    // A second table record whose body is three octets: no reader can decode it.
+    let broken_body = [0u8; 3];
+    let mut broken = CommonHeader {
+        timestamp: 1_700_000_002,
+        microsecond_timestamp: None,
+        entry_type: EntryType::TABLE_DUMP_V2,
+        entry_subtype: TableDumpV2Type::PeerIndexTable as u16,
+        length: broken_body.len() as u32,
+    }
+    .encode()
+    .to_vec();
+    broken.extend_from_slice(&broken_body);
+    wire.extend_from_slice(&broken);
+    wire.extend_from_slice(&one_rib(peer, 1_700_000_003));
+
+    let owned: Vec<BgpElem> = BgpkitParser::from_reader(Cursor::new(wire.clone()))
+        .into_elem_iter()
+        .collect();
+    let mut view_parser = BgpkitParser::from_reader(Cursor::new(wire));
+    let mut view_elems = Vec::new();
+    while let Some(record) = view_parser.next_record_elems() {
+        for elem_ref in record.iter() {
+            view_elems.push(elem_ref.to_bgp_elem());
+        }
+    }
+
+    assert_eq!(
+        owned.len(),
+        view_elems.len(),
+        "the record behind a broken table still yields its element"
+    );
+    assert_eq!(owned.len(), 2, "both RIB records yield one element");
+    for (index, (elem, view)) in owned.iter().zip(view_elems.iter()).enumerate() {
+        assert_eq!(elem.prefix, view.prefix, "elem #{index}: prefix");
+        assert_eq!(elem.peer_ip, view.peer_ip, "elem #{index}: peer");
+        assert_eq!(elem.timestamp, view.timestamp, "elem #{index}: time");
+    }
+}

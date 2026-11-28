@@ -80,8 +80,28 @@ pub(crate) struct ElemViewState {
     pub(crate) update_attrs: (usize, usize),
     /// The next hop that update's elements share, decoded by the same walk.
     pub(crate) update_next_hop: Option<IpAddr>,
+    /// Elements belonging to records this view does not serve, counted by the owned path so a
+    /// caller that only counts gets the same total as `into_elem_iter`.
+    pub(crate) unserved_elems: usize,
     /// Set once EOF or a non-recoverable framing/core-dump error ends iteration.
     finished: bool,
+}
+
+/// Count the elements this parser reads, without materialising them.
+///
+/// A served record is counted entry by entry over the borrowed batch, which decodes no attribute.
+/// A record the view does not serve is parsed by the owned path and counted from its elements, so
+/// the total matches `into_elem_iter().count()`.
+pub(crate) fn count_elems<R: Read>(parser: &mut BgpkitParser<R>) -> Option<usize> {
+    // A text dump carries elements this path never frames.
+    if parser.text_dump_iter.is_some() {
+        return None;
+    }
+    let mut total = 0usize;
+    while let Some(batch) = next_record_elems_impl(parser) {
+        total += batch.iter().count();
+    }
+    Some(total + parser.elem_view_state.unserved_elems)
 }
 
 /// Whether a `GEO_PEER_TABLE` body decodes, decided by the owned parser so the RFC 6397 layout has
@@ -364,16 +384,22 @@ pub(crate) fn next_record_elems_impl<R: Read>(
                     // same handler, and only a record it parses cleanly is a scope limit.
                     match parser.parse_framed_record(common_header, raw_header.as_slice(), body_len)
                     {
-                        Ok(_) if as4 && would_yield => {
+                        Ok(record) if as4 && would_yield => {
+                            parser.elem_view_state.unserved_elems +=
+                                crate::Elementor::default().record_to_elems(record).len();
                             // The owned path parses it, so the failure is in this walk; say so
                             // rather than drop the record in silence.
                             error!(
                                 "next_record_elems could not read a BGP4MP update the parser accepts; use into_elem_iter for this file"
                             );
                         }
-                        Ok(_) if !as4 && would_yield => parser
-                            .options
-                            .warn_view_scope_once("BGP4MP record with 2-byte AS numbers"),
+                        Ok(record) if !as4 && would_yield => {
+                            parser
+                                .options
+                                .warn_view_scope_once("BGP4MP record with 2-byte AS numbers");
+                            parser.elem_view_state.unserved_elems +=
+                                crate::Elementor::default().record_to_elems(record).len();
+                        }
                         Ok(_) => {}
                         Err(failure) => {
                             if !handle_record_parse_error(parser, failure.error, failure.bytes) {
@@ -396,7 +422,11 @@ pub(crate) fn next_record_elems_impl<R: Read>(
             RecordKind::PeerIndex | RecordKind::GeoPeer => continue,
             RecordKind::Other => {
                 match parser.parse_framed_record(common_header, raw_header.as_slice(), body_len) {
-                    Ok(_) => parser.options.warn_view_scope_once("other"),
+                    Ok(record) => {
+                        parser.options.warn_view_scope_once("other");
+                        parser.elem_view_state.unserved_elems +=
+                            crate::Elementor::default().record_to_elems(record).len();
+                    }
                     Err(failure) => {
                         if !handle_record_parse_error(parser, failure.error, failure.bytes) {
                             parser.elem_view_state.finished = true;
@@ -667,6 +697,8 @@ impl<'a> Iterator for ElemRefIter<'a> {
                 }
                 let peer_index = u16::from_be_bytes([data[0], data[1]]);
                 let originated_time = u32::from_be_bytes([data[2], data[3], data[4], data[5]]);
+                // With add-path, bytes 6..10 carry this entry's path identifier: two entries of one
+                // prefix differ only by it, so the element keeps it.
                 // With add-path, bytes 6..10 hold the path id; the element keeps the record's prefix.
                 let attr_len =
                     u16::from_be_bytes([data[header_len - 2], data[header_len - 1]]) as usize;

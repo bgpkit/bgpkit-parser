@@ -300,6 +300,16 @@ fn main() {
         }
     }
 
+    // Counting elements only, with no filters and no recovery, does not need an owned element per
+    // entry: the borrowed view counts the same elements without decoding an attribute. A parser the
+    // borrowed view cannot answer for (filters, a text dump) returns None and takes the old path.
+    if opts.elems_count && !opts.records_count && !opts.recover && !opts.hex {
+        if let Some(count) = parser.count_elems() {
+            println!("total elems: {count}");
+            return;
+        }
+    }
+
     let style = if resolve_color(opts.color, std::io::stdout().is_terminal()) {
         Style::ansi()
     } else {

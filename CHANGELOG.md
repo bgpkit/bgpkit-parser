@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+* **`BgpkitParser::count_elems`**: counts the elements the parser would yield without building them, by walking the borrowed per-record batches and, for a record the borrowed view does not serve, counting what the owned path produces for it. On the rrc00 `bview` of 2026-10-14 it answers 55,786,629 in 18.4 G instructions against 271.5 G for `into_elem_iter().count()` (14.8x); the same count on a 15-minute updates file costs 5.4 G against 15.1 G (2.8x). It returns `None` for a text-dump parser and for one carrying filters, where `into_elem_iter` remains the answer.
+
 * **`BgpkitParser::next_record_elems`**: iterates the elements of a record as borrowed views (`RecordElems`, `ElemRef`) that read the framework's own buffer. The AS path and community accessors allocate nothing; a dump entry's `next_hop()` and every `to_bgp_elem()` do, and an update's next hop is decoded once per record. It serves `TABLE_DUMP_V2` `RIB_AFI` records and `BGP4MP_AS4` message records; a record it cannot serve says so once, and a parser carrying filters refuses the path rather than return unfiltered elements. `ElemRef` exposes the hot fields directly, `to_bgp_elem` materialises the rest.
 
 ### Changed

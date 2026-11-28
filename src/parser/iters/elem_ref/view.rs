@@ -123,8 +123,11 @@ impl<'a> AsPathView<'a> {
     }
 
     /// Returns `true` if the path yields no AS numbers.
+    ///
+    /// Not the same question as [`AsPath::is_empty`], which asks whether the path has no *segments*:
+    /// a path made of one empty segment has a segment and no ASN. The name says which one this is.
     #[inline]
-    pub fn is_empty(&self) -> bool {
+    pub fn has_no_asns(&self) -> bool {
         self.iter().next().is_none()
     }
 
