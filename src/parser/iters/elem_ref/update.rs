@@ -2,6 +2,10 @@
 //!
 //! The NLRI sections and the attribute walk go through the owned parsers, so a family, a next-hop
 //! width or an ADD-PATH guess behaves the same here as it does on the owned path.
+//!
+//! This walk is what makes a borrowed read of an update possible, and it is on the hot path of
+//! `BgpkitParser::count_elems` and of the CLI's element count: both walk these entries without
+//! building an owned element. `into_elem_iter` deliberately stays on the owned path for updates.
 
 use super::*;
 
