@@ -86,7 +86,16 @@ impl RelevantAttributes {
 fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
     // The AGGREGATOR/AS4_AGGREGATOR pair needs the RFC 6793 rule, and the same rule decides what
     // `Attributes::aggregator` reports, so take it from there instead of re-deriving it here.
-    let aggregator = attributes.aggregator();
+    // Most updates carry neither attribute, and `aggregator()` walks the whole list, so check the
+    // attribute mask first; the result is the same either way, since a record without either
+    // attribute has no aggregator to report.
+    let aggregator = if attributes.has_attr(AttrType::AGGREGATOR)
+        || attributes.has_attr(AttrType::AS4_AGGREGATOR)
+    {
+        attributes.aggregator()
+    } else {
+        None
+    };
     let mut as_path = None;
     let mut as4_path = None;
     let mut origin = None;

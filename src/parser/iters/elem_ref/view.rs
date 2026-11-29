@@ -158,14 +158,11 @@ impl<'a> AsPathView<'a> {
                 lead_remaining: 0,
                 tail: wire,
             },
-            AsPathSource::Merged { as_path, as4_path } => {
-                let lead_remaining = wire_route_len(as_path) - wire_route_len(as4_path);
-                AsPathSegments {
-                    lead: if lead_remaining > 0 { as_path } else { &[] },
-                    lead_remaining,
-                    tail: as4_path,
-                }
-            }
+            AsPathSource::Merged { as_path, as4_path } => AsPathSegments {
+                lead: as_path,
+                lead_remaining: wire_route_len(as_path) - wire_route_len(as4_path),
+                tail: as4_path,
+            },
         }
     }
 
@@ -287,44 +284,84 @@ pub(super) struct AsPathSegments<'a> {
     tail: &'a [u8],
 }
 
+impl<'a> AsPathSegments<'a> {
+    /// The next segment of the leading `AS_PATH` part the merge prepends, or `None` when that part
+    /// contributes nothing more (either it is used up, or the merge boundary has been reached).
+    #[inline]
+    fn next_lead(&mut self) -> Option<AsPathSegmentRef<'a>> {
+        if self.lead.len() < 2 {
+            return None;
+        }
+        let code = self.lead[0];
+        let count = self.lead[1] as usize;
+        let end = 2 + count * 4;
+        // Every caller validates the attribute before it builds this, so `end` fits today. Stopping
+        // instead of slicing past the end keeps a caller that skips validation from turning an input
+        // count into a panic.
+        if end > self.lead.len() {
+            self.lead = &[];
+            return None;
+        }
+
+        let seg_type = AsPathSegmentType::from_wire(code);
+        let route_asns = match seg_type {
+            AsPathSegmentType::AsSequence => count,
+            AsPathSegmentType::AsSet => 1,
+            AsPathSegmentType::ConfedSequence | AsPathSegmentType::ConfedSet => 0,
+        };
+
+        if route_asns == 0 {
+            // RFC 6793 §4.2.3 keeps a confederation segment that is leading or adjacent to the
+            // prepended part, even when the prepended count is already zero.
+            let asn_bytes = &self.lead[2..end];
+            self.lead = &self.lead[end..];
+            return Some(AsPathSegmentRef {
+                seg_type,
+                asn_bytes,
+            });
+        }
+
+        if self.lead_remaining == 0 {
+            // The first route-bearing segment past the boundary belongs to the AS4_PATH side of the
+            // merge, so the AS_PATH part ends here and reading continues in `tail`.
+            self.lead = &[];
+            return None;
+        }
+
+        if route_asns <= self.lead_remaining {
+            let asn_bytes = &self.lead[2..end];
+            self.lead = &self.lead[end..];
+            self.lead_remaining -= route_asns;
+            return Some(AsPathSegmentRef {
+                seg_type,
+                asn_bytes,
+            });
+        }
+
+        // Only an AS_SEQUENCE can exceed the remaining count: an AS_SET counts as one route ASN and
+        // a confederation segment as none. Cut it after the remaining ASNs and stop; a confederation
+        // segment cannot follow an AS_SEQUENCE in a legal path, so nothing past it can be adjacent to
+        // the prepended part.
+        let take = self.lead_remaining * 4;
+        let asn_bytes = &self.lead[2..2 + take];
+        self.lead = &[];
+        self.lead_remaining = 0;
+        Some(AsPathSegmentRef {
+            seg_type,
+            asn_bytes,
+        })
+    }
+}
+
 impl<'a> Iterator for AsPathSegments<'a> {
     type Item = AsPathSegmentRef<'a>;
 
+    /// Yields the segments in `AsPath::merge_aspath_as4path` order: the leading part of `AS_PATH`
+    /// the merge prepends (cut where RFC 6793 §4.2.3 cuts it), then `AS4_PATH`.
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.lead_remaining > 0 && self.lead.len() >= 2 {
-            let code = self.lead[0];
-            let count = self.lead[1] as usize;
-            let end = 2 + count * 4;
-            let full_asn_bytes = &self.lead[2..end];
-            self.lead = &self.lead[end..];
-
-            let seg_type = AsPathSegmentType::from_wire(code);
-            let route_asns = match seg_type {
-                AsPathSegmentType::AsSequence => count,
-                AsPathSegmentType::AsSet => 1,
-                AsPathSegmentType::ConfedSequence | AsPathSegmentType::ConfedSet => 0,
-            };
-
-            if route_asns <= self.lead_remaining {
-                self.lead_remaining -= route_asns;
-                if self.lead_remaining == 0 {
-                    self.lead = &[];
-                }
-                return Some(AsPathSegmentRef {
-                    seg_type,
-                    asn_bytes: full_asn_bytes,
-                });
-            } else {
-                // Only AS_SEQUENCE can straddle the leading count boundary (RFC 6793 §4.2.3).
-                let take_bytes = self.lead_remaining * 4;
-                self.lead_remaining = 0;
-                self.lead = &[];
-                return Some(AsPathSegmentRef {
-                    seg_type,
-                    asn_bytes: &full_asn_bytes[..take_bytes],
-                });
-            }
+        if let Some(segment) = self.next_lead() {
+            return Some(segment);
         }
 
         if self.tail.len() >= 2 {
@@ -434,11 +471,7 @@ pub(super) fn merged_wire_origins<'a>(as_path: &'a [u8], as4_path: &'a [u8]) -> 
     }
 
     let segs = AsPathSegments {
-        lead: if wire_route_len(as_path) > wire_route_len(as4_path) {
-            as_path
-        } else {
-            &[]
-        },
+        lead: as_path,
         lead_remaining: wire_route_len(as_path) - wire_route_len(as4_path),
         tail: as4_path,
     };
@@ -875,5 +908,197 @@ impl Iterator for CommunitiesIter<'_> {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod merged_lead_tests {
+    use super::*;
+
+    /// One wire segment; `kind` is the wire type code, and confederation segments carry their ASNs
+    /// the same way a sequence does but contribute none to the route length.
+    fn seg(kind: u8, asns: &[u32]) -> Vec<u8> {
+        let mut out = vec![kind, asns.len() as u8];
+        for asn in asns {
+            out.extend_from_slice(&asn.to_be_bytes());
+        }
+        out
+    }
+
+    fn seg_type_code(seg_type: AsPathSegmentType) -> u8 {
+        match seg_type {
+            AsPathSegmentType::AsSet => AS_PATH_AS_SET,
+            AsPathSegmentType::AsSequence => AS_PATH_AS_SEQUENCE,
+            AsPathSegmentType::ConfedSequence => AS_PATH_CONFED_SEQUENCE,
+            AsPathSegmentType::ConfedSet => AS_PATH_CONFED_SET,
+        }
+    }
+
+    fn owned_seg_code(seg: &AsPathSegment) -> u8 {
+        match seg {
+            AsPathSegment::AsSet(_) => AS_PATH_AS_SET,
+            AsPathSegment::AsSequence(_) => AS_PATH_AS_SEQUENCE,
+            AsPathSegment::ConfedSequence(_) => AS_PATH_CONFED_SEQUENCE,
+            AsPathSegment::ConfedSet(_) => AS_PATH_CONFED_SET,
+        }
+    }
+
+    fn words(bytes: &[u8]) -> Vec<u32> {
+        bytes_as_be_u32_words(bytes)
+            .iter()
+            .map(|word| word.get())
+            .collect()
+    }
+
+    /// The borrowed segments as `(wire type, ASNs)`, built the way `AsPathView` builds them.
+    fn borrowed_segments(as_path: &[u8], as4_path: &[u8]) -> Vec<(u8, Vec<u32>)> {
+        let segs = AsPathSegments {
+            lead: as_path,
+            lead_remaining: wire_route_len(as_path) - wire_route_len(as4_path),
+            tail: as4_path,
+        };
+        segs.map(|seg| (seg_type_code(seg.seg_type), words(seg.asn_bytes)))
+            .collect()
+    }
+
+    /// `AsPath::merge_aspath_as4path` on the same two wire paths.
+    fn owned_segments(as_path: &[u8], as4_path: &[u8]) -> Vec<(u8, Vec<u32>)> {
+        let merged = AsPath::merge_aspath_as4path(
+            &wire_to_owned_as_path(as_path),
+            &wire_to_owned_as_path(as4_path),
+        );
+        merged
+            .segments
+            .iter()
+            .map(|seg| {
+                (
+                    owned_seg_code(seg),
+                    seg.as_ref().iter().map(|asn| asn.to_u32()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// The rule `AsPath::coalesce` applies, on the borrowed list.
+    ///
+    /// `AsPathSegments` yields the merge's segments before coalescing, because the ASN stream it
+    /// feeds is the same either way; applying the rule here is what makes the two lists comparable
+    /// boundary for boundary.
+    fn coalesce(segs: Vec<(u8, Vec<u32>)>) -> Vec<(u8, Vec<u32>)> {
+        let mut out: Vec<(u8, Vec<u32>)> = Vec::new();
+        for (code, asns) in segs {
+            let is_sequence = matches!(code, AS_PATH_AS_SEQUENCE | AS_PATH_CONFED_SEQUENCE);
+            if is_sequence && asns.is_empty() {
+                continue;
+            }
+            match out.last_mut() {
+                Some((prev_code, prev_asns)) if is_sequence && *prev_code == code => {
+                    prev_asns.extend(asns);
+                }
+                _ => out.push((code, asns)),
+            }
+        }
+        out
+    }
+
+    fn flatten(segs: &[(u8, Vec<u32>)]) -> Vec<u32> {
+        segs.iter()
+            .flat_map(|(_, asns)| asns.iter().copied())
+            .collect()
+    }
+
+    /// Pin the borrowed iterator to the owned merge: the ASN stream must be identical, and so must
+    /// the segment boundaries once the pre-coalesce list is coalesced. `AsPathView::iter`,
+    /// `to_vec` and `has_no_asns` read the ASN stream, while `segments` and `to_as_path` read the
+    /// coalesced one, so a disagreement is observable through either pair.
+    fn assert_matches_owned_merge(as_path: &[u8], as4_path: &[u8]) {
+        let borrowed = borrowed_segments(as_path, as4_path);
+        let owned = owned_segments(as_path, as4_path);
+        assert_eq!(
+            flatten(&borrowed),
+            flatten(&owned),
+            "borrowed ASN stream differs from the owned merge"
+        );
+        assert_eq!(
+            coalesce(borrowed),
+            owned,
+            "borrowed segments differ from the owned merge"
+        );
+    }
+
+    fn origins(as_path: &[u8], as4_path: &[u8]) -> Vec<u32> {
+        merged_wire_origins(as_path, as4_path)
+            .to_vec()
+            .into_iter()
+            .map(|asn| asn.to_u32())
+            .collect()
+    }
+
+    /// RFC 6793 §4.2.3 keeps a leading AS_CONFED_SEQUENCE even when nothing is prepended, so the
+    /// borrowed view must emit it at `lead_remaining == 0` instead of dropping it.
+    #[test]
+    fn merged_lead_keeps_a_leading_confederation_segment() {
+        let as_path = [
+            seg(AS_PATH_CONFED_SEQUENCE, &[64512]),
+            seg(AS_PATH_AS_SEQUENCE, &[23456]),
+        ]
+        .concat();
+        let as4_path = seg(AS_PATH_AS_SEQUENCE, &[70000]);
+
+        assert_eq!(
+            wire_route_len(&as_path) - wire_route_len(&as4_path),
+            0,
+            "this shape is the zero-prepend case the guard has to cover"
+        );
+        assert_eq!(
+            borrowed_segments(&as_path, &as4_path),
+            vec![
+                (AS_PATH_CONFED_SEQUENCE, vec![64512]),
+                (AS_PATH_AS_SEQUENCE, vec![70000]),
+            ]
+        );
+        assert_eq!(origins(&as_path, &as4_path), vec![70000]);
+        assert_matches_owned_merge(&as_path, &as4_path);
+    }
+
+    /// A confederation segment adjacent to the prepended part survives as well, and the borrowed
+    /// origin view must agree that a trailing one contributes no origin.
+    #[test]
+    fn merged_lead_keeps_a_confederation_segment_after_the_prepended_part() {
+        let as_path = [
+            seg(AS_PATH_AS_SEQUENCE, &[64500]),
+            seg(AS_PATH_CONFED_SEQUENCE, &[64512]),
+        ]
+        .concat();
+        let as4_path: Vec<u8> = Vec::new();
+
+        assert_eq!(
+            borrowed_segments(&as_path, &as4_path),
+            vec![
+                (AS_PATH_AS_SEQUENCE, vec![64500]),
+                (AS_PATH_CONFED_SEQUENCE, vec![64512]),
+            ]
+        );
+        assert!(origins(&as_path, &as4_path).is_empty());
+        assert_matches_owned_merge(&as_path, &as4_path);
+    }
+
+    /// A straddling AS_SEQUENCE is cut after the remaining count; the segment's own count field
+    /// still describes the full segment, so the iterator must not index past the cut.
+    #[test]
+    fn merged_lead_cuts_a_straddling_sequence() {
+        let as_path = seg(AS_PATH_AS_SEQUENCE, &[1, 2, 3]);
+        let as4_path = seg(AS_PATH_AS_SEQUENCE, &[70000]);
+
+        assert_eq!(wire_route_len(&as_path) - wire_route_len(&as4_path), 2);
+        assert_eq!(
+            borrowed_segments(&as_path, &as4_path),
+            vec![
+                (AS_PATH_AS_SEQUENCE, vec![1, 2]),
+                (AS_PATH_AS_SEQUENCE, vec![70000]),
+            ]
+        );
+        assert_eq!(origins(&as_path, &as4_path), vec![70000]);
+        assert_matches_owned_merge(&as_path, &as4_path);
     }
 }

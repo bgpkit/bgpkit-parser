@@ -1524,6 +1524,34 @@ mod tests {
         assert!(attrs.as_path.is_none());
     }
 
+    /// Two MP_UNREACH_NLRI attributes: the first decodable copy is the value, as on the element
+    /// path. A last-wins read would report the second prefix for a withdrawal that only the first
+    /// one covers.
+    #[test]
+    fn selective_attribute_parser_keeps_the_first_mp_unreach_nlri() {
+        let first = NetworkPrefix::from_str("203.0.113.0/24").unwrap();
+        let second = NetworkPrefix::from_str("198.51.100.0/24").unwrap();
+        let mut attributes = Attributes::default();
+        attributes.add_attr(AttributeValue::MpUnreachNlri(Nlri::new_unreachable(first)).into());
+        attributes.add_attr(AttributeValue::MpUnreachNlri(Nlri::new_unreachable(second)).into());
+
+        let attrs = parse_route_attributes(
+            attributes.encode(AsnLength::Bits32).unwrap(),
+            &AsnLength::Bits32,
+            false,
+            RouteAttributeContext {
+                afi: None,
+                safi: None,
+                prefixes: None,
+                is_announcement: Some(false),
+                has_standard_nlri: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(attrs.withdrawn, vec![first]);
+    }
+
     #[test]
     fn route_iterator_matches_elem_projection_for_table_dump() {
         let bytes = table_dump_record().encode().unwrap().to_vec();

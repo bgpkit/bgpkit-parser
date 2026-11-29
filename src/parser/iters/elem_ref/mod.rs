@@ -1354,6 +1354,44 @@ mod wire_parity_tests {
         assert_eq!(other, 0, "the second ORIGIN must not decide the filter");
     }
 
+    /// The record-level prefilter keeps the first decodable AS_PATH, like the element path and
+    /// `get_relevant_attributes`. A last-wins read decides the filter from the second path and skips
+    /// a record whose element matched, which is silent data loss rather than a slower query.
+    #[test]
+    fn duplicate_as_path_filter_matches_the_element_origin() {
+        let attributes: Vec<u8> = [
+            origin_igp(),
+            as_path_typed(2, &[64500, 64496]),
+            as_path_typed(2, &[64511]),
+            mp_reach([192, 0, 2, 200], [203, 0, 113]),
+        ]
+        .concat();
+        let wire = mrt(
+            Bgp4MpType::MessageAs4,
+            bgp4mp_body(
+                AsnLength::Bits32,
+                Afi::Ipv4,
+                2,
+                &update_payload(&[], &attributes, &[]),
+            ),
+        );
+
+        let unfiltered = crate::BgpkitParser::from_reader(Cursor::new(wire.clone()))
+            .into_elem_iter()
+            .count();
+        assert_eq!(unfiltered, 1);
+
+        let filtered = crate::BgpkitParser::from_reader(Cursor::new(wire))
+            .add_filter("origin_asn", "64496")
+            .expect("origin_asn filter")
+            .into_elem_iter()
+            .count();
+        assert_eq!(
+            filtered, unfiltered,
+            "the record prefilter must read the AS_PATH the element reports"
+        );
+    }
+
     /// `BgpRouteElem` is built by a different attribute walk than the elements, so a duplicate
     /// AS_PATH or MP_REACH_NLRI must resolve the same way in both or the two iterators describe
     /// different routes for one record.
