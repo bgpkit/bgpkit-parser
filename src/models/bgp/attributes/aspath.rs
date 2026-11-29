@@ -670,14 +670,12 @@ impl AsPath {
         let mut leading = aspath.route_len() - as4path.route_len();
         let mut new_segs: Vec<AsPathSegment> = vec![];
         for seg in &aspath.segments {
-            if leading == 0 {
-                break;
-            }
             match seg.route_len() {
-                // Confederation segments contribute no AS numbers to the
-                // route and stay adjacent to the prepended part
-                // (RFC 6793 §4.2.3); empty segments carry no information.
+                // Confederation segments contribute no AS numbers to the route. RFC 6793 §4.2.3
+                // keeps a leading one, and any adjacent to the prepended part, so they are kept
+                // even when `leading` has already reached zero.
                 0 => new_segs.push(seg.clone()),
+                _ if leading == 0 => break,
                 n if n <= leading => {
                     new_segs.push(seg.clone());
                     leading -= n;
@@ -1063,6 +1061,36 @@ mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::collections::HashSet;
     use std::hash::{Hash, Hasher};
+
+    #[test]
+    fn merge_keeps_a_leading_confederation_segment() {
+        // RFC 6793 §4.2.3: a leading AS_CONFED_SEQUENCE is prepended even when no AS number from
+        // the 2-octet AS_PATH is needed, which happens when both paths have the same route length.
+        let aspath = AsPath {
+            segments: vec![
+                AsPathSegment::ConfedSequence(vec![Asn::from(64512u32)].into()),
+                AsPathSegment::AsSequence(vec![Asn::from(23456u32)].into()),
+            ]
+            .into(),
+        };
+        let as4_path = AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![Asn::from(70000u32)].into())].into(),
+        };
+
+        let merged = AsPath::merge_aspath_as4path(&aspath, &as4_path);
+        assert!(
+            matches!(
+                merged.segments.first(),
+                Some(AsPathSegment::ConfedSequence(_))
+            ),
+            "the leading confederation segment must survive the merge"
+        );
+        assert_eq!(merged.route_len(), 1);
+        assert_eq!(
+            merged.iter_origins().collect::<Vec<_>>(),
+            vec![Asn::from(70000u32)]
+        );
+    }
 
     #[test]
     fn test_aspath_as4path_merge() {

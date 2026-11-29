@@ -71,12 +71,16 @@ fn read_entry(attrs: &[u8]) -> EntryFacts<'_> {
             // The owned path keeps the earlier value when a later attribute of the same type cannot
             // be parsed: the malformed one becomes raw bytes in `unknown`.
             1 => {
-                if let Some(at) = body.first().filter(|at| **at <= 2) {
-                    facts.origin_at = Some(*at);
+                // First decodable copy wins, matching `get_relevant_attributes`: the element path
+                // must not filter on a different ORIGIN than the one it reports.
+                if facts.origin_at.is_none() {
+                    if let Some(at) = body.first().filter(|at| **at <= 2) {
+                        facts.origin_at = Some(*at);
+                    }
                 }
             }
             2 => {
-                if path_validates(body) {
+                if facts.path.is_none() && path_validates(body) {
                     facts.path = Some(body);
                 }
             }

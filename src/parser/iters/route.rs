@@ -54,6 +54,10 @@ fn parse_route_attributes(
     let mut as4_path = None;
     let mut announced = Vec::new();
     let mut withdrawn = Vec::new();
+    // Duplicate attributes keep the first decodable copy, matching `get_relevant_attributes` and
+    // `ElemRef`; this path feeds `BgpRouteElem`, which must agree with them for the same record.
+    let mut seen_announced = false;
+    let mut seen_withdrawn = false;
 
     while data.remaining() >= 3 {
         let flags = AttrFlags::from_bits_retain(data.read_u8()?);
@@ -79,10 +83,14 @@ fn parse_route_attributes(
         let attr_data = data.split_to(attr_length);
         let result = match attr_type {
             AttrType::AS_PATH => parse_as_path(attr_data, asn_len).map(|path| {
-                as_path = Some(path);
+                if as_path.is_none() {
+                    as_path = Some(path);
+                }
             }),
             AttrType::AS4_PATH => parse_as_path(attr_data, &AsnLength::Bits32).map(|path| {
-                as4_path = Some(path);
+                if as4_path.is_none() {
+                    as4_path = Some(path);
+                }
             }),
             AttrType::MP_REACHABLE_NLRI => parse_nlri(
                 attr_data,
@@ -93,8 +101,11 @@ fn parse_route_attributes(
                 add_path,
             )
             .map(|attr| {
-                if let AttributeValue::MpReachNlri(nlri) = attr {
-                    announced = nlri.prefixes;
+                if !seen_announced {
+                    if let AttributeValue::MpReachNlri(nlri) = attr {
+                        seen_announced = true;
+                        announced = nlri.prefixes;
+                    }
                 }
             }),
             AttrType::MP_UNREACHABLE_NLRI => parse_nlri(
@@ -106,8 +117,11 @@ fn parse_route_attributes(
                 add_path,
             )
             .map(|attr| {
-                if let AttributeValue::MpUnreachNlri(nlri) = attr {
-                    withdrawn = nlri.prefixes;
+                if !seen_withdrawn {
+                    if let AttributeValue::MpUnreachNlri(nlri) = attr {
+                        seen_withdrawn = true;
+                        withdrawn = nlri.prefixes;
+                    }
                 }
             }),
             _ => Ok(()),

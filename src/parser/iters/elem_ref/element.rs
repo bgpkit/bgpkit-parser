@@ -599,13 +599,13 @@ impl<'a> ElemRef<'a> {
                                 undecoded = true;
                             }
                         }
-                        // Type 7 carries a 2-octet ASN and type 18 a 4-octet one, so each is decoded
-                        // with its own width. The pair is resolved after the walk, the way
-                        // `Attributes::aggregator` resolves it.
+                        // The borrowed path serves only 4-octet-ASN records: TABLE_DUMP_V2 RIB
+                        // entries and BGP4MP AS4 updates. In both, AGGREGATOR carries a 4-octet
+                        // ASN, so decoding it at 2 octets would warn on every ordinary attribute.
                         AttrType::AGGREGATOR => {
                             match crate::parser::bgp::attributes::parse_aggregator_slice(
                                 bytes::Bytes::copy_from_slice(val),
-                                &AsnLength::Bits16,
+                                &AsnLength::Bits32,
                             ) {
                                 Ok(decoded) => {
                                     aggregator.get_or_insert(decoded);

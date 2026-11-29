@@ -1324,6 +1324,55 @@ mod wire_parity_tests {
         )
     }
 
+    /// The record-level attribute prefilter reads the same attribute block as the element path,
+    /// so it must resolve a duplicate ORIGIN the same way. Last-wins here dropped records whose
+    /// elements matched the filter, which is silent data loss rather than a slower query.
+    #[test]
+    fn duplicate_origin_filter_matches_the_element_origin() {
+        let wire = duplicate_update_record(false);
+        let elems: Vec<_> = crate::BgpkitParser::from_reader(Cursor::new(wire.clone()))
+            .into_elem_iter()
+            .collect();
+        assert_eq!(elems.len(), 1);
+        assert_eq!(elems[0].origin, Some(crate::models::Origin::IGP));
+
+        let filtered = crate::BgpkitParser::from_reader(Cursor::new(wire.clone()))
+            .add_filter("origin", "igp")
+            .expect("origin filter")
+            .into_elem_iter()
+            .count();
+        assert_eq!(
+            filtered, 1,
+            "the record prefilter dropped an element the filter matches"
+        );
+
+        let other = crate::BgpkitParser::from_reader(Cursor::new(wire))
+            .add_filter("origin", "egp")
+            .expect("origin filter")
+            .into_elem_iter()
+            .count();
+        assert_eq!(other, 0, "the second ORIGIN must not decide the filter");
+    }
+
+    /// `BgpRouteElem` is built by a different attribute walk than the elements, so a duplicate
+    /// AS_PATH or MP_REACH_NLRI must resolve the same way in both or the two iterators describe
+    /// different routes for one record.
+    #[test]
+    fn duplicate_attributes_match_the_route_iterator() {
+        let wire = duplicate_update_record(true);
+        let elem = crate::BgpkitParser::from_reader(Cursor::new(wire.clone()))
+            .into_elem_iter()
+            .next()
+            .expect("element");
+        let route = crate::BgpkitParser::from_reader(Cursor::new(wire))
+            .into_route_iter()
+            .next()
+            .expect("route");
+
+        assert_eq!(route.prefix, elem.prefix);
+        assert_eq!(route.as_path.as_deref(), elem.as_path.as_ref());
+    }
+
     /// The owned element path: the record iterator plus `Elementor`. `into_elem_iter` materialises
     /// RIB records from this borrowed view, so it cannot be the reference for a dump record.
     fn owned_record_elems(wire: &[u8]) -> Vec<BgpElem> {
