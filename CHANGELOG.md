@@ -20,6 +20,10 @@ All notable changes to this project will be documented in this file.
 
 * **A skipped record no longer reports a parse error**: when a filter decides a record from its header or attribute bytes, that record is never parsed, so a malformed record the filter rejects no longer logs a parse error, a Zebra-compatibility warning, or an attribute-truncation warning. A record that is parsed and then fails reports the error once, and iteration continues with the record behind it. Output is unchanged.
 
+### Fixed
+
+* **RTR Router Key PDU wire layout was shifted by two octets in both directions**: [RFC 8210 §5.10](https://datatracker.ietf.org/doc/html/rfc8210#section-5.10) places `flags` and the reserved zero byte in bytes 2 and 3 of the 8-byte common header, followed by the 20-byte Subject Key Identifier at `8..28`, the 4-byte ASN at `28..32`, and the Subject Public Key Info at `32..`. Both `parse_rtr_pdu` and `RtrRouterKey::encode` instead treated `flags` and `zero` as two payload bytes after an all-zero header session field (`flags` at byte 8, SKI at `10..30`, ASN at `30..34`, SPKI at `34..`), so decoding a conforming PDU read `SKI[0]` as `flags` and built the ASN from the last two SKI octets plus the high two octets of the real ASN, while encoding wrote header `flags = 0` (which peers read as a withdrawal) with the key fields shifted by two octets. Both directions now use the RFC 8210 offsets (`flags` in header byte 2, zero in byte 3, SKI at `8..28`, ASN at `28..32`, SPKI at `32..`), and `RTR_ROUTER_KEY_MIN_LEN` drops from `34` to `32` to match the fixed layout. ([#370](https://github.com/bgpkit/bgpkit-parser/issues/370))
+
 ## v0.24.0 - 2026-11-06
 
 ### Breaking changes
