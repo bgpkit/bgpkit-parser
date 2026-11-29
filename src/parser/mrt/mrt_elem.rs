@@ -84,17 +84,30 @@ impl RelevantAttributes {
 /// The values are moved out of the attribute list in place rather than by consuming it, which
 /// avoids copying every (large) [`AttributeValue`] once more on the way through.
 fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
+    // The AGGREGATOR/AS4_AGGREGATOR pair needs the RFC 6793 rule, and the same rule decides what
+    // `Attributes::aggregator` reports, so take it from there instead of re-deriving it here.
+    // Most updates carry neither attribute, and `aggregator()` walks the whole list, so check the
+    // attribute mask first; the result is the same either way, since a record without either
+    // attribute has no aggregator to report.
+    let aggregator = if attributes.has_attr(AttrType::AGGREGATOR)
+        || attributes.has_attr(AttrType::AS4_AGGREGATOR)
+    {
+        attributes.aggregator()
+    } else {
+        None
+    };
     let mut as_path = None;
     let mut as4_path = None;
     let mut origin = None;
     let mut next_hop = None;
-    let mut local_pref = Some(0);
-    let mut med = Some(0);
+    let mut local_pref = None;
+    let mut med = None;
     let mut atomic = false;
-    let mut aggregator = None;
     let mut announced_prefixes = Vec::new();
     let mut announced_next_hop = None;
     let mut withdrawn_prefixes = Vec::new();
+    let mut seen_mp_reach = false;
+    let mut seen_mp_unreach = false;
     let mut otc = None;
     let mut unknown = vec![];
     let mut deprecated = vec![];
@@ -108,12 +121,31 @@ fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
 
     for attr in attributes.inner.iter_mut() {
         match &mut attr.value {
-            AttributeValue::Origin(v) => origin = Some(*v),
-            AttributeValue::AsPath(path) => as_path = Some(std::mem::take(path)),
-            AttributeValue::As4Path(path) => as4_path = Some(std::mem::take(path)),
-            AttributeValue::NextHop(v) => next_hop = Some(*v),
-            AttributeValue::MultiExitDiscriminator(v) => med = Some(*v),
-            AttributeValue::LocalPreference(v) => local_pref = Some(*v),
+            // A duplicate attribute keeps the first occurrence, which is what the accessors on
+            // `Attributes` report. RFC 4271 forbids duplicates; the parser warns about them, and
+            // every element path must answer with the same copy.
+            AttributeValue::Origin(v) => {
+                origin.get_or_insert(*v);
+            }
+            AttributeValue::AsPath(path) => {
+                if as_path.is_none() {
+                    as_path = Some(std::mem::take(path));
+                }
+            }
+            AttributeValue::As4Path(path) => {
+                if as4_path.is_none() {
+                    as4_path = Some(std::mem::take(path));
+                }
+            }
+            AttributeValue::NextHop(v) => {
+                next_hop.get_or_insert(*v);
+            }
+            AttributeValue::MultiExitDiscriminator(v) => {
+                med.get_or_insert(*v);
+            }
+            AttributeValue::LocalPreference(v) => {
+                local_pref.get_or_insert(*v);
+            }
             AttributeValue::AtomicAggregate => atomic = true,
             AttributeValue::Communities(v) => {
                 communities_vec.extend(v.drain(..).map(MetaCommunity::Plain))
@@ -127,17 +159,24 @@ fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
             AttributeValue::LargeCommunities(v) => {
                 communities_vec.extend(v.drain(..).map(MetaCommunity::Large))
             }
-            AttributeValue::Aggregator { asn, id } | AttributeValue::As4Aggregator { asn, id } => {
-                aggregator = Some((*asn, *id))
-            }
+            // Resolved above through `Attributes::aggregator()`.
+            AttributeValue::Aggregator { .. } | AttributeValue::As4Aggregator { .. } => {}
             AttributeValue::MpReachNlri(nlri) => {
-                announced_prefixes = std::mem::take(&mut nlri.prefixes);
-                announced_next_hop = nlri.next_hop.as_ref().map(NextHopAddress::global_addr);
+                if !seen_mp_reach {
+                    seen_mp_reach = true;
+                    announced_prefixes = std::mem::take(&mut nlri.prefixes);
+                    announced_next_hop = nlri.next_hop.as_ref().map(NextHopAddress::global_addr);
+                }
             }
             AttributeValue::MpUnreachNlri(nlri) => {
-                withdrawn_prefixes = std::mem::take(&mut nlri.prefixes)
+                if !seen_mp_unreach {
+                    seen_mp_unreach = true;
+                    withdrawn_prefixes = std::mem::take(&mut nlri.prefixes);
+                }
             }
-            AttributeValue::OnlyToCustomer(o) => otc = Some(*o),
+            AttributeValue::OnlyToCustomer(o) => {
+                otc.get_or_insert(*o);
+            }
 
             AttributeValue::Unknown(t) | AttributeValue::Raw(t) => {
                 unknown.push(take_raw(t));
@@ -173,8 +212,9 @@ fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
         origin,
         // If the next_hop is not set, we try to get it from the announced NLRI.
         next_hop: next_hop.or(announced_next_hop),
-        local_pref,
-        med,
+        // Elements keep the historical default of 0 when the attribute is absent.
+        local_pref: local_pref.or(Some(0)),
+        med: med.or(Some(0)),
         communities,
         atomic,
         aggregator,
@@ -751,10 +791,14 @@ impl Elementor {
 }
 
 fn table_dump_to_elem(msg: TableDumpMessage) -> BgpElem {
-    let attrs = get_relevant_attributes(msg.attributes);
+    let mut attrs = get_relevant_attributes(msg.attributes);
 
-    let origin_asns = attrs
-        .as_path
+    // TABLE_DUMP v1 carries the same attributes as a v2 RIB entry, so an AS_PATH made of AS_TRANS
+    // plus an AS4_PATH has to be merged here as well; reading `as_path` directly reported the
+    // 2-byte path (origin AS23456) for every 32-bit network in an old dump.
+    let path = attrs.path();
+
+    let origin_asns = path
         .as_ref()
         .map(|as_path| as_path.iter_origins().collect());
 
@@ -766,7 +810,7 @@ fn table_dump_to_elem(msg: TableDumpMessage) -> BgpElem {
         peer_bgp_id: None,
         prefix: msg.prefix,
         next_hop: attrs.next_hop,
-        as_path: attrs.as_path,
+        as_path: path,
         origin: attrs.origin,
         origin_asns,
         local_pref: attrs.local_pref,
@@ -908,6 +952,50 @@ mod tests {
         let o2: Option<u32> = None;
         assert_eq!(option_to_string(&o1), "1");
         assert_eq!(option_to_string(&o2), "");
+    }
+
+    fn attributes_of(values: Vec<AttributeValue>) -> Attributes {
+        let mut attributes = Attributes::default();
+        for value in values {
+            attributes.add_attr(value.into());
+        }
+        attributes
+    }
+
+    fn table_dump_message(attributes: Attributes) -> TableDumpMessage {
+        TableDumpMessage {
+            view_number: 0,
+            sequence_number: 0,
+            prefix: NetworkPrefix::from_str("192.0.2.0/24").unwrap(),
+            status: 1,
+            originated_time: 1_600_000_000,
+            peer_ip: IpAddr::from(Ipv4Addr::new(192, 0, 2, 1)),
+            peer_asn: Asn::new_32bit(64500),
+            attributes,
+        }
+    }
+
+    #[test]
+    fn table_dump_v1_merges_as4_path() {
+        // A TABLE_DUMP v1 record carries AS_TRANS in AS_PATH and the real 32-bit origin in
+        // AS4_PATH. Reading only AS_PATH reported origin AS23456 for such a network.
+        let attributes = attributes_of(vec![
+            AttributeValue::AsPath(AsPath::from_sequence([23456u32])),
+            AttributeValue::As4Path(AsPath::from_sequence([65010u32])),
+        ]);
+        let elem = table_dump_to_elem(table_dump_message(attributes));
+        assert_eq!(elem.as_path.unwrap().to_string(), "65010");
+        assert_eq!(elem.origin_asns.unwrap(), vec![Asn::from(65010u32)]);
+    }
+
+    #[test]
+    fn table_dump_v1_keeps_two_byte_path_without_as4_path() {
+        let attributes = attributes_of(vec![AttributeValue::AsPath(AsPath::from_sequence([
+            64500u32, 64501u32,
+        ]))]);
+        let elem = table_dump_to_elem(table_dump_message(attributes));
+        assert_eq!(elem.as_path.unwrap().to_string(), "64500 64501");
+        assert_eq!(elem.origin_asns.unwrap(), vec![Asn::from(64501u32)]);
     }
 
     #[test]
@@ -1454,5 +1542,132 @@ mod tests {
         let mut elems = pending();
         assert!(elems.next_elem(None).is_none());
         assert!(matches!(elems, PendingElems::Empty));
+    }
+
+    /// One path attribute with a one-octet length; the optional codes carry the optional bit.
+    fn duplicate_attr(code: u8, body: &[u8]) -> Vec<u8> {
+        let flags = match code {
+            4 | 7 | 14 | 17 | 18 | 35 => 0x80,
+            _ => 0x40,
+        };
+        let mut out = vec![flags, code, body.len() as u8];
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// A one-segment `AS_SEQUENCE` of 4-octet AS numbers.
+    fn as_path_attr_body(asns: &[u32]) -> Vec<u8> {
+        let mut body = vec![2u8, asns.len() as u8];
+        for asn in asns {
+            body.extend_from_slice(&asn.to_be_bytes());
+        }
+        body
+    }
+
+    fn mp_reach_attr_body(next_hop: [u8; 4], prefix: [u8; 3]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u16.to_be_bytes()); // AFI 1
+        body.push(1); // SAFI 1
+        body.push(4); // next-hop length
+        body.extend_from_slice(&next_hop);
+        body.push(0); // reserved
+        body.push(24);
+        body.extend_from_slice(&prefix);
+        body
+    }
+
+    /// Every attribute the element path reads, twice, with distinguishable values. The aggregator
+    /// pair appears in both orders because RFC 6793 §4.2.3 makes its answer depend on the type of
+    /// the attribute, never on where it sat in the block.
+    fn duplicate_attributes_wire(as4_aggregator_first: bool) -> Vec<u8> {
+        let mut parts = vec![
+            duplicate_attr(1, &[0]),
+            duplicate_attr(1, &[1]),
+            duplicate_attr(4, &100u32.to_be_bytes()),
+            duplicate_attr(4, &200u32.to_be_bytes()),
+            duplicate_attr(5, &300u32.to_be_bytes()),
+            duplicate_attr(5, &400u32.to_be_bytes()),
+            duplicate_attr(2, &as_path_attr_body(&[3356, 174])),
+            duplicate_attr(2, &as_path_attr_body(&[64500])),
+            duplicate_attr(17, &as_path_attr_body(&[400644])),
+            duplicate_attr(17, &as_path_attr_body(&[64510])),
+            duplicate_attr(3, &[192, 0, 2, 254]),
+            duplicate_attr(3, &[192, 0, 2, 253]),
+            duplicate_attr(35, &65001u32.to_be_bytes()),
+            duplicate_attr(35, &65002u32.to_be_bytes()),
+            duplicate_attr(14, &mp_reach_attr_body([192, 0, 2, 200], [203, 0, 113])),
+            duplicate_attr(14, &mp_reach_attr_body([192, 0, 2, 201], [198, 51, 100])),
+        ];
+        let mut aggregator = 23456u16.to_be_bytes().to_vec();
+        aggregator.extend_from_slice(&[192, 0, 2, 1]);
+        let mut as4_aggregator = 65010u32.to_be_bytes().to_vec();
+        as4_aggregator.extend_from_slice(&[192, 0, 2, 2]);
+        if as4_aggregator_first {
+            parts.push(duplicate_attr(18, &as4_aggregator));
+            parts.push(duplicate_attr(7, &aggregator));
+        } else {
+            parts.push(duplicate_attr(7, &aggregator));
+            parts.push(duplicate_attr(18, &as4_aggregator));
+        }
+        parts.concat()
+    }
+
+    /// RFC 4271 forbids duplicate path attributes, but the parser accepts them and records a
+    /// finding. Every reader must then answer with the same copy, and that copy is the first one:
+    /// the one the `Attributes` accessors report and the one the element path has to carry.
+    #[test]
+    fn duplicate_attributes_keep_the_first_occurrence() {
+        for as4_aggregator_first in [false, true] {
+            let attributes = crate::parser::bgp::attributes::parse_attributes(
+                Bytes::from(duplicate_attributes_wire(as4_aggregator_first)),
+                &AsnLength::Bits32,
+                false,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+            // The accessor answer.
+            assert_eq!(attributes.origin(), Origin::IGP);
+            assert_eq!(attributes.multi_exit_discriminator(), Some(100));
+            assert_eq!(attributes.local_preference(), Some(300));
+            assert_eq!(
+                attributes.next_hop(),
+                Some(IpAddr::from(Ipv4Addr::new(192, 0, 2, 254)))
+            );
+            assert_eq!(attributes.only_to_customer(), Some(Asn::from(65001u32)));
+            assert_eq!(attributes.as_path().unwrap().to_string(), "3356 174");
+            assert_eq!(attributes.as4_path().unwrap().to_string(), "400644");
+            // AS_TRANS in AGGREGATOR is replaced by the AS4_AGGREGATOR value in either order.
+            assert_eq!(
+                attributes.aggregator(),
+                Some((Asn::new_32bit(65010), Ipv4Addr::new(192, 0, 2, 2)))
+            );
+
+            // The element answer.
+            let mut relevant = get_relevant_attributes(attributes);
+            assert_eq!(relevant.origin, Some(Origin::IGP));
+            assert_eq!(relevant.med, Some(100));
+            assert_eq!(relevant.local_pref, Some(300));
+            assert_eq!(
+                relevant.next_hop,
+                Some(IpAddr::from(Ipv4Addr::new(192, 0, 2, 254)))
+            );
+            assert_eq!(relevant.only_to_customer, Some(Asn::from(65001u32)));
+            assert_eq!(
+                relevant.aggregator,
+                Some((Asn::new_32bit(65010), Ipv4Addr::new(192, 0, 2, 2)))
+            );
+            assert_eq!(
+                relevant
+                    .announced_prefixes
+                    .iter()
+                    .map(|prefix| prefix.prefix.to_string())
+                    .collect::<Vec<_>>(),
+                vec!["203.0.113.0/24".to_string()]
+            );
+            assert_eq!(relevant.path().unwrap().to_string(), "3356 400644");
+        }
     }
 }

@@ -54,6 +54,10 @@ fn parse_route_attributes(
     let mut as4_path = None;
     let mut announced = Vec::new();
     let mut withdrawn = Vec::new();
+    // Duplicate attributes keep the first decodable copy, matching `get_relevant_attributes` and
+    // `ElemRef`; this path feeds `BgpRouteElem`, which must agree with them for the same record.
+    let mut seen_announced = false;
+    let mut seen_withdrawn = false;
 
     while data.remaining() >= 3 {
         let flags = AttrFlags::from_bits_retain(data.read_u8()?);
@@ -79,10 +83,14 @@ fn parse_route_attributes(
         let attr_data = data.split_to(attr_length);
         let result = match attr_type {
             AttrType::AS_PATH => parse_as_path(attr_data, asn_len).map(|path| {
-                as_path = Some(path);
+                if as_path.is_none() {
+                    as_path = Some(path);
+                }
             }),
             AttrType::AS4_PATH => parse_as_path(attr_data, &AsnLength::Bits32).map(|path| {
-                as4_path = Some(path);
+                if as4_path.is_none() {
+                    as4_path = Some(path);
+                }
             }),
             AttrType::MP_REACHABLE_NLRI => parse_nlri(
                 attr_data,
@@ -93,8 +101,11 @@ fn parse_route_attributes(
                 add_path,
             )
             .map(|attr| {
-                if let AttributeValue::MpReachNlri(nlri) = attr {
-                    announced = nlri.prefixes;
+                if !seen_announced {
+                    if let AttributeValue::MpReachNlri(nlri) = attr {
+                        seen_announced = true;
+                        announced = nlri.prefixes;
+                    }
                 }
             }),
             AttrType::MP_UNREACHABLE_NLRI => parse_nlri(
@@ -106,8 +117,11 @@ fn parse_route_attributes(
                 add_path,
             )
             .map(|attr| {
-                if let AttributeValue::MpUnreachNlri(nlri) = attr {
-                    withdrawn = nlri.prefixes;
+                if !seen_withdrawn {
+                    if let AttributeValue::MpUnreachNlri(nlri) = attr {
+                        seen_withdrawn = true;
+                        withdrawn = nlri.prefixes;
+                    }
                 }
             }),
             _ => Ok(()),
@@ -1508,6 +1522,34 @@ mod tests {
         .unwrap();
 
         assert!(attrs.as_path.is_none());
+    }
+
+    /// Two MP_UNREACH_NLRI attributes: the first decodable copy is the value, as on the element
+    /// path. A last-wins read would report the second prefix for a withdrawal that only the first
+    /// one covers.
+    #[test]
+    fn selective_attribute_parser_keeps_the_first_mp_unreach_nlri() {
+        let first = NetworkPrefix::from_str("203.0.113.0/24").unwrap();
+        let second = NetworkPrefix::from_str("198.51.100.0/24").unwrap();
+        let mut attributes = Attributes::default();
+        attributes.add_attr(AttributeValue::MpUnreachNlri(Nlri::new_unreachable(first)).into());
+        attributes.add_attr(AttributeValue::MpUnreachNlri(Nlri::new_unreachable(second)).into());
+
+        let attrs = parse_route_attributes(
+            attributes.encode(AsnLength::Bits32).unwrap(),
+            &AsnLength::Bits32,
+            false,
+            RouteAttributeContext {
+                afi: None,
+                safi: None,
+                prefixes: None,
+                is_announcement: Some(false),
+                has_standard_nlri: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(attrs.withdrawn, vec![first]);
     }
 
     #[test]

@@ -193,8 +193,9 @@ pub(crate) fn fill_update_entries<'a>(
     // instead of once per element the record yields.
     warn_on_truncated_attribute(attrs);
 
-    // Each MP attribute is decoded here, once: the last one that decodes wins, as it does on the
-    // owned path, and the record's next hop comes out of the same decode.
+    // Each MP attribute is decoded here, once. A duplicate keeps the first occurrence that decodes,
+    // which is what `get_relevant_attributes` reports, and the record's next hop comes out of the
+    // same decode.
     let mut next_hop: Option<IpAddr> = None;
     let mut reach: Option<crate::models::Nlri> = None;
     let mut unreach: Option<crate::models::Nlri> = None;
@@ -207,11 +208,15 @@ pub(crate) fn fill_update_entries<'a>(
         match code {
             3 => {
                 let mut value = value;
-                if let Ok(address) = value.read_address(&Afi::Ipv4) {
-                    plain_next_hop = Some(address);
+                if plain_next_hop.is_none() {
+                    if let Ok(address) = value.read_address(&Afi::Ipv4) {
+                        plain_next_hop = Some(address);
+                    }
                 }
             }
-            14 => {
+            14 if reach.is_none() => {
+                // The first decodable `MP_REACH_NLRI` decides, even when it carries no next hop, so a
+                // later one must not fill the gap.
                 if let Ok(crate::models::AttributeValue::MpReachNlri(nlri)) =
                     crate::parser::bgp::attributes::parse_nlri(
                         bytes::Bytes::copy_from_slice(value),
@@ -226,7 +231,7 @@ pub(crate) fn fill_update_entries<'a>(
                     reach = Some(nlri);
                 }
             }
-            15 => {
+            15 if unreach.is_none() => {
                 if let Ok(crate::models::AttributeValue::MpUnreachNlri(nlri)) =
                     crate::parser::bgp::attributes::parse_nlri(
                         bytes::Bytes::copy_from_slice(value),

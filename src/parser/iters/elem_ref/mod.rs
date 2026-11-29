@@ -960,7 +960,7 @@ mod wire_parity_tests {
     /// One path attribute with a one-octet length. Optional attributes need the optional bit, or
     /// the parser treats the flag byte as a validation finding and drops the attribute.
     fn attr(code: u8, body: &[u8]) -> Vec<u8> {
-        let optional = matches!(code, 14 | 15);
+        let optional = matches!(code, 4 | 7 | 14 | 15 | 16 | 17 | 18 | 35);
         let flags = if optional { 0x80 } else { 0x40 };
         let mut out = vec![flags, code, body.len() as u8];
         out.extend_from_slice(body);
@@ -1249,5 +1249,268 @@ mod wire_parity_tests {
         let elems = assert_same(&wire);
         assert_eq!(elems.len(), 1);
         assert_eq!(elems[0].next_hop, Some("192.0.2.254".parse().unwrap()));
+    }
+
+    /// A one-segment `AS_SEQUENCE` of 4-octet AS numbers, as the given attribute type: 2 for
+    /// AS_PATH and 17 for AS4_PATH.
+    fn as_path_typed(code: u8, asns: &[u32]) -> Vec<u8> {
+        let mut body = vec![2u8, asns.len() as u8];
+        for asn in asns {
+            body.extend_from_slice(&asn.to_be_bytes());
+        }
+        attr(code, &body)
+    }
+
+    /// An `MP_REACH_NLRI` for AFI 1 / SAFI 1: a 4-octet next hop and one /24 prefix.
+    fn mp_reach(next_hop: [u8; 4], prefix: [u8; 3]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.push(1); // SAFI unicast
+        body.push(4); // next-hop length
+        body.extend_from_slice(&next_hop);
+        body.push(0); // reserved
+        body.push(24);
+        body.extend_from_slice(&prefix);
+        attr(14, &body)
+    }
+
+    /// The AGGREGATOR / AS4_AGGREGATOR pair a 4-octet session sends for an aggregating AS that does
+    /// not fit: the AS_TRANS placeholder in type 7 and the real value in type 18.
+    fn aggregator_attrs(as4_first: bool) -> Vec<u8> {
+        let mut aggregator_body = 23456u16.to_be_bytes().to_vec();
+        aggregator_body.extend_from_slice(&[192, 0, 2, 1]);
+        let aggregator = attr(7, &aggregator_body);
+        let mut as4_body = 65010u32.to_be_bytes().to_vec();
+        as4_body.extend_from_slice(&[192, 0, 2, 2]);
+        let as4_aggregator = attr(18, &as4_body);
+        match as4_first {
+            true => [as4_aggregator, aggregator].concat(),
+            false => [aggregator, as4_aggregator].concat(),
+        }
+    }
+
+    /// One `BGP4MP_AS4` update in which every attribute the element path reads appears twice, so the
+    /// two paths have to agree on which copy is the value. The aggregator pair is emitted in both
+    /// orders: its answer depends on the attribute type, never on the order.
+    fn duplicate_update_record(as4_aggregator_first: bool) -> Vec<u8> {
+        let attributes: Vec<u8> = [
+            origin_igp(),
+            attr(1, &[1]),
+            attr(4, &100u32.to_be_bytes()),
+            attr(4, &200u32.to_be_bytes()),
+            attr(5, &300u32.to_be_bytes()),
+            attr(5, &400u32.to_be_bytes()),
+            as_path_typed(2, &[3356, 174]),
+            as_path_typed(2, &[64500]),
+            as_path_typed(17, &[400644]),
+            as_path_typed(17, &[64510]),
+            attr(3, &[192, 0, 2, 254]),
+            attr(3, &[192, 0, 2, 253]),
+            attr(35, &65001u32.to_be_bytes()),
+            attr(35, &65002u32.to_be_bytes()),
+            mp_reach([192, 0, 2, 200], [203, 0, 113]),
+            mp_reach([192, 0, 2, 201], [198, 51, 100]),
+            aggregator_attrs(as4_aggregator_first),
+        ]
+        .concat();
+        mrt(
+            Bgp4MpType::MessageAs4,
+            bgp4mp_body(
+                AsnLength::Bits32,
+                Afi::Ipv4,
+                2,
+                &update_payload(&[], &attributes, &[]),
+            ),
+        )
+    }
+
+    /// The record-level attribute prefilter reads the same attribute block as the element path,
+    /// so it must resolve a duplicate ORIGIN the same way. Last-wins here dropped records whose
+    /// elements matched the filter, which is silent data loss rather than a slower query.
+    #[test]
+    fn duplicate_origin_filter_matches_the_element_origin() {
+        let wire = duplicate_update_record(false);
+        let elems: Vec<_> = crate::BgpkitParser::from_reader(Cursor::new(wire.clone()))
+            .into_elem_iter()
+            .collect();
+        assert_eq!(elems.len(), 1);
+        assert_eq!(elems[0].origin, Some(crate::models::Origin::IGP));
+
+        let filtered = crate::BgpkitParser::from_reader(Cursor::new(wire.clone()))
+            .add_filter("origin", "igp")
+            .expect("origin filter")
+            .into_elem_iter()
+            .count();
+        assert_eq!(
+            filtered, 1,
+            "the record prefilter dropped an element the filter matches"
+        );
+
+        let other = crate::BgpkitParser::from_reader(Cursor::new(wire))
+            .add_filter("origin", "egp")
+            .expect("origin filter")
+            .into_elem_iter()
+            .count();
+        assert_eq!(other, 0, "the second ORIGIN must not decide the filter");
+    }
+
+    /// The record-level prefilter keeps the first decodable AS_PATH, like the element path and
+    /// `get_relevant_attributes`. A last-wins read decides the filter from the second path and skips
+    /// a record whose element matched, which is silent data loss rather than a slower query.
+    #[test]
+    fn duplicate_as_path_filter_matches_the_element_origin() {
+        let attributes: Vec<u8> = [
+            origin_igp(),
+            as_path_typed(2, &[64500, 64496]),
+            as_path_typed(2, &[64511]),
+            mp_reach([192, 0, 2, 200], [203, 0, 113]),
+        ]
+        .concat();
+        let wire = mrt(
+            Bgp4MpType::MessageAs4,
+            bgp4mp_body(
+                AsnLength::Bits32,
+                Afi::Ipv4,
+                2,
+                &update_payload(&[], &attributes, &[]),
+            ),
+        );
+
+        let unfiltered = crate::BgpkitParser::from_reader(Cursor::new(wire.clone()))
+            .into_elem_iter()
+            .count();
+        assert_eq!(unfiltered, 1);
+
+        let filtered = crate::BgpkitParser::from_reader(Cursor::new(wire))
+            .add_filter("origin_asn", "64496")
+            .expect("origin_asn filter")
+            .into_elem_iter()
+            .count();
+        assert_eq!(
+            filtered, unfiltered,
+            "the record prefilter must read the AS_PATH the element reports"
+        );
+    }
+
+    /// `BgpRouteElem` is built by a different attribute walk than the elements, so a duplicate
+    /// AS_PATH or MP_REACH_NLRI must resolve the same way in both or the two iterators describe
+    /// different routes for one record.
+    #[test]
+    fn duplicate_attributes_match_the_route_iterator() {
+        let wire = duplicate_update_record(true);
+        let elem = crate::BgpkitParser::from_reader(Cursor::new(wire.clone()))
+            .into_elem_iter()
+            .next()
+            .expect("element");
+        let route = crate::BgpkitParser::from_reader(Cursor::new(wire))
+            .into_route_iter()
+            .next()
+            .expect("route");
+
+        assert_eq!(route.prefix, elem.prefix);
+        assert_eq!(route.as_path.as_deref(), elem.as_path.as_ref());
+    }
+
+    /// The owned element path: the record iterator plus `Elementor`. `into_elem_iter` materialises
+    /// RIB records from this borrowed view, so it cannot be the reference for a dump record.
+    fn owned_record_elems(wire: &[u8]) -> Vec<BgpElem> {
+        let mut elementor = crate::parser::mrt::mrt_elem::Elementor::new();
+        crate::BgpkitParser::from_reader(Cursor::new(wire.to_vec()))
+            .into_record_iter()
+            .flat_map(|record| elementor.record_to_elems(record))
+            .collect()
+    }
+
+    /// Duplicate attributes must resolve the same way on both paths, and the copy they resolve to is
+    /// the first one. The record is sent with the aggregator pair in both orders, so a last-wins or
+    /// order-dependent reader cannot pass by coincidence.
+    #[test]
+    fn duplicate_attributes_keep_the_first_on_both_paths() {
+        let wire = [
+            duplicate_update_record(false),
+            duplicate_update_record(true),
+        ]
+        .concat();
+        let owned = owned_record_elems(&wire);
+        let borrowed = borrowed_elems(&wire);
+        assert_eq!(owned.len(), 2, "one element per record");
+        assert_eq!(owned, borrowed, "owned and borrowed elements differ");
+
+        for elem in &owned {
+            assert_eq!(elem.origin, Some(Origin::IGP));
+            assert_eq!(elem.med, Some(100));
+            assert_eq!(elem.local_pref, Some(300));
+            assert_eq!(elem.next_hop, Some("192.0.2.254".parse().unwrap()));
+            assert_eq!(elem.only_to_customer, Some(Asn::from(65001u32)));
+            // The first AS_PATH, merged with the first AS4_PATH (RFC 6793 §4.2.3).
+            assert_eq!(
+                elem.as_path.as_ref().map(|path| path.to_string()),
+                Some("3356 400644".to_string())
+            );
+            // 203.0.113.0/24 comes from the first MP_REACH_NLRI; the second announced
+            // 198.51.100.0/24 and must not appear.
+            assert_eq!(elem.prefix.prefix.to_string(), "203.0.113.0/24");
+            // AS_TRANS in AGGREGATOR is replaced by the AS4_AGGREGATOR value in either order.
+            assert_eq!(elem.aggr_asn, Some(Asn::from(65010u32)));
+            assert_eq!(elem.aggr_ip, Some("192.0.2.2".parse().unwrap()));
+        }
+
+        // The borrowed accessors must answer with the same copy the materialised element carries.
+        let mut parser = crate::BgpkitParser::from_reader(Cursor::new(wire));
+        let mut seen = 0;
+        while let Some(record) = parser.next_record_elems() {
+            for elem in &record {
+                let materialised = elem.to_bgp_elem();
+                assert_eq!(elem.med(), materialised.med);
+                assert_eq!(elem.local_pref(), materialised.local_pref);
+                assert_eq!(elem.next_hop(), materialised.next_hop);
+                assert_eq!(elem.as_path().to_as_path(), materialised.as_path);
+                assert_eq!(
+                    elem.origin_asns().to_vec(),
+                    materialised.origin_asns.clone().unwrap()
+                );
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2);
+    }
+
+    /// A dump entry's next hop is read by two passes, the `next_hop` accessor and `to_bgp_elem`.
+    /// Duplicate `MP_REACH_NLRI` attributes must leave both with the first one, and with what the
+    /// owned record path reports.
+    #[test]
+    fn duplicate_mp_reach_next_hop_keeps_the_first_on_a_dump_entry() {
+        let attributes: Vec<u8> = [
+            origin_igp(),
+            as_path(&[3356, 174], AsnLength::Bits32),
+            mp_reach([192, 0, 2, 200], [203, 0, 113]),
+            mp_reach([192, 0, 2, 201], [203, 0, 113]),
+        ]
+        .concat();
+        // RIB_IPV4_UNICAST for 203.0.113.0/24
+        let wire = rib_record(2, 24, &[203, 0, 113], &attributes);
+
+        let owned = owned_record_elems(&wire);
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].next_hop, Some("192.0.2.200".parse().unwrap()));
+
+        let mut parser = crate::BgpkitParser::from_reader(Cursor::new(wire));
+        let mut seen = 0;
+        while let Some(record) = parser.next_record_elems() {
+            for elem in &record {
+                assert_eq!(
+                    elem.next_hop(),
+                    Some("192.0.2.200".parse().unwrap()),
+                    "the accessor must take the first MP_REACH_NLRI"
+                );
+                assert_eq!(
+                    elem.to_bgp_elem(),
+                    owned[0],
+                    "the materialised element must match the owned path"
+                );
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 1);
     }
 }
