@@ -751,10 +751,14 @@ impl Elementor {
 }
 
 fn table_dump_to_elem(msg: TableDumpMessage) -> BgpElem {
-    let attrs = get_relevant_attributes(msg.attributes);
+    let mut attrs = get_relevant_attributes(msg.attributes);
 
-    let origin_asns = attrs
-        .as_path
+    // TABLE_DUMP v1 carries the same attributes as a v2 RIB entry, so an AS_PATH made of AS_TRANS
+    // plus an AS4_PATH has to be merged here as well; reading `as_path` directly reported the
+    // 2-byte path (origin AS23456) for every 32-bit network in an old dump.
+    let path = attrs.path();
+
+    let origin_asns = path
         .as_ref()
         .map(|as_path| as_path.iter_origins().collect());
 
@@ -766,7 +770,7 @@ fn table_dump_to_elem(msg: TableDumpMessage) -> BgpElem {
         peer_bgp_id: None,
         prefix: msg.prefix,
         next_hop: attrs.next_hop,
-        as_path: attrs.as_path,
+        as_path: path,
         origin: attrs.origin,
         origin_asns,
         local_pref: attrs.local_pref,
@@ -908,6 +912,50 @@ mod tests {
         let o2: Option<u32> = None;
         assert_eq!(option_to_string(&o1), "1");
         assert_eq!(option_to_string(&o2), "");
+    }
+
+    fn attributes_of(values: Vec<AttributeValue>) -> Attributes {
+        let mut attributes = Attributes::default();
+        for value in values {
+            attributes.add_attr(value.into());
+        }
+        attributes
+    }
+
+    fn table_dump_message(attributes: Attributes) -> TableDumpMessage {
+        TableDumpMessage {
+            view_number: 0,
+            sequence_number: 0,
+            prefix: NetworkPrefix::from_str("192.0.2.0/24").unwrap(),
+            status: 1,
+            originated_time: 1_600_000_000,
+            peer_ip: IpAddr::from(Ipv4Addr::new(192, 0, 2, 1)),
+            peer_asn: Asn::new_32bit(64500),
+            attributes,
+        }
+    }
+
+    #[test]
+    fn table_dump_v1_merges_as4_path() {
+        // A TABLE_DUMP v1 record carries AS_TRANS in AS_PATH and the real 32-bit origin in
+        // AS4_PATH. Reading only AS_PATH reported origin AS23456 for such a network.
+        let attributes = attributes_of(vec![
+            AttributeValue::AsPath(AsPath::from_sequence([23456u32])),
+            AttributeValue::As4Path(AsPath::from_sequence([65010u32])),
+        ]);
+        let elem = table_dump_to_elem(table_dump_message(attributes));
+        assert_eq!(elem.as_path.unwrap().to_string(), "65010");
+        assert_eq!(elem.origin_asns.unwrap(), vec![Asn::from(65010u32)]);
+    }
+
+    #[test]
+    fn table_dump_v1_keeps_two_byte_path_without_as4_path() {
+        let attributes = attributes_of(vec![AttributeValue::AsPath(AsPath::from_sequence([
+            64500u32, 64501u32,
+        ]))]);
+        let elem = table_dump_to_elem(table_dump_message(attributes));
+        assert_eq!(elem.as_path.unwrap().to_string(), "64500 64501");
+        assert_eq!(elem.origin_asns.unwrap(), vec![Asn::from(64501u32)]);
     }
 
     #[test]
