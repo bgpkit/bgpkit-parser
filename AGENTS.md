@@ -75,6 +75,27 @@ A `.git/hooks/pre-push` script performs three checks in order. It is a local hoo
 
 If any check fails, the push is aborted. Fix the issue, commit, and push again.
 
+## Review Guidelines
+
+Reviewers, human or automated, should treat a violation of the following as a blocking finding.
+
+### Output parity
+
+- A change described as a refactor, performance improvement, or bug fix must not alter observable output. For the PSV export, existing reference inputs must still produce the same SHA-256. An output change that the pull request does not declare and justify is blocking.
+  Safe path: state the intended output change and update the reference hash in the same pull request.
+
+### Public API and serialization contracts
+
+- Do not silently change the public API. Exported type and field names, trait impls, `Display` and `serde` output, and CLI flags are consumed by spectrum, monocle, broker, pybgpkit, and the WASM bindings. Renaming or removing a public item, or changing a serialized field, is blocking unless the pull request carries the downstream update or an explicit breaking-change note.
+  Safe path: add the new item and deprecate the old one.
+
+### Parser robustness
+
+- New code on a path reachable from MRT/BGP/BMP input must not panic. `unwrap()`, `expect()`, slice indexing, and arithmetic on a length or count field are blocking when the value comes from the input rather than from a compile-time constant or a validation the reviewer can point to on the same path.
+  Safe path: return the crate's error type.
+
+Mechanical checks are out of scope for review: formatting, clippy, changelog wording, and test naming are enforced by CI.
+
 ## Code Coverage (Codecov)
 
 CI uploads coverage to Codecov on every push and PR. The `codecov.yml` at the repo root configures ignored paths, thresholds, and PR comment layout.
