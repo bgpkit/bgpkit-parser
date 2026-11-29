@@ -171,8 +171,10 @@ impl<'a> ElemRef<'a> {
     fn scan_merged_as_paths(&self) -> (&'a [u8], &'a [u8]) {
         let bytes = self.attr_bytes;
         let mut pos = 0usize;
-        let mut p2: &'a [u8] = &[];
-        let mut p4: &'a [u8] = &[];
+        // The first decodable occurrence of each type wins, so this scan must pick the same pair
+        // `resolve_as_path_source` picked, or the cached merge and a fresh read would disagree.
+        let mut p2: Option<&'a [u8]> = None;
+        let mut p4: Option<&'a [u8]> = None;
 
         loop {
             match step_attr(bytes, pos) {
@@ -190,22 +192,22 @@ impl<'a> ElemRef<'a> {
                     value_start: val_start,
                     value_end: val_end,
                 } => {
-                    if code == u8::from(AttrType::AS_PATH) {
+                    if code == u8::from(AttrType::AS_PATH) && p2.is_none() {
                         let slice = &bytes[val_start..val_end];
                         if validate_as_path_wire(slice) {
-                            p2 = slice;
+                            p2 = Some(slice);
                         }
-                    } else if code == u8::from(AttrType::AS4_PATH) {
+                    } else if code == u8::from(AttrType::AS4_PATH) && p4.is_none() {
                         let slice = &bytes[val_start..val_end];
                         if validate_as_path_wire(slice) {
-                            p4 = slice;
+                            p4 = Some(slice);
                         }
                     }
                     pos = val_end;
                 }
             }
         }
-        (p2, p4)
+        (p2.unwrap_or(&[]), p4.unwrap_or(&[]))
     }
 
     #[inline]
@@ -247,11 +249,18 @@ impl<'a> ElemRef<'a> {
                     value_start: val_start,
                     value_end: val_end,
                 } => {
+                    // A duplicate keeps the first decodable occurrence, which is what
+                    // `get_relevant_attributes` and the `Attributes` accessors report. An occurrence
+                    // that does not decode leaves the earlier one in place, because the owned path
+                    // keeps it as raw bytes and never reaches the value.
                     if code == u8::from(AttrType::AS_PATH) {
-                        if validate_as_path_wire(&bytes[val_start..val_end]) {
+                        if as_path_span.is_none()
+                            && validate_as_path_wire(&bytes[val_start..val_end])
+                        {
                             as_path_span = Some((val_start as u16, (val_end - val_start) as u16));
                         }
                     } else if code == u8::from(AttrType::AS4_PATH)
+                        && as4_path_span.is_none()
                         && validate_as_path_wire(&bytes[val_start..val_end])
                     {
                         as4_path_span = Some((val_start as u16, (val_end - val_start) as u16));
@@ -357,6 +366,9 @@ impl<'a> ElemRef<'a> {
         let mut pos = 0usize;
         let mut next_hop: Option<IpAddr> = None;
         let mut mp_next_hop: Option<IpAddr> = None;
+        // The owned path takes the first `MP_REACH_NLRI` it can decode, even when that one carries
+        // no next hop, so a later attribute must not fill the gap.
+        let mut seen_mp_reach = false;
 
         loop {
             match step_attr(bytes, pos) {
@@ -377,7 +389,11 @@ impl<'a> ElemRef<'a> {
                     if code == u8::from(AttrType::NEXT_HOP) {
                         let mut val = &bytes[val_start..val_end];
                         if let Ok(addr) = val.read_address(&self.next_hop_afi()) {
-                            next_hop = Some(addr);
+                            // The first decodable `NEXT_HOP` wins, as `get_relevant_attributes` and
+                            // `Attributes::next_hop` report.
+                            if next_hop.is_none() {
+                                next_hop = Some(addr);
+                            }
                         }
                     } else if code == u8::from(AttrType::MP_REACHABLE_NLRI) {
                         // A body the owned parser rejects becomes raw bytes there and leaves the earlier
@@ -390,7 +406,10 @@ impl<'a> ElemRef<'a> {
                             is_add_path,
                             (self.flags & FLAG_UPDATE) != 0,
                         ) {
-                            mp_next_hop = address;
+                            if !seen_mp_reach {
+                                seen_mp_reach = true;
+                                mp_next_hop = address;
+                            }
                         }
                     }
                     pos = val_end;
@@ -442,7 +461,10 @@ impl<'a> ElemRef<'a> {
 
         let mut origin: Option<Origin> = None;
         let mut atomic = false;
+        // AGGREGATOR and AS4_AGGREGATOR are kept apart, because RFC 6793 §4.2.3 makes the pair's
+        // answer depend on which of the two types arrived, not on where they sat in the block.
         let mut aggregator: Option<(Asn, BgpIdentifier)> = None;
+        let mut as4_aggregator: Option<(Asn, BgpIdentifier)> = None;
         let mut only_to_customer: Option<Asn> = None;
         let mut med: Option<u32> = None;
         let mut local_pref: Option<u32> = None;
@@ -450,6 +472,7 @@ impl<'a> ElemRef<'a> {
         let from_update = (self.flags & FLAG_UPDATE) != 0;
         let mut next_hop: Option<IpAddr> = self.update_next_hop;
         let mut mp_next_hop: Option<IpAddr> = None;
+        let mut seen_mp_reach = false;
         let mut as_path_wire: Option<&[u8]> = None;
         let mut as4_path_wire: Option<&[u8]> = None;
         let mut communities: Vec<MetaCommunity> = Vec::new();
@@ -498,22 +521,29 @@ impl<'a> ElemRef<'a> {
                     match AttrType::from(code) {
                         // A value the owned path cannot parse becomes raw bytes and leaves the earlier
                         // attribute of the same type in place, so keep what is already known here too.
+                        // A duplicate that does decode is ignored, exactly as the owned path ignores it.
                         AttrType::ORIGIN => {
                             match val.first().and_then(|value| Origin::try_from(*value).ok()) {
-                                Some(decoded) => origin = Some(decoded),
+                                Some(decoded) => {
+                                    origin.get_or_insert(decoded);
+                                }
                                 None => undecoded = true,
                             }
                         }
                         AttrType::AS_PATH => {
                             if validate_as_path_wire(val) {
-                                as_path_wire = Some(val);
+                                if as_path_wire.is_none() {
+                                    as_path_wire = Some(val);
+                                }
                             } else {
                                 undecoded = true;
                             }
                         }
                         AttrType::AS4_PATH => {
                             if validate_as_path_wire(val) {
-                                as4_path_wire = Some(val);
+                                if as4_path_wire.is_none() {
+                                    as4_path_wire = Some(val);
+                                }
                             } else {
                                 undecoded = true;
                             }
@@ -532,21 +562,27 @@ impl<'a> ElemRef<'a> {
                         AttrType::NEXT_HOP => {
                             let mut value = val;
                             match value.read_address(&self.next_hop_afi()) {
-                                Ok(address) => next_hop = Some(address),
+                                Ok(address) => {
+                                    next_hop.get_or_insert(address);
+                                }
                                 Err(_) => undecoded = true,
                             }
                         }
                         AttrType::MULTI_EXIT_DISCRIMINATOR => {
                             let mut value = val;
                             match value.read_u32() {
-                                Ok(number) => med = Some(number),
+                                Ok(number) => {
+                                    med.get_or_insert(number);
+                                }
                                 Err(_) => undecoded = true,
                             }
                         }
                         AttrType::LOCAL_PREFERENCE => {
                             let mut value = val;
                             match value.read_u32() {
-                                Ok(number) => local_pref = Some(number),
+                                Ok(number) => {
+                                    local_pref.get_or_insert(number);
+                                }
                                 Err(_) => undecoded = true,
                             }
                         }
@@ -563,15 +599,29 @@ impl<'a> ElemRef<'a> {
                                 undecoded = true;
                             }
                         }
-                        AttrType::AGGREGATOR | AttrType::AS4_AGGREGATOR => {
+                        // Type 7 carries a 2-octet ASN and type 18 a 4-octet one, so each is decoded
+                        // with its own width. The pair is resolved after the walk, the way
+                        // `Attributes::aggregator` resolves it.
+                        AttrType::AGGREGATOR => {
+                            match crate::parser::bgp::attributes::parse_aggregator_slice(
+                                bytes::Bytes::copy_from_slice(val),
+                                &AsnLength::Bits16,
+                            ) {
+                                Ok(decoded) => {
+                                    aggregator.get_or_insert(decoded);
+                                }
+                                Err(_) => undecoded = true,
+                            }
+                        }
+                        AttrType::AS4_AGGREGATOR => {
                             match crate::parser::bgp::attributes::parse_aggregator_slice(
                                 bytes::Bytes::copy_from_slice(val),
                                 &AsnLength::Bits32,
-                            )
-                            .ok()
-                            {
-                                Some(decoded) => aggregator = Some(decoded),
-                                None => undecoded = true,
+                            ) {
+                                Ok(decoded) => {
+                                    as4_aggregator.get_or_insert(decoded);
+                                }
+                                Err(_) => undecoded = true,
                             }
                         }
                         // Each community attribute is decoded by the owned parser for that attribute, at the
@@ -632,9 +682,9 @@ impl<'a> ElemRef<'a> {
                         }
                         AttrType::ONLY_TO_CUSTOMER => {
                             if val.len() >= 4 {
-                                only_to_customer = Some(Asn::new_32bit(u32::from_be_bytes([
-                                    val[0], val[1], val[2], val[3],
-                                ])));
+                                only_to_customer.get_or_insert(Asn::new_32bit(u32::from_be_bytes(
+                                    [val[0], val[1], val[2], val[3]],
+                                )));
                             } else {
                                 undecoded = true;
                             }
@@ -655,7 +705,14 @@ impl<'a> ElemRef<'a> {
                                 is_add_path,
                                 false,
                             ) {
-                                Ok(address) => mp_next_hop = address,
+                                Ok(address) => {
+                                    // The first decodable MP_REACH wins, even when it carries no next
+                                    // hop, which is what the owned path does with this attribute.
+                                    if !seen_mp_reach {
+                                        seen_mp_reach = true;
+                                        mp_next_hop = address;
+                                    }
+                                }
                                 Err(()) => undecoded = true,
                             }
                         }
@@ -720,6 +777,11 @@ impl<'a> ElemRef<'a> {
                 }
             }
         }
+
+        // RFC 6793 §4.2.3: a 4-octet aggregating AS is sent as AS_TRANS in AGGREGATOR with the real
+        // value in AS4_AGGREGATOR. Both element paths and `Attributes::aggregator` use this rule, so
+        // the answer does not depend on the order the two attributes arrived in.
+        let aggregator = crate::models::select_aggregator(aggregator, as4_aggregator);
 
         // RFC 6793 §4.2.3: when AS_PATH is shorter than AS4_PATH, AS4_PATH is ignored.
         let source = match (as_path_wire, as4_path_wire) {
@@ -814,7 +876,10 @@ impl<'a> ElemRef<'a> {
                     value_start: val_start,
                     value_end: val_end,
                 } => {
-                    if code == target_code && val_end - val_start >= 4 {
+                    // The first decodable occurrence wins, as `get_relevant_attributes` and
+                    // `Attributes::multi_exit_discriminator` report; a shorter later value leaves the
+                    // earlier one in place, because the owned path keeps that one as raw bytes.
+                    if code == target_code && found.is_none() && val_end - val_start >= 4 {
                         found = Some(u32::from_be_bytes([
                             bytes[val_start],
                             bytes[val_start + 1],

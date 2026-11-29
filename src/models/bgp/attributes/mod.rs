@@ -148,6 +148,24 @@ pub struct Attributes {
     pub(crate) attr_mask: [u64; 4],
 }
 
+/// Pick the effective AGGREGATOR value from the two attributes that can carry it.
+///
+/// AGGREGATOR holds a 2-octet ASN, so a 4-octet AS is sent as AS_TRANS there with the real value
+/// in AS4_AGGREGATOR (RFC 6793 §4.2.3). Any other AGGREGATOR value is already the real one.
+/// Attribute order must not change the answer, which is why both element paths and
+/// [`Attributes::aggregator`] go through this function.
+pub(crate) fn select_aggregator(
+    aggregator: Option<(Asn, BgpIdentifier)>,
+    as4_aggregator: Option<(Asn, BgpIdentifier)>,
+) -> Option<(Asn, BgpIdentifier)> {
+    const AS_TRANS: u32 = 23456;
+    match aggregator {
+        Some((asn, _)) if asn.to_u32() == AS_TRANS => as4_aggregator.or(aggregator),
+        Some(value) => Some(value),
+        None => as4_aggregator,
+    }
+}
+
 impl std::fmt::Debug for Attributes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Attributes")
@@ -316,14 +334,23 @@ impl Attributes {
     }
 
     pub fn aggregator(&self) -> Option<(Asn, BgpIdentifier)> {
-        // Begin searching at the end of the attributes to increase the odds of finding an AS4
-        // attribute first.
-        self.inner.iter().rev().find_map(|x| match &x.value {
-            AttributeValue::Aggregator { asn, id } | AttributeValue::As4Aggregator { asn, id } => {
-                Some((*asn, *id))
+        // AGGREGATOR carries a 2-octet ASN, so a 4-octet aggregating AS is sent as AS_TRANS there
+        // with the real value in AS4_AGGREGATOR (RFC 6793 §4.2.3). Any other AGGREGATOR value is
+        // the real one, whatever order the two attributes arrive in.
+        let mut aggregator = None;
+        let mut as4_aggregator = None;
+        for attribute in &self.inner {
+            match &attribute.value {
+                AttributeValue::Aggregator { asn, id } => {
+                    aggregator.get_or_insert((*asn, *id));
+                }
+                AttributeValue::As4Aggregator { asn, id } => {
+                    as4_aggregator.get_or_insert((*asn, *id));
+                }
+                _ => {}
             }
-            _ => None,
-        })
+        }
+        select_aggregator(aggregator, as4_aggregator)
     }
 
     pub fn clusters(&self) -> Option<&[u32]> {
@@ -1414,5 +1441,59 @@ mod tests {
                 .unwrap(),
             vec![65536, 64497]
         );
+    }
+
+    /// A 4-octet aggregating AS travels as AS_TRANS in AGGREGATOR with the real value in
+    /// AS4_AGGREGATOR (RFC 6793 §4.2.3), so the AS4 copy is the effective one.
+    #[test]
+    fn test_select_aggregator_takes_the_as4_value_behind_as_trans() {
+        let as_trans = (Asn::new_16bit(23456), Ipv4Addr::new(192, 0, 2, 1));
+        let as4 = (Asn::new_32bit(65010), Ipv4Addr::new(192, 0, 2, 2));
+        assert_eq!(select_aggregator(Some(as_trans), Some(as4)), Some(as4));
+        // Without the AS4 copy, AS_TRANS is all there is to report.
+        assert_eq!(select_aggregator(Some(as_trans), None), Some(as_trans));
+    }
+
+    /// The answer must not depend on the order the two attributes arrived in: a block may carry
+    /// AS4_AGGREGATOR before the AGGREGATOR that holds AS_TRANS.
+    #[test]
+    fn test_aggregator_accessor_ignores_attribute_order() {
+        let as_trans = || AttributeValue::Aggregator {
+            asn: Asn::new_16bit(23456),
+            id: Ipv4Addr::new(192, 0, 2, 1),
+        };
+        let as4 = || AttributeValue::As4Aggregator {
+            asn: Asn::new_32bit(65010),
+            id: Ipv4Addr::new(192, 0, 2, 2),
+        };
+        let expected = Some((Asn::new_32bit(65010), Ipv4Addr::new(192, 0, 2, 2)));
+        assert_eq!(
+            Attributes::from_iter(vec![as_trans(), as4()]).aggregator(),
+            expected
+        );
+        assert_eq!(
+            Attributes::from_iter(vec![as4(), as_trans()]).aggregator(),
+            expected
+        );
+    }
+
+    /// An AGGREGATOR that is not AS_TRANS already names the aggregating AS, so a coexisting
+    /// AS4_AGGREGATOR does not replace it.
+    #[test]
+    fn test_select_aggregator_keeps_a_real_aggregator() {
+        let aggregator = (Asn::new_16bit(64500), Ipv4Addr::new(192, 0, 2, 1));
+        let as4 = (Asn::new_32bit(65010), Ipv4Addr::new(192, 0, 2, 2));
+        assert_eq!(
+            select_aggregator(Some(aggregator), Some(as4)),
+            Some(aggregator)
+        );
+    }
+
+    /// AS4_AGGREGATOR stands alone when AGGREGATOR is absent, and two absences have no answer.
+    #[test]
+    fn test_select_aggregator_uses_as4_aggregator_alone() {
+        let as4 = (Asn::new_32bit(65010), Ipv4Addr::new(192, 0, 2, 2));
+        assert_eq!(select_aggregator(None, Some(as4)), Some(as4));
+        assert_eq!(select_aggregator(None, None), None);
     }
 }
