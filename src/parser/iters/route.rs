@@ -1,7 +1,7 @@
 use crate::error::{ParserError, ParserErrorWithBytes};
 use crate::models::*;
 use crate::parser::bgp::attributes::{parse_as_path, parse_nlri, AttributeValidationState};
-use crate::parser::bgp::messages::read_and_validate_bgp_marker;
+use crate::parser::bgp::messages::{bgp_body_length, read_and_validate_bgp_marker};
 use crate::parser::iters::{handle_record_parse_error, write_mrt_core_dump};
 use crate::parser::mrt::messages::bgp4mp::{bgp4mp_message_payload_len, is_short_zebra_open};
 use crate::parser::mrt::messages::legacy_bgp::{
@@ -433,7 +433,6 @@ fn parse_bgp_message_routes(
     peer_ip: IpAddr,
     peer_asn: Asn,
 ) -> Result<RouteRecordIter, ParserError> {
-    let total_size = data.len();
     data.has_n_remaining(19)?;
     read_and_validate_bgp_marker(&mut data)?;
     let length = data.read_u16()?;
@@ -443,11 +442,6 @@ fn parse_bgp_message_routes(
         )));
     }
 
-    let bgp_msg_length = if length as usize > total_size {
-        total_size - 19
-    } else {
-        length as usize - 19
-    };
     let msg_type = BgpMessageType::try_from(data.read_u8()?)
         .map_err(|_| ParserError::ParseError("Unknown BGP Message Type".to_string()))?;
 
@@ -457,14 +451,7 @@ fn parse_bgp_message_routes(
         )));
     }
 
-    if data.remaining() != bgp_msg_length {
-        warn!(
-            "BGP message length {} does not match the actual length {} (parsing BGP message)",
-            bgp_msg_length,
-            data.remaining()
-        );
-    }
-    data.has_n_remaining(bgp_msg_length)?;
+    let bgp_msg_length = bgp_body_length(length, data.remaining());
     let msg_data = data.split_to(bgp_msg_length);
 
     match msg_type {

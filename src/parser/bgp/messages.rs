@@ -54,6 +54,27 @@ pub(crate) fn read_and_validate_bgp_marker(data: &mut Bytes) -> Result<(), Parse
     Ok(())
 }
 
+/// How many body octets to read for a BGP message whose header declares `length` octets in all.
+///
+/// `available` is what the buffer holds after the 19-octet header. A declared length that runs
+/// past it is clamped, so a truncated message is still read as far as it goes, and octets after
+/// the declared length are left in the buffer. RFC 4271 §4.3 derives the NLRI length from the
+/// header length, so a truncated UPDATE silently loses its last prefixes: both mismatches are
+/// logged against the declared length. Comparing the clamped value instead, as this did before,
+/// could never report the truncated case.
+///
+/// The caller has already rejected a `length` below 19.
+pub(crate) fn bgp_body_length(length: u16, available: usize) -> usize {
+    let declared = (length as usize).saturating_sub(19);
+    if declared != available {
+        warn!(
+            "BGP message length {} does not match the actual length {} (parsing BGP message)",
+            declared, available
+        );
+    }
+    declared.min(available)
+}
+
 /// BGP message
 ///
 /// Format:
@@ -77,7 +98,6 @@ pub fn parse_bgp_message(
     add_path: bool,
     asn_len: &AsnLength,
 ) -> Result<BgpMessage, ParserError> {
-    let total_size = data.len();
     data.has_n_remaining(19)?;
     read_and_validate_bgp_marker(data)?;
 
@@ -106,14 +126,6 @@ pub fn parse_bgp_message(
             "invalid BGP message length {length}"
         )));
     }
-
-    // Validate length >= 19 before any arithmetic to prevent underflow
-    let length_usize = length as usize;
-    let bgp_msg_length = if length_usize > total_size {
-        total_size.saturating_sub(19)
-    } else {
-        length_usize.saturating_sub(19)
-    };
 
     let msg_type: BgpMessageType = match BgpMessageType::try_from(data.read_u8()?) {
         Ok(t) => t,
@@ -146,14 +158,7 @@ pub fn parse_bgp_message(
         }
     }
 
-    if data.remaining() != bgp_msg_length {
-        warn!(
-            "BGP message length {} does not match the actual length {} (parsing BGP message)",
-            bgp_msg_length,
-            data.remaining()
-        );
-    }
-    data.has_n_remaining(bgp_msg_length)?;
+    let bgp_msg_length = bgp_body_length(length, data.remaining());
     let mut msg_data = data.split_to(bgp_msg_length);
 
     Ok(match msg_type {

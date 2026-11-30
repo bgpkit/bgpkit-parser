@@ -12,6 +12,10 @@ All notable changes to this project will be documented in this file.
   announcement and then the withdrawal, so replaying them in order left the route withdrawn.
   `BgpUpdateMessage` still carries both lists as sent, and prefixes carried in `MP_REACH_NLRI` /
   `MP_UNREACH_NLRI` are unaffected.
+* A BGP message whose header declares more octets than the buffer holds is now logged. It is still
+  parsed as far as it goes, but the length-mismatch warning compared the already clamped length and
+  so stayed silent while an UPDATE lost its last prefixes. The element and route iterators share
+  the check.
 
 ### Documentation
 
