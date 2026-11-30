@@ -44,12 +44,15 @@ pub struct BmpSession {
     peers: std::collections::HashMap<PeerKey, PeerAddPath>,
 }
 
-/// What identifies a monitored peer across messages: its distinguisher, address and ASN.
+/// What identifies a monitored peer across messages: its type, distinguisher, address and ASN.
+///
+/// The peer type is part of it because a Loc-RIB peer (RFC 9069) can carry an all-zero
+/// distinguisher, address and ASN, which would otherwise collide with another Loc-RIB peer.
 ///
 /// The per-peer header's flags are deliberately not part of it. `IS_POST_POLICY`, `IS_FILTERED` and
 /// `IS_ADJ_RIB_OUT` describe a message, not a peer, and RFC 7854 lets them differ between a Peer Up
 /// and the messages that follow it, so keying on the whole header would miss the peer.
-type PeerKey = (u64, std::net::IpAddr, u32);
+type PeerKey = (BmpPeerType, u64, std::net::IpAddr, u32);
 
 #[derive(Debug, Default, Clone)]
 struct PeerAddPath {
@@ -106,6 +109,7 @@ fn is_adj_rib_out(header: &BmpPerPeerHeader) -> bool {
 /// The identity of a peer, without the fields that describe one message.
 fn peer_key(header: &BmpPerPeerHeader) -> PeerKey {
     (
+        header.peer_type,
         header.peer_distinguisher,
         header.peer_ip,
         u32::from(header.peer_asn),
