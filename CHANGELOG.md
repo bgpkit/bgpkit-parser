@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Documentation
+
+* A prefix decoded from the wire keeps the bits set after its prefix length (RFC 4271 §4.3 calls
+  them irrelevant): the parser represents its input exactly, so `NetworkPrefix` now says that
+  comparing by network needs `IpNet::trunc`, and a test pins the behaviour.
+
 ## v0.25.0 - 2026-11-29
 
 The 0.25 line replaces the record-framing core and unifies how element attributes are resolved. The

@@ -279,6 +279,10 @@ pub(crate) fn try_parse_prefix(
         }
     };
 
+    // RFC 4271 §4.3 calls the bits after the prefix length in the last octet irrelevant. They are
+    // kept as sent, not masked off: the parser represents its input exactly, so a prefix
+    // re-encodes to the octets it was read from. `IpNet::new` does not mask, which is why
+    // `14 0a 00 0f` reads as `10.0.15.0/20`. See the note on `NetworkPrefix`.
     let prefix = IpNet::new(addr, bit_len).map_err(|_| {
         ParserError::ParseError(format!("Invalid network prefix length: {bit_len}"))
     })?;
@@ -658,6 +662,23 @@ mod tests {
             Some(1),
         );
         assert_eq!(buf.read_nlri_prefix(&Afi::Ipv4, true).unwrap(), expected);
+    }
+
+    /// RFC 4271 §4.3 calls the trailing bits of the last prefix octet irrelevant. The parser keeps
+    /// them, because it represents its input exactly: the prefix re-encodes to the octets it was
+    /// read from, and normalizing is left to the caller.
+    #[test]
+    fn test_read_nlri_prefix_keeps_trailing_bits() {
+        let wire: &[u8] = &[0x14, 0x0A, 0x00, 0x0F];
+        let (prefix, consumed) = try_parse_prefix(wire, &Afi::Ipv4, false).unwrap();
+        assert_eq!(consumed, wire.len());
+        assert_eq!(prefix.to_string(), "10.0.15.0/20");
+        assert_eq!(prefix.encode().as_ref(), wire);
+
+        // The same network sent with clean trailing bits is a different value until normalized.
+        let (clean, _) = try_parse_prefix(&[0x14, 0x0A, 0x00, 0x00], &Afi::Ipv4, false).unwrap();
+        assert_ne!(prefix, clean);
+        assert_eq!(prefix.prefix.trunc(), clean.prefix);
     }
 
     #[test]

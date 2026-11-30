@@ -6,6 +6,12 @@ use std::fmt::{Debug, Display, Formatter};
 use std::str::FromStr;
 
 /// A representation of a network prefix with an optional path ID.
+///
+/// A prefix decoded from the wire keeps the octets it was sent with, including any bits set after
+/// the prefix length in its last octet. RFC 4271 §4.3 calls those bits irrelevant, but they are
+/// part of the input and re-encode unchanged. `10.0.15.0/20` and `10.0.0.0/20` therefore compare
+/// unequal although they name the same network: call [`IpNet::trunc`] on `prefix` before comparing
+/// or indexing prefixes by network.
 #[derive(PartialEq, Eq, Clone, Copy, Hash)]
 pub struct NetworkPrefix {
     pub prefix: IpNet,
