@@ -4,12 +4,41 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## v0.25.0-beta.2 - 2026-11-29
+
+### Breaking changes
+
+* **`RouteMonitoring` gains a `tlvs` field**: BMP version 4 puts the UPDATE inside a TLV, so the message's TLV list is now part of the parsed message, empty for version 3. Code that builds the struct with a literal needs the new field, and code that matches it exhaustively needs the new field named; a payload serialized before this release still deserializes, because the field is `serde(default)`.
+
+### Added
+
+* **`BmpSession` and `parse_bmp_msg_with_session`**: BMP carries no per-message ADD-PATH flag, so whether a Route Monitoring message's NLRI carry path identifiers is decided by the OPENs of that peer's session. `BmpSession` keys a peer by distinguisher, address and ASN, keeps both directions (the peer's and the monitored router's), and answers per message from the message's own `IS_ADJ_RIB_OUT` bit; a family counts only where the sender advertised `Send`/`SendReceive` and the receiver advertised `Receive`/`SendReceive`, as RFC 7911 §4 requires. Two path identifiers for one prefix now come out as two routes with distinct ids. The decoder still takes one switch per message, so a peer that negotiated ADD-PATH for some families only decodes its other families as if they carried identifiers; that limit is documented on `BmpSession::uses_add_path`. ([#363](https://github.com/bgpkit/bgpkit-parser/issues/363))
+
+* **BMP version 4, for Route Monitoring, Peer Up and Statistics Report**: `parse_bmp_common_header` accepts version 4 (`draft-ietf-grow-bmp-tlv`) next to version 3. A version 4 Route Monitoring message reads its UPDATE only from the BGP Message TLV (type 7), refuses a message without one instead of scanning for a plausible UPDATE, and refuses a TLV whose value it does not fully consume; every TLV is kept raw on `RouteMonitoring::tlvs`. A version 4 Peer Up keeps the field layout it has in version 3 up to the two OPENs and walks the TLV block that follows by its declared lengths, so the session still learns its ADD-PATH families; those TLVs are consumed but not exposed yet. Peer Down, Initiation, Termination and Route Mirroring are refused with `ParserBmpError::UnsupportedMessageVersion`, because Peer Down's variable-length data field cannot be separated from a TLV block and the rest hand TLV values to string-typed version 3 structures. ([#362](https://github.com/bgpkit/bgpkit-parser/issues/362))
+
 ### Fixed
+
 
 * **Elements now report the same attribute values as the `Attributes` accessors**: a duplicate attribute was resolved last-wins by the owned element walk and by the borrowed `ElemRef` walk, while `get_attr`, `effective_as_path` and `get_reachable_nlri` return the first occurrence. Both element paths now keep the first occurrence of ORIGIN, AS_PATH, AS4_PATH, NEXT_HOP, MED, LOCAL_PREF, ONLY_TO_CUSTOMER, MP_REACH_NLRI and MP_UNREACH_NLRI, and so do the record-level attribute prefilter that decides the `origin`, `origin_asn` and `origin_asns` filters, and the route iterator, which previously skipped records whose elements matched or reported a different copy.
 * **`AGGREGATOR` and `AS4_AGGREGATOR` are resolved by attribute type, not by order**: RFC 6793 §4.2.3 sends a 4-octet aggregating AS as AS_TRANS in the 2-octet AGGREGATOR and the real value in AS4_AGGREGATOR, so the pair is answered by type: an AS_TRANS AGGREGATOR defers to AS4_AGGREGATOR and any other value stands. `Attributes::aggregator()`, the owned element walk and the borrowed `ElemRef` walk now share one `select_aggregator` rule and decode each type at its own width, so the answer no longer depends on which attribute arrived first.
 * **TABLE_DUMP v1 elements merge AS4_PATH**: `table_dump_to_elem` read `as_path` directly while `TABLE_DUMP_V2` RIB entries went through `RelevantAttributes::path`, so a 2-octet AS_PATH of AS_TRANS plus an AS4_PATH reported origin AS23456 instead of the real 32-bit origin.
 * **An AS4_PATH merge keeps the confederation segments RFC 6793 §4.2.3 requires**: `merge_aspath_as4path` stopped at the first segment once the number of prepended AS numbers reached zero, which dropped an AS_CONFED_SEQUENCE leading the path or adjacent to the prepended part. The ordered merge and the borrowed `ElemRef` wire merge both keep those segments now, and their element AS paths and origins agree for the same record.
+
+* **A truncated attribute no longer counts as present**: `AttributeValidationState` now distinguishes "header seen", which duplicate detection needs, from "value present", which `has_attr` and the mandatory-attribute check need. A header whose declared length runs past the end of the attribute section used to set the bit before the length check, so an ORIGIN that never decoded satisfied the mandatory-attribute check.
+
+* **An unknown peer index skips one RIB entry instead of the rest of the record**: the borrowed element iterator, the owned record iterator and `PendingElems` aborted the record at an entry naming a peer the peer table does not have, while the route iterator skipped that entry. The same file therefore returned different element counts through `bgp -m routes` and through element iteration.
+
+* **`count_elems` returns the same answer twice**: the first call added `unserved_elems` without resetting it and the second saw an exhausted parser, so asking twice returned a different number. The answer is now cached on the parser.
+
+* **`read_rtr_pdu` no longer loses bytes when a read fails mid-PDU**: it read the header and the body into a fresh buffer per call, so a retry after `WouldBlock` resumed inside the PDU. `RtrPduReader` keeps the partial PDU and resumes it; `read_rtr_pdu` remains as the one-shot wrapper.
+
+* **Error Report framing must end where its error text ends**: the length check accepted trailing octets after the diagnostic text. It now requires the declared length to match the fields exactly, and refuses the message otherwise.
+
+* **BMP TLVs are parsed inside their declared length**: the Route Mirroring information TLV and the Termination reason TLV read a fixed two octets while the TLV declared its own length, which left the parser out of step with the next TLV. A value that does not consume exactly the declared length is now a framing error.
+
+* **A core dump cannot overwrite the previous one**: every failure wrote `mrt_core_dump`, so only the last one survived, and an unwritable path panicked inside the parser. Each dump now gets `mrt_core_dump.<n>` and a write failure is logged instead of aborting the parse.
+
+* **Two documentation fixes**: `BmpPerPeerHeader`'s description of its `Eq`/`Hash` contradicted the implementation, which includes the timestamp (`strip_timestamp()` is what a map key uses); and `RTR_MAX_PDU_LEN`'s doc implied a check that no PDU type can trigger, because the 65,535-octet cap belongs to the ASPA PDU that this crate does not parse yet.
 
 ## v0.25.0-beta.1 - 2026-11-28
 
