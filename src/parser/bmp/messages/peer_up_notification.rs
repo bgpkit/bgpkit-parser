@@ -51,11 +51,45 @@ pub struct PeerUpNotificationTlv {
     pub info_value: String,
 }
 
+/// How the TLV block after the two OPENs is framed.
+#[derive(Clone, Copy, PartialEq)]
+enum TlvStyle {
+    /// Version 3: type/length/value tuples this crate decodes into strings.
+    Version3,
+    /// Version 4: the same type/length/value framing, but the values are opaque and may be binary,
+    /// so they are walked and dropped rather than decoded.
+    Version4,
+}
+
 pub fn parse_peer_up_notification(
     data: &mut Bytes,
     afi: &Afi,
     asn_len: &AsnLength,
     peer_type: Option<&BmpPeerType>,
+) -> Result<PeerUpNotification, ParserBmpError> {
+    parse_peer_up_notification_inner(data, afi, asn_len, peer_type, TlvStyle::Version3)
+}
+
+/// Parse a version 4 Peer Up: the fields up to the two OPENs are unchanged, and the TLV block that
+/// follows is walked by its declared lengths instead of being decoded into strings.
+///
+/// The version 4 TLVs are consumed but not exposed yet; a consumer that needs them should read the
+/// message again with [`crate::parser::bmp::messages::parse_bmp_tlvs`].
+pub fn parse_peer_up_notification_v4(
+    data: &mut Bytes,
+    afi: &Afi,
+    asn_len: &AsnLength,
+    peer_type: Option<&BmpPeerType>,
+) -> Result<PeerUpNotification, ParserBmpError> {
+    parse_peer_up_notification_inner(data, afi, asn_len, peer_type, TlvStyle::Version4)
+}
+
+fn parse_peer_up_notification_inner(
+    data: &mut Bytes,
+    afi: &Afi,
+    asn_len: &AsnLength,
+    peer_type: Option<&BmpPeerType>,
+    tlv_style: TlvStyle,
 ) -> Result<PeerUpNotification, ParserBmpError> {
     let local_addr: IpAddr = match afi {
         Afi::Ipv4 => {
@@ -107,6 +141,20 @@ pub fn parse_peer_up_notification(
                 warn!("RFC 9069: Local RIB peer up notification should include multiprotocol capabilities in fabricated OPEN messages (parsing Peer Up Notification)");
             }
         }
+    }
+
+    if tlv_style == TlvStyle::Version4 {
+        // Walk the block by its own lengths so a binary value cannot be read as text, and drop it:
+        // this parser has no version 4 TLV type yet.
+        crate::parser::bmp::messages::tlv::parse_bmp_tlvs(data)?;
+        return Ok(PeerUpNotification {
+            local_addr,
+            local_port,
+            remote_port,
+            sent_open,
+            received_open,
+            tlvs: Vec::new(),
+        });
     }
 
     let mut tlvs = vec![];

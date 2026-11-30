@@ -52,7 +52,7 @@ pub struct BmpSession {
 /// The per-peer header's flags are deliberately not part of it. `IS_POST_POLICY`, `IS_FILTERED` and
 /// `IS_ADJ_RIB_OUT` describe a message, not a peer, and RFC 7854 lets them differ between a Peer Up
 /// and the messages that follow it, so keying on the whole header would miss the peer.
-type PeerKey = (BmpPeerType, u64, std::net::IpAddr, u32);
+type PeerKey = (BmpPeerType, u64, std::net::IpAddr, u32, std::net::Ipv4Addr);
 
 #[derive(Debug, Default, Clone)]
 struct PeerAddPath {
@@ -113,6 +113,7 @@ fn peer_key(header: &BmpPerPeerHeader) -> PeerKey {
         header.peer_distinguisher,
         header.peer_ip,
         u32::from(header.peer_asn),
+        header.peer_bgp_id,
     )
 }
 
@@ -198,7 +199,9 @@ fn parse_bmp_msg_inner(
     if common_header.version >= 4
         && !matches!(
             common_header.msg_type,
-            BmpMsgType::RouteMonitoring | BmpMsgType::StatisticsReport
+            BmpMsgType::RouteMonitoring
+                | BmpMsgType::PeerUpNotification
+                | BmpMsgType::StatisticsReport
         )
     {
         return Err(ParserBmpError::UnsupportedMessageVersion {
@@ -267,12 +270,21 @@ fn parse_bmp_msg_inner(
         }
         BmpMsgType::PeerUpNotification => {
             let per_peer_header = parse_per_peer_header(&mut content)?;
-            let msg = parse_peer_up_notification(
-                &mut content,
-                &per_peer_header.afi(),
-                &per_peer_header.asn_length(),
-                Some(&per_peer_header.peer_type),
-            )?;
+            let msg = if common_header.version >= 4 {
+                parse_peer_up_notification_v4(
+                    &mut content,
+                    &per_peer_header.afi(),
+                    &per_peer_header.asn_length(),
+                    Some(&per_peer_header.peer_type),
+                )?
+            } else {
+                parse_peer_up_notification(
+                    &mut content,
+                    &per_peer_header.afi(),
+                    &per_peer_header.asn_length(),
+                    Some(&per_peer_header.peer_type),
+                )?
+            };
             if let Some(session) = session {
                 session.observe_peer_up(&per_peer_header, &msg);
             }
@@ -306,7 +318,7 @@ fn parse_bmp_msg_inner(
 mod tests {
     use super::*;
     use crate::models::capabilities::{AddPathAddressFamily, AddPathCapability};
-    use crate::models::{Asn, BgpOpenMessage, Capability, OptParam};
+    use crate::models::{Asn, AsnLength, BgpOpenMessage, Capability, OptParam};
     use crate::parser::bmp::openbmp::parse_openbmp_header;
     use std::net::Ipv4Addr;
 
@@ -459,6 +471,50 @@ mod tests {
         let mut wire = Bytes::from(bmp_message_version(4, 0, body));
         assert!(parse_bmp_msg(&mut wire).is_err());
 
+        // A version 4 Peer Up is framed: the fields up to the two OPENs are unchanged, and the TLV
+        // block is walked by length. It teaches the session its ADD-PATH families.
+        let mut body = per_peer_header();
+        body.extend_from_slice(&[192, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // local address
+        body.extend_from_slice(&179u16.to_be_bytes()); // local port
+        body.extend_from_slice(&50_000u16.to_be_bytes()); // remote port
+        let sent = peer_up_with_add_path()
+            .sent_open
+            .encode(AsnLength::Bits32)
+            .unwrap();
+        let received = peer_up_with_add_path()
+            .received_open
+            .encode(AsnLength::Bits32)
+            .unwrap();
+        body.extend_from_slice(&sent);
+        body.extend_from_slice(&received);
+        body.extend_from_slice(&999u16.to_be_bytes()); // an unknown v4 TLV after the OPENs
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x80, 0xFF]);
+        let mut wire = Bytes::from(bmp_message_version(4, 3, body));
+        let mut session = BmpSession::new();
+        let message = parse_bmp_msg_with_session(&mut wire, &mut session)
+            .expect("a v4 peer up message parses");
+        assert!(matches!(
+            message.message_body,
+            BmpMessageBody::PeerUpNotification(_)
+        ));
+        let header = parsed_per_peer_header();
+        assert!(
+            session.uses_add_path(&header),
+            "a v4 Peer Up must teach the session its ADD-PATH families, or the v4 Route \
+             Monitoring messages that follow are decoded without them"
+        );
+
+        // Version 4 Initiation hands a TLV block to a string-typed version 3 structure, so it is
+        // refused rather than read as text.
+        let mut body = vec![0u8, 6]; // initiation TLV type 0, length 6
+        body.extend_from_slice(&[0x80, 0xFF, 0x00, 0x01, 0x00, 0x02]);
+        let mut wire = Bytes::from(bmp_message_version(4, 4, body));
+        assert!(matches!(
+            parse_bmp_msg(&mut wire),
+            Err(ParserBmpError::UnsupportedMessageVersion { msg_type: 4, .. })
+        ));
+
         // A version 4 Peer Down cannot be framed: its variable-length data field runs to the end of
         // the body, so a trailing TLV block would be indistinguishable from it.
         let mut body = per_peer_header();
@@ -538,14 +594,26 @@ mod tests {
 
         // Unilateral advertisement changes nothing: RFC 7911 only puts path identifiers on the wire
         // when the receiver advertised the family too.
+        // Both sides must advertise: the peer says it can send, but the router never said it can
+        // receive, so nothing changes on the wire.
         let mut unilateral = BmpSession::new();
         unilateral.observe_peer_up(
             &header,
-            &peer_up_with(AddPathSendReceive::Send, AddPathSendReceive::Receive),
+            &peer_up_with(AddPathSendReceive::Send, AddPathSendReceive::Send),
         );
         assert!(
             !unilateral.uses_add_path(&header),
             "a send-only capability without the matching receive does not change the framing"
+        );
+        // And the negotiated case does change it.
+        let mut negotiated = BmpSession::new();
+        negotiated.observe_peer_up(
+            &header,
+            &peer_up_with(AddPathSendReceive::Receive, AddPathSendReceive::Send),
+        );
+        assert!(
+            negotiated.uses_add_path(&header),
+            "send plus receive for the same family puts path identifiers on the wire"
         );
 
         // A station multiplexes peers: another peer's message must not inherit this peer's state.
