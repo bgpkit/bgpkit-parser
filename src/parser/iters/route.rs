@@ -1,7 +1,7 @@
 use crate::error::{ParserError, ParserErrorWithBytes};
 use crate::models::*;
 use crate::parser::bgp::attributes::{parse_as_path, parse_nlri, AttributeValidationState};
-use crate::parser::bgp::messages::read_and_validate_bgp_marker;
+use crate::parser::bgp::messages::{bgp_body_length, read_and_validate_bgp_marker};
 use crate::parser::iters::{handle_record_parse_error, write_mrt_core_dump};
 use crate::parser::mrt::messages::bgp4mp::{bgp4mp_message_payload_len, is_short_zebra_open};
 use crate::parser::mrt::messages::legacy_bgp::{
@@ -389,12 +389,18 @@ fn parse_bgp_update_routes(
 ) -> Result<RouteUpdateIter, ParserError> {
     let withdrawn_len = input.read_u16()? as usize;
     input.has_n_remaining(withdrawn_len)?;
-    let withdrawn_prefixes = parse_nlri_list(input.split_to(withdrawn_len), add_path, &Afi::Ipv4)?;
+    let mut withdrawn_prefixes =
+        parse_nlri_list(input.split_to(withdrawn_len), add_path, &Afi::Ipv4)?;
 
     let attribute_length = input.read_u16()? as usize;
     input.has_n_remaining(attribute_length)?;
     let attribute_bytes = input.split_to(attribute_length);
     let announced_prefixes = parse_nlri_list(input, add_path, &Afi::Ipv4)?;
+    // RFC 4271 §4.3: a prefix this UPDATE also announces counts as not withdrawn.
+    crate::parser::utils::drop_reannounced_withdrawals(
+        &mut withdrawn_prefixes,
+        &announced_prefixes,
+    );
     let attributes = parse_route_attributes(
         attribute_bytes,
         asn_len,
@@ -427,7 +433,6 @@ fn parse_bgp_message_routes(
     peer_ip: IpAddr,
     peer_asn: Asn,
 ) -> Result<RouteRecordIter, ParserError> {
-    let total_size = data.len();
     data.has_n_remaining(19)?;
     read_and_validate_bgp_marker(&mut data)?;
     let length = data.read_u16()?;
@@ -437,11 +442,6 @@ fn parse_bgp_message_routes(
         )));
     }
 
-    let bgp_msg_length = if length as usize > total_size {
-        total_size - 19
-    } else {
-        length as usize - 19
-    };
     let msg_type = BgpMessageType::try_from(data.read_u8()?)
         .map_err(|_| ParserError::ParseError("Unknown BGP Message Type".to_string()))?;
 
@@ -451,14 +451,7 @@ fn parse_bgp_message_routes(
         )));
     }
 
-    if data.remaining() != bgp_msg_length {
-        warn!(
-            "BGP message length {} does not match the actual length {} (parsing BGP message)",
-            bgp_msg_length,
-            data.remaining()
-        );
-    }
-    data.has_n_remaining(bgp_msg_length)?;
+    let bgp_msg_length = bgp_body_length(length, data.remaining());
     let msg_data = data.split_to(bgp_msg_length);
 
     match msg_type {
@@ -1244,6 +1237,36 @@ mod tests {
             routes[0].as_path.as_ref().unwrap(),
             routes[1].as_path.as_ref().unwrap()
         ));
+    }
+
+    /// RFC 4271 §4.3: a prefix the UPDATE both withdraws and announces is not withdrawn, here as
+    /// on the element path.
+    #[test]
+    fn route_iterator_drops_reannounced_withdrawal() {
+        let both = NetworkPrefix::from_str("203.0.113.0/24").unwrap();
+        let only_withdrawn = NetworkPrefix::from_str("198.51.100.0/24").unwrap();
+        let bytes = bgp4mp_record(
+            Bgp4MpType::MessageAs4,
+            BgpMessage::Update(BgpUpdateMessage {
+                withdrawn_prefixes: vec![both, only_withdrawn],
+                attributes: route_attributes([64500, 64501]),
+                announced_prefixes: vec![both],
+            }),
+        )
+        .encode()
+        .unwrap()
+        .to_vec();
+
+        let routes = assert_route_projection(bytes);
+        let summary: Vec<(ElemType, NetworkPrefix)> =
+            routes.iter().map(|r| (r.elem_type, r.prefix)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (ElemType::ANNOUNCE, both),
+                (ElemType::WITHDRAW, only_withdrawn)
+            ]
+        );
     }
 
     #[test]

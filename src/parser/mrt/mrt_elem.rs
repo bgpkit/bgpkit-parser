@@ -712,12 +712,21 @@ impl Elementor {
 
     /// Convert a [BgpUpdateMessage] into a [`BgpUpdateElemIter`] that lazily
     /// yields [BgpElem]s without allocating a `Vec`.
+    ///
+    /// Announcements come first, then withdrawals. A prefix the message lists in both WITHDRAWN
+    /// ROUTES and NLRI yields only its announcement: RFC 4271 §4.3 has a receiver treat such a
+    /// message as though the withdrawn list did not contain the prefix. The message itself keeps
+    /// both lists as sent.
     pub fn bgp_update_to_elems_iter(
-        msg: BgpUpdateMessage,
+        mut msg: BgpUpdateMessage,
         timestamp: f64,
         peer_ip: &IpAddr,
         peer_asn: &Asn,
     ) -> BgpUpdateElemIter {
+        crate::parser::utils::drop_reannounced_withdrawals(
+            &mut msg.withdrawn_prefixes,
+            &msg.announced_prefixes,
+        );
         let mut attrs = get_relevant_attributes(msg.attributes);
         let path = attrs.path();
 
@@ -1392,6 +1401,37 @@ mod tests {
             Elementor::bgp_update_to_elems_iter(update, timestamp, &peer_ip, &peer_asn).collect();
         assert_eq!(elems_vec, elems_iter);
         assert_eq!(elems_vec.len(), 2);
+    }
+
+    /// RFC 4271 §4.3: a prefix listed in both WITHDRAWN ROUTES and NLRI counts as not withdrawn,
+    /// so replaying the elements leaves the route announced. The message keeps both lists.
+    #[test]
+    fn test_bgp_update_to_elems_drops_reannounced_withdrawal() {
+        let peer_ip = IpAddr::from_str("10.0.0.1").unwrap();
+        let peer_asn = Asn::new_32bit(65000);
+        let attributes = Attributes::from(vec![Attribute::from(AttributeValue::AsPath(
+            AsPath::from_sequence([65000, 65001]),
+        ))]);
+        let both = NetworkPrefix::from_str("10.0.0.0/24").unwrap();
+        let only_withdrawn = NetworkPrefix::from_str("10.0.1.0/24").unwrap();
+
+        let update = BgpUpdateMessage {
+            attributes,
+            announced_prefixes: vec![both],
+            withdrawn_prefixes: vec![both, only_withdrawn],
+        };
+
+        let elems = Elementor::bgp_update_to_elems(update.clone(), 0.0, &peer_ip, &peer_asn);
+        let summary: Vec<(ElemType, NetworkPrefix)> =
+            elems.iter().map(|e| (e.elem_type, e.prefix)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (ElemType::ANNOUNCE, both),
+                (ElemType::WITHDRAW, only_withdrawn)
+            ]
+        );
+        assert_eq!(update.withdrawn_prefixes, vec![both, only_withdrawn]);
     }
 
     #[test]

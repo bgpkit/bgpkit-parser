@@ -50,30 +50,31 @@ pub(super) fn attribute_block_walks(attrs: &[u8]) -> bool {
     matches!(scan_attr_block(attrs), AttrBlockScan::Usable { .. })
 }
 
-/// Append the prefixes of one NLRI section, using the same parser the owned path uses.
+/// The prefixes of one classic NLRI section, read by the same parser the owned path uses.
 ///
 /// Sharing that parser is the point: it carries the ADD-PATH heuristic for a block that starts with
 /// `0x00`, and a section it cannot read contributes no prefixes here exactly as it contributes none
 /// there.
-fn append_nlri(
-    section: &[u8],
-    afi: Afi,
-    safi: Safi,
+fn classic_nlri(section: &[u8], add_path: bool) -> Vec<NetworkPrefix> {
+    if section.is_empty() {
+        return Vec::new();
+    }
+    crate::parser::utils::parse_nlri_list(
+        bytes::Bytes::copy_from_slice(section),
+        add_path,
+        &Afi::Ipv4,
+    )
+    .unwrap_or_default()
+}
+
+/// Append the prefixes of one classic NLRI section, which is always IPv4 unicast.
+fn push_classic_entries(
+    prefixes: Vec<NetworkPrefix>,
     add_path: bool,
     elem_type: ElemType,
     out: &mut Vec<UpdateEntry>,
 ) {
-    if section.is_empty() {
-        return;
-    }
-    let Ok(prefixes) = crate::parser::utils::parse_nlri_list(
-        bytes::Bytes::copy_from_slice(section),
-        add_path,
-        &afi,
-    ) else {
-        return;
-    };
-    let flags = afi_flags(&afi, safi, add_path);
+    let flags = afi_flags(&Afi::Ipv4, Safi::Unicast, add_path);
     out.extend(prefixes.into_iter().map(|prefix| UpdateEntry {
         prefix,
         elem_type,
@@ -251,25 +252,17 @@ pub(crate) fn fill_update_entries<'a>(
     }
     let next_hop = plain_next_hop.or(next_hop);
 
-    append_nlri(
-        announced,
-        Afi::Ipv4,
-        Safi::Unicast,
-        add_path,
-        ElemType::ANNOUNCE,
-        out,
-    );
+    let announced = classic_nlri(announced, add_path);
+    let mut withdrawn = classic_nlri(withdrawn, add_path);
+    // RFC 4271 §4.3: a prefix this UPDATE also announces counts as not withdrawn, as on the owned
+    // path.
+    crate::parser::utils::drop_reannounced_withdrawals(&mut withdrawn, &announced);
+
+    push_classic_entries(announced, add_path, ElemType::ANNOUNCE, out);
     if let Some(nlri) = reach {
         push_nlri_entries(nlri, add_path, ElemType::ANNOUNCE, out);
     }
-    append_nlri(
-        withdrawn,
-        Afi::Ipv4,
-        Safi::Unicast,
-        add_path,
-        ElemType::WITHDRAW,
-        out,
-    );
+    push_classic_entries(withdrawn, add_path, ElemType::WITHDRAW, out);
     if let Some(nlri) = unreach {
         push_nlri_entries(nlri, add_path, ElemType::WITHDRAW, out);
     }

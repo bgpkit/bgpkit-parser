@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+* **Element output change**: a prefix an UPDATE lists in both WITHDRAWN ROUTES and NLRI now yields
+  only its announcement. RFC 4271 §4.3 has a receiver treat such a message as though the withdrawn
+  list did not contain the prefix; the element, route and borrowed-element paths emitted the
+  announcement and then the withdrawal, so replaying them in order left the route withdrawn.
+  `BgpUpdateMessage` still carries both lists as sent, and prefixes carried in `MP_REACH_NLRI` /
+  `MP_UNREACH_NLRI` are unaffected.
+* A BGP message whose header declares more octets than the buffer holds is now logged. It is still
+  parsed as far as it goes, but the length-mismatch warning compared the already clamped length and
+  so stayed silent while an UPDATE lost its last prefixes. The element and route iterators share
+  the check.
+
+### Documentation
+
+* A prefix decoded from the wire keeps the bits set after its prefix length (RFC 4271 §4.3 calls
+  them irrelevant): the parser represents its input exactly, so `NetworkPrefix` now says that
+  comparing by network needs `IpNet::trunc`, and a test pins the behaviour.
+
 ## v0.25.0 - 2026-11-29
 
 The 0.25 line replaces the record-framing core and unifies how element attributes are resolved. The
