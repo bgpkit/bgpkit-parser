@@ -73,8 +73,9 @@ pub fn parse_peer_up_notification(
 /// Parse a version 4 Peer Up: the fields up to the two OPENs are unchanged, and the TLV block that
 /// follows is walked by its declared lengths instead of being decoded into strings.
 ///
-/// The version 4 TLVs are consumed but not exposed yet; a consumer that needs them should read the
-/// message again with [`crate::parser::bmp::messages::parse_bmp_tlvs`].
+/// The version 4 TLVs are walked and dropped: this struct has no version 4 TLV field yet, and a
+/// message that carried them reports an empty [`PeerUpNotification::tlvs`]. They can only be recovered
+/// by the caller that framed the message, since the OPENs in between are variable length.
 pub fn parse_peer_up_notification_v4(
     data: &mut Bytes,
     afi: &Afi,

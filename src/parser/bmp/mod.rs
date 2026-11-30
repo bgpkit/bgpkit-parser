@@ -494,15 +494,45 @@ mod tests {
         let mut session = BmpSession::new();
         let message = parse_bmp_msg_with_session(&mut wire, &mut session)
             .expect("a v4 peer up message parses");
-        assert!(matches!(
-            message.message_body,
-            BmpMessageBody::PeerUpNotification(_)
-        ));
+        let BmpMessageBody::PeerUpNotification(peer_up) = message.message_body else {
+            panic!("expected a peer up message");
+        };
+        assert!(
+            peer_up.tlvs.is_empty(),
+            "the version 4 TLV block is walked, not decoded into the version 3 string list"
+        );
         let header = parsed_per_peer_header();
         assert!(
             session.uses_add_path(&header),
             "a v4 Peer Up must teach the session its ADD-PATH families, or the v4 Route \
              Monitoring messages that follow are decoded without them"
+        );
+
+        // A version 4 Route Monitoring after that Peer Up must use the learned families, or the two
+        // path identifiers come out as fabricated prefixes.
+        let update = add_path_update(&PATH_IDS);
+        let mut body = per_peer_header();
+        body.extend_from_slice(&BMP_TLV_BGP_MESSAGE.to_be_bytes());
+        body.extend_from_slice(&(update.len() as u16).to_be_bytes());
+        body.extend_from_slice(&update);
+        let mut wire = Bytes::from(bmp_message_version(4, 0, body));
+        let message = parse_bmp_msg_with_session(&mut wire, &mut session)
+            .expect("a v4 route monitoring message parses");
+        let BmpMessageBody::RouteMonitoring(monitoring) = message.message_body else {
+            panic!("expected a route monitoring message");
+        };
+        let BgpMessage::Update(update_message) = monitoring.bgp_message else {
+            panic!("expected an UPDATE");
+        };
+        let ids: Vec<u32> = update_message
+            .announced_prefixes
+            .iter()
+            .filter_map(|prefix| prefix.path_id)
+            .collect();
+        assert_eq!(
+            ids,
+            PATH_IDS.to_vec(),
+            "the version 4 decoder must take the session's ADD-PATH state"
         );
 
         // Version 4 Initiation hands a TLV block to a string-typed version 3 structure, so it is
@@ -616,7 +646,21 @@ mod tests {
             "send plus receive for the same family puts path identifiers on the wire"
         );
 
-        // A station multiplexes peers: another peer's message must not inherit this peer's state.
+        // A station multiplexes peers: another peer's message must not inherit this peer's state,
+        // including a peer that differs only in its type or its BGP id.
+        let mut other_type = header;
+        other_type.peer_type = BmpPeerType::Local;
+        assert!(
+            !session.uses_add_path(&other_type),
+            "the peer type is part of the identity"
+        );
+        let mut other_bgp_id = header;
+        other_bgp_id.peer_bgp_id = "198.51.100.77".parse().unwrap();
+        assert!(
+            !session.uses_add_path(&other_bgp_id),
+            "the peer BGP id is part of the identity"
+        );
+
         let mut other = header;
         other.peer_ip = "198.51.100.9".parse().unwrap();
         assert!(
