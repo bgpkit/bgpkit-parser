@@ -27,7 +27,9 @@ pub use mrt::mrt_elem::{BgpUpdateElemIter, ElemError, Elementor, RecordElemIter}
 use oneio::{get_cache_reader, get_reader, get_resumable_http_reader};
 
 pub use crate::error::{ParserError, ParserErrorWithBytes};
-pub use bmp::{parse_bmp_msg, parse_openbmp_header, parse_openbmp_msg};
+pub use bmp::{
+    parse_bmp_msg, parse_bmp_msg_with_session, parse_openbmp_header, parse_openbmp_msg, BmpSession,
+};
 pub use filter::*;
 pub use iters::*;
 pub use mrt::*;

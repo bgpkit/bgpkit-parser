@@ -51,11 +51,46 @@ pub struct PeerUpNotificationTlv {
     pub info_value: String,
 }
 
+/// How the TLV block after the two OPENs is framed.
+#[derive(Clone, Copy, PartialEq)]
+enum TlvStyle {
+    /// Version 3: type/length/value tuples this crate decodes into strings.
+    Version3,
+    /// Version 4: the same type/length/value framing, but the values are opaque and may be binary,
+    /// so they are walked and dropped rather than decoded.
+    Version4,
+}
+
 pub fn parse_peer_up_notification(
     data: &mut Bytes,
     afi: &Afi,
     asn_len: &AsnLength,
     peer_type: Option<&BmpPeerType>,
+) -> Result<PeerUpNotification, ParserBmpError> {
+    parse_peer_up_notification_inner(data, afi, asn_len, peer_type, TlvStyle::Version3)
+}
+
+/// Parse a version 4 Peer Up: the fields up to the two OPENs are unchanged, and the TLV block that
+/// follows is walked by its declared lengths instead of being decoded into strings.
+///
+/// The version 4 TLVs are walked and dropped: this struct has no version 4 TLV field yet, and a
+/// message that carried them reports an empty [`PeerUpNotification::tlvs`]. They can only be recovered
+/// by the caller that framed the message, since the OPENs in between are variable length.
+pub fn parse_peer_up_notification_v4(
+    data: &mut Bytes,
+    afi: &Afi,
+    asn_len: &AsnLength,
+    peer_type: Option<&BmpPeerType>,
+) -> Result<PeerUpNotification, ParserBmpError> {
+    parse_peer_up_notification_inner(data, afi, asn_len, peer_type, TlvStyle::Version4)
+}
+
+fn parse_peer_up_notification_inner(
+    data: &mut Bytes,
+    afi: &Afi,
+    asn_len: &AsnLength,
+    peer_type: Option<&BmpPeerType>,
+    tlv_style: TlvStyle,
 ) -> Result<PeerUpNotification, ParserBmpError> {
     let local_addr: IpAddr = match afi {
         Afi::Ipv4 => {
@@ -109,12 +144,42 @@ pub fn parse_peer_up_notification(
         }
     }
 
+    if tlv_style == TlvStyle::Version4 {
+        // Walk the block by its own lengths so a binary value cannot be read as text, and drop it:
+        // this parser has no version 4 TLV type yet.
+        crate::parser::bmp::messages::tlv::parse_bmp_tlvs(data)?;
+        return Ok(PeerUpNotification {
+            local_addr,
+            local_port,
+            remote_port,
+            sent_open,
+            received_open,
+            tlvs: Vec::new(),
+        });
+    }
+
     let mut tlvs = vec![];
     let mut has_vr_table_name = false;
 
     while data.remaining() >= 4 {
         let info_type = PeerUpTlvType::from(data.read_u16()?);
         let info_len = data.read_u16()?;
+        if data.remaining() < info_len as usize {
+            return Err(ParserBmpError::CorruptedBmpMessage);
+        }
+        // A version 4 exporter may put binary TLVs of types this crate does not know next to the
+        // ones it does; their value is not necessarily UTF-8, so it is kept only when it decodes.
+        if matches!(info_type, PeerUpTlvType::Unknown(_)) {
+            let raw = data.split_to(info_len as usize);
+            tlvs.push(PeerUpNotificationTlv {
+                info_type,
+                info_len,
+                info_value: std::str::from_utf8(&raw)
+                    .map(str::to_string)
+                    .unwrap_or_default(),
+            });
+            continue;
+        }
         let info_value = data.read_n_bytes_to_string(info_len as usize)?;
 
         // RFC 9069: VrTableName TLV validation for Local RIB

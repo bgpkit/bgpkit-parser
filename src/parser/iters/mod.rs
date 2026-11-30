@@ -57,7 +57,8 @@ use crate::RawMrtRecord;
 use crate::{Elementor, Filter, Filterable};
 use log::{debug, error, warn};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // Classify stream failures while framing: body parsing can also return
 // skippable IoErrors, but a failed decompressor must not be polled again.
@@ -213,19 +214,45 @@ pub(crate) fn handle_record_parse_error<R>(
     }
 }
 
+/// Write the bytes of a record that failed to parse to the next `mrt_core_dump.<n>` file.
+///
+/// Each dump gets its own file: a run that hits several bad records used to write every one of them
+/// to the same path, so only the last failure survived. The dump is diagnostic, so a write failure
+/// is logged rather than failing the parse.
 pub(crate) fn write_mrt_core_dump(enabled: bool, bytes: Option<Vec<u8>>) {
-    write_mrt_core_dump_to_path(enabled, bytes, "mrt_core_dump");
+    static NEXT_DUMP: AtomicUsize = AtomicUsize::new(1);
+    if !enabled {
+        return;
+    }
+    let Some(bytes) = bytes else {
+        return;
+    };
+    let path = core_dump_path(NEXT_DUMP.fetch_add(1, Ordering::Relaxed));
+    if let Err(error) = write_mrt_core_dump_to_path(true, Some(bytes), &path) {
+        warn!("parser warn: cannot write {}: {}", path.display(), error);
+    }
 }
 
+/// Path of the `index`-th core dump of this run.
+fn core_dump_path(index: usize) -> PathBuf {
+    PathBuf::from(format!("mrt_core_dump.{index}"))
+}
+
+/// Write a core dump to an explicit path.
+///
+/// Returns the I/O error instead of panicking: an unwritable path must not abort a parse that can
+/// still produce records.
 pub(crate) fn write_mrt_core_dump_to_path<P: AsRef<Path>>(
     enabled: bool,
     bytes: Option<Vec<u8>>,
     path: P,
-) {
-    if enabled {
-        if let Some(bytes) = bytes {
-            std::fs::write(path, bytes).expect("Unable to write to mrt_core_dump");
-        }
+) -> std::io::Result<()> {
+    if !enabled {
+        return Ok(());
+    }
+    match bytes {
+        Some(bytes) => std::fs::write(path, bytes),
+        None => Ok(()),
     }
 }
 
@@ -553,5 +580,28 @@ impl<R> BgpkitParser<R> {
             _ => Elementor::new(),
         };
         (elementor, record_iter)
+    }
+}
+
+#[cfg(test)]
+mod core_dump_tests {
+    use super::*;
+
+    /// Two failures in one run must not land in the same file, and an unwritable path must come
+    /// back as an error instead of a panic that takes the whole parse with it.
+    #[test]
+    fn core_dump_unique_path() {
+        assert_ne!(core_dump_path(1), core_dump_path(2));
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("mrt_core_dump.1");
+        let second = dir.path().join("mrt_core_dump.2");
+        write_mrt_core_dump_to_path(true, Some(vec![1, 2, 3]), &first).unwrap();
+        write_mrt_core_dump_to_path(true, Some(vec![4, 5, 6]), &second).unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), vec![1, 2, 3]);
+        assert_eq!(std::fs::read(&second).unwrap(), vec![4, 5, 6]);
+
+        let unwritable = dir.path().join("missing").join("mrt_core_dump.3");
+        assert!(write_mrt_core_dump_to_path(true, Some(vec![1]), &unwritable).is_err());
     }
 }

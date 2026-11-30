@@ -83,6 +83,12 @@ pub(crate) struct ElemViewState {
     /// Elements belonging to records this view does not serve, counted by the owned path so a
     /// caller that only counts gets the same total as `into_elem_iter`.
     pub(crate) unserved_elems: usize,
+    /// Total a completed [`count_elems`] returned, so asking twice cannot add the accumulated
+    /// `unserved_elems` a second time or report an exhausted parser as zero elements.
+    pub(crate) counted_elems: Option<usize>,
+    /// Set once a record has been framed for iteration, so `count_elems` can refuse to answer for a
+    /// parser that was already read from.
+    pub(crate) advanced: bool,
     /// Set once EOF or a non-recoverable framing/core-dump error ends iteration.
     finished: bool,
 }
@@ -97,11 +103,23 @@ pub(crate) fn count_elems<R: Read>(parser: &mut BgpkitParser<R>) -> Option<usize
     if parser.text_dump_iter.is_some() {
         return None;
     }
+    // Counting consumes the records, so a second call would see nothing left and still add the
+    // accumulated `unserved_elems`. Answer from the first pass instead.
+    if let Some(counted) = parser.elem_view_state.counted_elems {
+        return Some(counted);
+    }
+    // A parser that already yielded records can only report the remainder, which is not the number
+    // its caller asked for. Refuse rather than return a smaller answer that looks authoritative.
+    if parser.elem_view_state.advanced {
+        return None;
+    }
     let mut total = 0usize;
     while let Some(batch) = next_record_elems_impl(parser) {
         total += batch.iter().count();
     }
-    Some(total + parser.elem_view_state.unserved_elems)
+    let total = total + std::mem::take(&mut parser.elem_view_state.unserved_elems);
+    parser.elem_view_state.counted_elems = Some(total);
+    Some(total)
 }
 
 /// Whether a `GEO_PEER_TABLE` body decodes, decided by the owned parser so the RFC 6397 layout has
@@ -253,6 +271,7 @@ pub(crate) fn next_batch<R: Read>(parser: &mut BgpkitParser<R>) -> NextBatch<'_>
             Some(framed) => framed,
             None => return NextBatch::End,
         };
+        parser.elem_view_state.advanced = true;
         // The same predicates the owned path applies, so a filtered run keeps the skips it had
         // before it moved onto the framed path.
         if record_excluded_by_filters(parser, &header, body_len) {
@@ -328,6 +347,7 @@ pub(crate) fn next_record_elems_impl<R: Read>(
 
     let framed = loop {
         let (common_header, raw_header, body_len) = frame_body_record(parser)?;
+        parser.elem_view_state.advanced = true;
         let kind = classify(&common_header, &parser.elem_view_state.body_buf[..body_len]);
         match kind {
             RecordKind::Rib {
@@ -684,7 +704,7 @@ impl<'a> Iterator for ElemRefIter<'a> {
                 prefix,
                 remaining,
                 flags,
-            } => {
+            } => loop {
                 if *remaining == 0 {
                     return None;
                 }
@@ -715,15 +735,11 @@ impl<'a> Iterator for ElemRefIter<'a> {
                 let attrs = &data[header_len..end];
                 *data = &data[end..];
                 *remaining -= 1;
-                let Some(peer) = peers.get(peer_index as usize) else {
-                    error!("peer ID {} not found in peer_index table", peer_index);
-                    *remaining = 0;
-                    return None;
-                };
                 // One walk decides both questions: whether the record survives (an unreadable header
                 // fails it, as it does on the owned path) and where its attributes end (a value that
                 // runs past the block stops the decode there, which is what the owned walker does
-                // with the attributes it already read).
+                // with the attributes it already read). It runs before the peer lookup: the record's
+                // fate cannot depend on whether this entry's peer happens to be in the table.
                 let (usable_len, truncated) = match scan_attr_block(attrs) {
                     AttrBlockScan::Usable {
                         usable_len,
@@ -739,15 +755,21 @@ impl<'a> Iterator for ElemRefIter<'a> {
                         return None;
                     }
                 };
-                Some(ElemRef::new(
+                let Some(peer) = peers.get(peer_index as usize) else {
+                    // Skip the entry, as the route iterator does, instead of throwing away the
+                    // entries behind it.
+                    error!("peer ID {} not found in peer_index table", peer_index);
+                    continue;
+                };
+                return Some(ElemRef::new(
                     *prefix,
                     peer,
                     originated_time,
                     *flags,
                     &attrs[..usable_len],
                     truncated,
-                ))
-            }
+                ));
+            },
             IterSource::Update {
                 entries,
                 attrs,
@@ -1138,6 +1160,173 @@ mod wire_parity_tests {
         assert_eq!(elems.len(), 1);
         assert_eq!(elems[0].prefix.prefix.to_string(), "203.0.113.0/24");
         assert_eq!(elems[0].elem_type, ElemType::WITHDRAW);
+    }
+
+    /// A `PEER_INDEX_TABLE` record with exactly one peer, for tests that need a table of their own.
+    fn peer_index_table_one_peer() -> Vec<u8> {
+        let mut peer_table = Vec::new();
+        peer_table.extend_from_slice(&[192, 0, 2, 10]); // collector BGP id
+        peer_table.extend_from_slice(&0u16.to_be_bytes()); // empty view name
+        peer_table.extend_from_slice(&1u16.to_be_bytes()); // one peer
+        peer_table.push(0); // peer type
+        peer_table.extend_from_slice(&[192, 0, 2, 20]); // peer BGP id
+        peer_table.extend_from_slice(&[192, 0, 2, 30]); // peer address
+        peer_table.extend_from_slice(&64496u32.to_be_bytes()); // peer ASN
+        mrt_typed(
+            EntryType::TABLE_DUMP_V2,
+            TableDumpV2Type::PeerIndexTable as u16,
+            peer_table,
+        )
+    }
+
+    /// One RIB record with two entries for one prefix, the first naming a peer the table does not
+    /// have. Every element path must skip that entry and still serve the one behind it, the way
+    /// the route iterator already does; stopping at the bad entry drops a servable route.
+    #[test]
+    fn unknown_peer_index() {
+        let attributes: Vec<u8> = [
+            origin_igp(),
+            as_path(&[64496, 3356], AsnLength::Bits32),
+            next_hop(),
+        ]
+        .concat();
+
+        let mut wire = peer_index_table_one_peer();
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u32.to_be_bytes()); // sequence number
+        body.push(24);
+        body.extend_from_slice(&[203, 0, 113]);
+        body.extend_from_slice(&2u16.to_be_bytes()); // two entries
+        for peer_index in [9u16, 0u16] {
+            body.extend_from_slice(&peer_index.to_be_bytes());
+            body.extend_from_slice(&1_600_000_000u32.to_be_bytes());
+            body.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
+            body.extend_from_slice(&attributes);
+        }
+        wire.extend_from_slice(&mrt_typed(
+            EntryType::TABLE_DUMP_V2,
+            TableDumpV2Type::RibIpv4Unicast as u16,
+            body,
+        ));
+
+        let elems = borrowed_elems(&wire);
+        assert_eq!(elems.len(), 1, "only the entry with a known peer survives");
+        assert_eq!(elems[0].peer_ip.to_string(), "192.0.2.30");
+
+        let routes: Vec<_> = crate::BgpkitParser::from_reader(Cursor::new(wire.clone()))
+            .into_route_iter()
+            .collect();
+        assert_eq!(routes.len(), elems.len(), "route and element paths differ");
+        assert_eq!(routes[0].peer_ip.to_string(), "192.0.2.30");
+
+        // The owned record path must agree too, or `bgp -m elems` depends on which iterator a
+        // caller happens to pick.
+        let mut elementor = crate::parser::mrt::mrt_elem::Elementor::new();
+        let owned: Vec<_> = crate::BgpkitParser::from_reader(Cursor::new(wire))
+            .into_record_iter()
+            .flat_map(|record| elementor.record_to_elems(record))
+            .collect();
+        assert_eq!(
+            owned.len(),
+            elems.len(),
+            "owned and borrowed element paths differ"
+        );
+        assert_eq!(owned[0].peer_ip.to_string(), "192.0.2.30");
+    }
+
+    /// An attribute block that cannot be read at all ends the record whether or not that entry's
+    /// peer is in the table. The borrowed path used to skip on the peer first, so it served the
+    /// entries behind a block the owned and route paths drop.
+    #[test]
+    fn unreadable_block_on_unknown_peer_entry() {
+        let attributes: Vec<u8> = [
+            origin_igp(),
+            as_path(&[64496, 3356], AsnLength::Bits32),
+            next_hop(),
+        ]
+        .concat();
+
+        let mut wire = peer_index_table_one_peer();
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u32.to_be_bytes()); // sequence number
+        body.push(24);
+        body.extend_from_slice(&[203, 0, 113]);
+        body.extend_from_slice(&2u16.to_be_bytes()); // two entries
+        body.extend_from_slice(&9u16.to_be_bytes()); // unknown peer
+        body.extend_from_slice(&1_600_000_000u32.to_be_bytes());
+        body.extend_from_slice(&3u16.to_be_bytes());
+        // Extended-length flag with only one length octet: the header cannot be read at all.
+        body.extend_from_slice(&[0x10, 0x01, 0x00]);
+        body.extend_from_slice(&0u16.to_be_bytes()); // the peer the table has
+        body.extend_from_slice(&1_600_000_000u32.to_be_bytes());
+        body.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
+        body.extend_from_slice(&attributes);
+        wire.extend_from_slice(&mrt_typed(
+            EntryType::TABLE_DUMP_V2,
+            TableDumpV2Type::RibIpv4Unicast as u16,
+            body,
+        ));
+
+        assert!(
+            borrowed_elems(&wire).is_empty(),
+            "the borrowed path drops the record"
+        );
+        let routes: Vec<_> = crate::BgpkitParser::from_reader(Cursor::new(wire.clone()))
+            .into_route_iter()
+            .collect();
+        assert!(routes.is_empty(), "the route path drops the record");
+        let mut elementor = crate::parser::mrt::mrt_elem::Elementor::new();
+        let owned: Vec<_> = crate::BgpkitParser::from_reader(Cursor::new(wire))
+            .into_record_iter()
+            .flat_map(|record| elementor.record_to_elems(record))
+            .collect();
+        assert!(owned.is_empty(), "the owned path drops the record");
+    }
+
+    /// `count_elems` consumes the records, so a second call used to return only the accumulated
+    /// `unserved_elems`. It must answer the same number both times.
+    #[test]
+    fn count_elems_idempotent() {
+        let attributes: Vec<u8> = [
+            origin_igp(),
+            as_path(&[64496, 3356], AsnLength::Bits32),
+            next_hop(),
+        ]
+        .concat();
+        let wire = rib_record(
+            TableDumpV2Type::RibIpv4Unicast as u16,
+            24,
+            &[203, 0, 113],
+            &attributes,
+        );
+        let mut parser = crate::BgpkitParser::from_reader(Cursor::new(wire));
+        let first = parser.count_elems();
+        assert_eq!(first, Some(1));
+        assert_eq!(
+            parser.count_elems(),
+            first,
+            "a second count must not add the unserved elements again"
+        );
+
+        // A parser that already yielded a record can only report the remainder, so it refuses to
+        // answer instead of returning a smaller number that looks authoritative.
+        let attributes: Vec<u8> = [origin_igp(), next_hop()].concat();
+        let wire = rib_record(
+            TableDumpV2Type::RibIpv4Unicast as u16,
+            24,
+            &[203, 0, 113],
+            &attributes,
+        );
+        let mut parser = crate::BgpkitParser::from_reader(Cursor::new(wire));
+        assert!(
+            parser.next_record_elems().is_some(),
+            "one record to consume"
+        );
+        assert_eq!(
+            parser.count_elems(),
+            None,
+            "a partially read parser has no total to report"
+        );
     }
 
     /// A dump's `NEXT_HOP` is encoded with the record's family, so an IPv6 entry carries sixteen

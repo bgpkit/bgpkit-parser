@@ -61,8 +61,9 @@ pub struct BmpCommonHeader {
 
 pub fn parse_bmp_common_header(data: &mut Bytes) -> Result<BmpCommonHeader, ParserBmpError> {
     let version = data.read_u8()?;
-    if version != 3 {
-        // has to be 3 per rfc7854
+    // 3 is RFC 7854; 4 is the TLV-carrying revision in draft-ietf-grow-bmp-tlv, where every message
+    // type may carry TLVs and Route Monitoring puts its UPDATE inside the BGP Message TLV.
+    if version != 3 && version != 4 {
         return Err(ParserBmpError::CorruptedBmpMessage);
     }
 
@@ -80,8 +81,10 @@ pub fn parse_bmp_common_header(data: &mut Bytes) -> Result<BmpCommonHeader, Pars
 ///
 /// Features:
 /// * 42 bytes total size
-/// * Hash and PartialEq implemented without considering the timestamp
-///   * i.e., two headers are equal if all fields except the timestamp are equal
+/// * `PartialEq` and `Hash` cover the timestamp as well, because two headers
+///   taken at different times are two different observations
+/// * [`BmpPerPeerHeader::strip_timestamp`] returns a copy with the timestamp
+///   zeroed, for use as a map key
 /// * implements Copy and Clone
 ///
 /// <https://www.rfc-editor.org/rfc/rfc7854#section-4.2>
@@ -497,7 +500,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::field_reassign_with_default)]
-    fn test_equality_hash() {
+    fn bmp_per_peer_header_eq_and_hash_cover_timestamp() {
         let header1 = BmpPerPeerHeader::default();
 
         let mut header2 = BmpPerPeerHeader::default();

@@ -289,22 +289,22 @@ pub enum RecordElemIter<'a> {
 
 /// Convert the next RIB entry into an elem.
 ///
-/// `Err` means the entry names a peer the table does not have; iteration over the record stops
-/// there.
+/// An entry naming a peer the table does not have is skipped, not treated as the end of the
+/// record: the remaining entries of that prefix are still servable, and the route iterator
+/// (`bgp -m routes`) already skips such an entry instead of dropping the prefix.
 fn next_rib_elem(
     peer_table: &PeerIndexTable,
     prefix: NetworkPrefix,
     entries: &mut std::vec::IntoIter<RibEntry>,
-) -> Result<Option<BgpElem>, ()> {
-    let Some(entry) = entries.next() else {
-        return Ok(None);
-    };
-    let pid = entry.peer_index;
-    match peer_table.get_peer_by_id(&pid) {
-        Some(peer) => Ok(Some(rib_entry_to_elem(prefix, peer, entry))),
-        None => {
-            error!("peer ID {} not found in peer_index table", pid);
-            Err(())
+) -> Option<BgpElem> {
+    loop {
+        let entry = entries.next()?;
+        let pid = entry.peer_index;
+        match peer_table.get_peer_by_id(&pid) {
+            Some(peer) => return Some(rib_entry_to_elem(prefix, peer, entry)),
+            None => {
+                error!("peer ID {} not found in peer_index table", pid);
+            }
         }
     }
 }
@@ -335,13 +335,7 @@ impl PendingElems {
             PendingElems::Bgp4Mp(iter) => iter.next(),
             PendingElems::RibAfi { prefix, entries } => {
                 // a RIB record only becomes pending while a peer table is set
-                let next = peer_table
-                    .ok_or(())
-                    .and_then(|t| next_rib_elem(t, *prefix, entries));
-                next.unwrap_or_else(|()| {
-                    *self = PendingElems::Empty;
-                    None
-                })
+                peer_table.and_then(|table| next_rib_elem(table, *prefix, entries))
             }
         }
     }
@@ -360,10 +354,7 @@ impl Iterator for RecordElemIter<'_> {
                 peer_table,
                 prefix,
                 entries,
-            } => next_rib_elem(peer_table, *prefix, entries).unwrap_or_else(|()| {
-                *self = RecordElemIter::Empty;
-                None
-            }),
+            } => next_rib_elem(peer_table, *prefix, entries),
         }
     }
 
@@ -1529,19 +1520,22 @@ mod tests {
                 .into_iter(),
         };
 
-        // an unknown peer ends the record, like RecordElemIter does
+        // an entry naming a peer the table does not have is skipped; the entries behind it are
+        // still served, and the record ends only when the entries run out
         let mut elems = pending();
         let first = elems.next_elem(Some(&peer_table)).unwrap();
         assert_eq!(first.prefix, prefix);
         assert_eq!(first.peer_asn, Asn::new_32bit(65002));
         assert!(elems.next_elem(Some(&peer_table)).is_some());
+        assert!(
+            elems.next_elem(Some(&peer_table)).is_some(),
+            "the entry after the unknown peer index must survive"
+        );
         assert!(elems.next_elem(Some(&peer_table)).is_none());
-        assert!(matches!(elems, PendingElems::Empty));
 
         // without a peer table nothing is produced
         let mut elems = pending();
         assert!(elems.next_elem(None).is_none());
-        assert!(matches!(elems, PendingElems::Empty));
     }
 
     /// One path attribute with a one-octet length; the optional codes carry the optional bit.
