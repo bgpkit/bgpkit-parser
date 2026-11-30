@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+* **Element output change**: a prefix an UPDATE lists in both WITHDRAWN ROUTES and NLRI now yields
+  only its announcement. RFC 4271 §4.3 has a receiver treat such a message as though the withdrawn
+  list did not contain the prefix; the element, route and borrowed-element paths emitted the
+  announcement and then the withdrawal, so replaying them in order left the route withdrawn.
+  `BgpUpdateMessage` still carries both lists as sent, and prefixes carried in `MP_REACH_NLRI` /
+  `MP_UNREACH_NLRI` are unaffected.
+
 ### Documentation
 
 * A prefix decoded from the wire keeps the bits set after its prefix length (RFC 4271 §4.3 calls

@@ -14,6 +14,7 @@ use crate::ParserError::TruncatedMsg;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use log::debug;
 use regex::Regex;
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 impl ReadUtils for Bytes {}
@@ -342,6 +343,42 @@ pub fn parse_nlri_list(
     parse_nlri_list_exact(input, false, afi)
 }
 
+/// Drop from `withdrawn` every prefix that the same UPDATE also announces.
+///
+/// RFC 4271 §4.3: an UPDATE SHOULD NOT list one prefix in both WITHDRAWN ROUTES and NLRI, a
+/// receiver MUST still process one that does, and it SHOULD treat the message as though the
+/// withdrawn list did not contain the prefix. Elements are emitted announcements first, so without
+/// this a consumer replaying them in order would end with the route withdrawn.
+///
+/// This is applied where an UPDATE is turned into elements, to the two classic fields the rule is
+/// written for. The parsed [`BgpUpdateMessage`] keeps both lists exactly as sent.
+///
+/// Two prefixes are the same when they name the same network, so the trailing bits a decoded
+/// prefix keeps do not count, and under ADD-PATH when they also carry the same path identifier: a
+/// different identifier is a different path (RFC 7911 §3).
+pub(crate) fn drop_reannounced_withdrawals(
+    withdrawn: &mut Vec<NetworkPrefix>,
+    announced: &[NetworkPrefix],
+) {
+    // Nearly every UPDATE either announces or withdraws, and costs nothing here.
+    if withdrawn.is_empty() || announced.is_empty() {
+        return;
+    }
+    let key = |prefix: &NetworkPrefix| (prefix.prefix.trunc(), prefix.path_id);
+    // A scan is cheaper than a set for the few prefixes a mixed UPDATE usually carries; the set
+    // keeps a message packed with prefixes on both sides from costing their product.
+    const SCAN_LIMIT: usize = 64;
+    if withdrawn.len().saturating_mul(announced.len()) <= SCAN_LIMIT {
+        withdrawn.retain(|w| {
+            let w = key(w);
+            !announced.iter().any(|a| key(a) == w)
+        });
+    } else {
+        let announced: HashSet<_> = announced.iter().map(key).collect();
+        withdrawn.retain(|w| !announced.contains(&key(w)));
+    }
+}
+
 pub fn encode_asn(asn: &Asn, asn_len: &AsnLength) -> Bytes {
     let mut bytes = BytesMut::new();
     match asn_len {
@@ -462,6 +499,7 @@ impl ComparableRegex {
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use std::str::FromStr;
 
     #[test]
     fn test_read_u8() {
@@ -679,6 +717,70 @@ mod tests {
         let (clean, _) = try_parse_prefix(&[0x14, 0x0A, 0x00, 0x00], &Afi::Ipv4, false).unwrap();
         assert_ne!(prefix, clean);
         assert_eq!(prefix.prefix.trunc(), clean.prefix);
+    }
+
+    fn prefixes(list: &[&str]) -> Vec<NetworkPrefix> {
+        list.iter()
+            .map(|p| NetworkPrefix::from_str(p).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_drop_reannounced_withdrawals() {
+        // Only the prefix that is also announced goes; order of the rest is kept.
+        let mut withdrawn = prefixes(&["10.0.0.0/24", "192.0.2.0/24", "10.0.1.0/24"]);
+        drop_reannounced_withdrawals(&mut withdrawn, &prefixes(&["192.0.2.0/24", "10.9.0.0/16"]));
+        assert_eq!(withdrawn, prefixes(&["10.0.0.0/24", "10.0.1.0/24"]));
+
+        // Nothing announced, nothing dropped.
+        let mut withdrawn = prefixes(&["192.0.2.0/24"]);
+        drop_reannounced_withdrawals(&mut withdrawn, &[]);
+        assert_eq!(withdrawn, prefixes(&["192.0.2.0/24"]));
+
+        // A more or less specific prefix is a different prefix.
+        let mut withdrawn = prefixes(&["192.0.2.0/24"]);
+        drop_reannounced_withdrawals(&mut withdrawn, &prefixes(&["192.0.2.0/25", "192.0.0.0/22"]));
+        assert_eq!(withdrawn, prefixes(&["192.0.2.0/24"]));
+    }
+
+    #[test]
+    fn test_drop_reannounced_withdrawals_ignores_trailing_bits() {
+        // The trailing bits a decoded prefix keeps do not make it a different network.
+        let (dirty, _) = try_parse_prefix(&[0x14, 0x0A, 0x00, 0x0F], &Afi::Ipv4, false).unwrap();
+        let mut withdrawn = vec![dirty];
+        drop_reannounced_withdrawals(&mut withdrawn, &prefixes(&["10.0.0.0/20"]));
+        assert!(withdrawn.is_empty());
+    }
+
+    #[test]
+    fn test_drop_reannounced_withdrawals_respects_path_id() {
+        let net = IpNet::from_str("192.0.2.0/24").unwrap();
+        let announced = [NetworkPrefix::new(net, Some(1))];
+
+        // Another path identifier is another path, so its withdrawal stands.
+        let mut withdrawn = vec![NetworkPrefix::new(net, Some(2))];
+        drop_reannounced_withdrawals(&mut withdrawn, &announced);
+        assert_eq!(withdrawn.len(), 1);
+
+        let mut withdrawn = vec![NetworkPrefix::new(net, Some(1))];
+        drop_reannounced_withdrawals(&mut withdrawn, &announced);
+        assert!(withdrawn.is_empty());
+    }
+
+    #[test]
+    fn test_drop_reannounced_withdrawals_large_lists() {
+        // Past the scan limit the set path has to give the same answer.
+        let announced: Vec<NetworkPrefix> = (0..100u8)
+            .map(|i| NetworkPrefix::from_str(&format!("10.{i}.0.0/16")).unwrap())
+            .collect();
+        let mut withdrawn: Vec<NetworkPrefix> = (50..150u8)
+            .map(|i| NetworkPrefix::from_str(&format!("10.{i}.0.0/16")).unwrap())
+            .collect();
+        drop_reannounced_withdrawals(&mut withdrawn, &announced);
+        let expected: Vec<NetworkPrefix> = (100..150u8)
+            .map(|i| NetworkPrefix::from_str(&format!("10.{i}.0.0/16")).unwrap())
+            .collect();
+        assert_eq!(withdrawn, expected);
     }
 
     #[test]

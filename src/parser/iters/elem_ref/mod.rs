@@ -1139,6 +1139,40 @@ mod wire_parity_tests {
         );
     }
 
+    /// RFC 4271 §4.3: a prefix in both WITHDRAWN ROUTES and NLRI counts as not withdrawn, and the
+    /// borrowed walk has to agree with the owned path about it.
+    #[test]
+    fn reannounced_prefix_is_not_withdrawn() {
+        let attributes: Vec<u8> = [
+            origin_igp(),
+            as_path(&[3356, 174], AsnLength::Bits32),
+            next_hop(),
+        ]
+        .concat();
+        let withdrawn = [nlri("198.51.100.0/24"), nlri("203.0.113.0/24")].concat();
+        let wire = mrt(
+            Bgp4MpType::MessageAs4,
+            bgp4mp_body(
+                AsnLength::Bits32,
+                Afi::Ipv4,
+                2,
+                &update_payload(&withdrawn, &attributes, &nlri("198.51.100.0/24")),
+            ),
+        );
+        let elems = assert_same(&wire);
+        let summary: Vec<(ElemType, String)> = elems
+            .iter()
+            .map(|e| (e.elem_type, e.prefix.to_string()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (ElemType::ANNOUNCE, "198.51.100.0/24".to_string()),
+                (ElemType::WITHDRAW, "203.0.113.0/24".to_string())
+            ]
+        );
+    }
+
     #[test]
     fn labelled_withdrawal() {
         let attributes: Vec<u8> = [

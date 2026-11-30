@@ -389,12 +389,18 @@ fn parse_bgp_update_routes(
 ) -> Result<RouteUpdateIter, ParserError> {
     let withdrawn_len = input.read_u16()? as usize;
     input.has_n_remaining(withdrawn_len)?;
-    let withdrawn_prefixes = parse_nlri_list(input.split_to(withdrawn_len), add_path, &Afi::Ipv4)?;
+    let mut withdrawn_prefixes =
+        parse_nlri_list(input.split_to(withdrawn_len), add_path, &Afi::Ipv4)?;
 
     let attribute_length = input.read_u16()? as usize;
     input.has_n_remaining(attribute_length)?;
     let attribute_bytes = input.split_to(attribute_length);
     let announced_prefixes = parse_nlri_list(input, add_path, &Afi::Ipv4)?;
+    // RFC 4271 §4.3: a prefix this UPDATE also announces counts as not withdrawn.
+    crate::parser::utils::drop_reannounced_withdrawals(
+        &mut withdrawn_prefixes,
+        &announced_prefixes,
+    );
     let attributes = parse_route_attributes(
         attribute_bytes,
         asn_len,
@@ -1244,6 +1250,36 @@ mod tests {
             routes[0].as_path.as_ref().unwrap(),
             routes[1].as_path.as_ref().unwrap()
         ));
+    }
+
+    /// RFC 4271 §4.3: a prefix the UPDATE both withdraws and announces is not withdrawn, here as
+    /// on the element path.
+    #[test]
+    fn route_iterator_drops_reannounced_withdrawal() {
+        let both = NetworkPrefix::from_str("203.0.113.0/24").unwrap();
+        let only_withdrawn = NetworkPrefix::from_str("198.51.100.0/24").unwrap();
+        let bytes = bgp4mp_record(
+            Bgp4MpType::MessageAs4,
+            BgpMessage::Update(BgpUpdateMessage {
+                withdrawn_prefixes: vec![both, only_withdrawn],
+                attributes: route_attributes([64500, 64501]),
+                announced_prefixes: vec![both],
+            }),
+        )
+        .encode()
+        .unwrap()
+        .to_vec();
+
+        let routes = assert_route_projection(bytes);
+        let summary: Vec<(ElemType, NetworkPrefix)> =
+            routes.iter().map(|r| (r.elem_type, r.prefix)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (ElemType::ANNOUNCE, both),
+                (ElemType::WITHDRAW, only_withdrawn)
+            ]
+        );
     }
 
     #[test]
