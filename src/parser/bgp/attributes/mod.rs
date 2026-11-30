@@ -179,6 +179,9 @@ fn is_well_known_mandatory(attr_type: AttrType) -> bool {
 
 pub(crate) struct AttributeValidationState {
     warnings: Vec<BgpValidationWarning>,
+    /// Attributes whose header was read, for duplicate detection.
+    seen_mask: [u64; 4],
+    /// Attributes whose value was actually present in the section.
     attr_mask: [u64; 4],
 }
 
@@ -186,12 +189,17 @@ impl AttributeValidationState {
     pub(crate) fn new() -> Self {
         Self {
             warnings: Vec::new(),
+            seen_mask: [0; 4],
             attr_mask: [0; 4],
         }
     }
 
     fn has_raw_attr(&self, attr: u8) -> bool {
         (self.attr_mask[(attr / 64) as usize] & (1u64 << (attr % 64))) != 0
+    }
+
+    fn has_seen_attr(&self, attr: u8) -> bool {
+        (self.seen_mask[(attr / 64) as usize] & (1u64 << (attr % 64))) != 0
     }
 
     pub(crate) fn has_attr(&self, attr_type: AttrType) -> bool {
@@ -202,6 +210,10 @@ impl AttributeValidationState {
         self.attr_mask[(attr / 64) as usize] |= 1u64 << (attr % 64);
     }
 
+    fn set_seen(&mut self, attr: u8) {
+        self.seen_mask[(attr / 64) as usize] |= 1u64 << (attr % 64);
+    }
+
     pub(crate) fn observe_header(
         &mut self,
         raw_attr_type: u8,
@@ -209,16 +221,25 @@ impl AttributeValidationState {
         flags: AttrFlags,
         length: usize,
     ) -> bool {
-        if self.has_raw_attr(raw_attr_type) {
+        if self.has_seen_attr(raw_attr_type) {
             self.warnings
                 .push(BgpValidationWarning::DuplicateAttribute { attr_type });
         }
-        self.set_attr(raw_attr_type);
+        self.set_seen(raw_attr_type);
 
         validate_attribute_flags(attr_type, flags, &mut self.warnings);
         validate_attribute_length(attr_type, length, &mut self.warnings);
 
         flags.contains(AttrFlags::PARTIAL)
+    }
+
+    /// Record that the attribute's value is present in the section.
+    ///
+    /// Called only after the length check, so a header whose declared length runs past the end
+    /// of the attribute section does not make [`Self::has_attr`] report an attribute that was
+    /// never decoded.
+    pub(crate) fn mark_present(&mut self, raw_attr_type: u8) {
+        self.set_attr(raw_attr_type);
     }
 
     pub(crate) fn observe_parse_error(
@@ -507,6 +528,10 @@ pub fn parse_attributes(
 
         // we know data has enough bytes to read, so we can split the bytes into a new Bytes object
         data.has_n_remaining(attr_length)?;
+        // Everything the header promised is on the wire, so the attribute counts as present for
+        // the mandatory-attribute check. A header whose length overruns the section returned
+        // above and must not leave a bit set that reports a value which was never decoded.
+        validation.mark_present(attr_type.into());
         let value_start = section.len() - data.len();
         let raw_code = u8::from(attr_type);
 
@@ -811,6 +836,32 @@ mod tests {
         assert_eq!(
             attributes.inner[0].value.attr_type(),
             AttrType::Unknown(254)
+        );
+    }
+
+    #[test]
+    fn truncated_attribute_not_present() {
+        // ORIGIN header (flags 0x40, type 1, declared length 2) with no value bytes behind it.
+        let data = Bytes::from(vec![0x40, 0x01, 0x02]);
+        let mut attributes = parse_attributes(data, &AsnLength::Bits16, false, None, None, None)
+            .expect("a truncated trailing attribute is skipped, not an error");
+
+        assert!(
+            !attributes.has_attr(AttrType::ORIGIN),
+            "ORIGIN never produced a value, so it must not be reported present"
+        );
+
+        // The callers run this once the NLRI is known; an announcement without ORIGIN is missing it.
+        attributes.check_mandatory_attributes(true, true);
+        assert!(
+            attributes.validation_warnings().iter().any(|w| matches!(
+                w,
+                BgpValidationWarning::MissingWellKnownAttribute {
+                    attr_type: AttrType::ORIGIN
+                }
+            )),
+            "a truncated ORIGIN must be reported missing, got {:?}",
+            attributes.validation_warnings()
         );
     }
 

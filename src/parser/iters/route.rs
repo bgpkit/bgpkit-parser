@@ -1762,10 +1762,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mrt_core_dump");
 
-        write_mrt_core_dump_to_path(false, Some(vec![1, 2, 3]), &path);
+        write_mrt_core_dump_to_path(false, Some(vec![1, 2, 3]), &path).unwrap();
         assert!(!path.exists());
 
-        write_mrt_core_dump_to_path(true, Some(vec![1, 2, 3]), &path);
+        write_mrt_core_dump_to_path(true, Some(vec![1, 2, 3]), &path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), vec![1, 2, 3]);
     }
 

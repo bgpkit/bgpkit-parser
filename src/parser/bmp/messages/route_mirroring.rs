@@ -41,30 +41,29 @@ pub fn parse_route_mirroring(
     _peer_type: Option<&BmpPeerType>,
 ) -> Result<RouteMirroring, ParserBmpError> {
     let mut tlvs = vec![];
-    while data.remaining() > 4 {
-        match data.read_u16()? {
+    while data.remaining() >= 4 {
+        let tlv_type = data.read_u16()?;
+        let info_len = data.read_u16()? as usize;
+        data.has_n_remaining(info_len)?;
+        // The declared length is the frame: the value is parsed from exactly these octets, and a
+        // TLV that leaves any of them unused is a framing error, not something to skip past.
+        let mut value_data = data.split_to(info_len);
+        let value = match tlv_type {
             0 => {
-                let info_len = data.read_u16()?;
-                data.has_n_remaining(info_len as usize)?;
-                let mut bytes = data.split_to(info_len as usize);
-                let value = parse_bgp_message(&mut bytes, false, asn_len)?;
-                tlvs.push(RouteMirroringTlv {
-                    info_len,
-                    value: RouteMirroringValue::BgpMessage(value),
-                });
+                RouteMirroringValue::BgpMessage(parse_bgp_message(&mut value_data, false, asn_len)?)
             }
-            1 => {
-                let info_len = data.read_u16()?;
-                let value = RouteMirroringInfo::try_from(data.read_u16()?)?;
-                tlvs.push(RouteMirroringTlv {
-                    info_len,
-                    value: RouteMirroringValue::Information(value),
-                });
-            }
-            _ => {
-                return Err(ParserBmpError::CorruptedBmpMessage);
-            }
+            1 => RouteMirroringValue::Information(RouteMirroringInfo::try_from(
+                value_data.read_u16()?,
+            )?),
+            _ => return Err(ParserBmpError::CorruptedBmpMessage),
+        };
+        if !value_data.is_empty() {
+            return Err(ParserBmpError::CorruptedBmpMessage);
         }
+        tlvs.push(RouteMirroringTlv {
+            info_len: info_len as u16,
+            value,
+        });
     }
     Ok(RouteMirroring { tlvs })
 }
@@ -123,5 +122,22 @@ mod tests {
             }
             _ => panic!("Expected RouteMirroringValue::Information"),
         }
+    }
+
+    /// A TLV's declared length is its frame. An Information TLV that declares four octets while its
+    /// value has two used to be accepted and leave the parser two octets out of step.
+    #[test]
+    fn bmp_tlv_length() {
+        let mut message = BytesMut::new();
+        message.put_u16(1); // Information
+        message.put_u16(4); // info_len: 4, but the value is a single u16
+        message.put_u16(0); // ErroredPdu
+        message.put_u16(0); // two octets no field in this TLV uses
+        let mut data = message.freeze();
+
+        assert!(matches!(
+            parse_route_mirroring(&mut data, &AsnLength::Bits32, None),
+            Err(ParserBmpError::CorruptedBmpMessage)
+        ));
     }
 }

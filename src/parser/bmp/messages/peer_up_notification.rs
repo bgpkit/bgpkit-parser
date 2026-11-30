@@ -115,6 +115,20 @@ pub fn parse_peer_up_notification(
     while data.remaining() >= 4 {
         let info_type = PeerUpTlvType::from(data.read_u16()?);
         let info_len = data.read_u16()?;
+        if data.remaining() < info_len as usize {
+            return Err(ParserBmpError::CorruptedBmpMessage);
+        }
+        // A version 4 exporter may put binary TLVs of types this crate does not know next to the
+        // ones it does; their value is not necessarily UTF-8, so it is kept only when it decodes.
+        if matches!(info_type, PeerUpTlvType::Unknown(_)) {
+            let raw = data.split_to(info_len as usize);
+            tlvs.push(PeerUpNotificationTlv {
+                info_type,
+                info_len,
+                info_value: std::str::from_utf8(&raw).map(str::to_string).unwrap_or_default(),
+            });
+            continue;
+        }
         let info_value = data.read_n_bytes_to_string(info_len as usize)?;
 
         // RFC 9069: VrTableName TLV validation for Local RIB

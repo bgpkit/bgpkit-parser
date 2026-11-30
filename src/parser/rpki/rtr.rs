@@ -174,7 +174,7 @@ pub const RTR_CACHE_RESET_LEN: u32 = 8;
 /// `zero` in header byte 3 (followed by the Subject Public Key Info).
 pub const RTR_ROUTER_KEY_MIN_LEN: u32 = 32;
 
-/// Practical maximum length of an RTR PDU other than Error Report.
+/// The length an ASPA PDU must not exceed, once that PDU type is parsed.
 ///
 /// The wire `length` field is a 32-bit value (up to ~4 GiB), but every RTR
 /// PDU type has a far smaller practical maximum. The largest variable-length
@@ -183,6 +183,11 @@ pub const RTR_ROUTER_KEY_MIN_LEN: u32 = 32;
 /// count is derived from `Length` as `(Length - 12) / 4`. That spec
 /// explicitly states the PDU length "MUST NOT exceed 65,535 octets". Error
 /// Report PDUs can legitimately be larger (see [`RTR_MAX_ERROR_REPORT_LEN`]).
+///
+/// [`RtrPduType`] has no ASPA variant yet, so nothing parses a PDU this cap
+/// applies to. When ASPA support lands, enforce it here and in
+/// [`read_rtr_pdu`]; do not apply it to Router Key, which RFC 8210 does not
+/// bound this way.
 pub const RTR_MAX_PDU_LEN: usize = 65_535;
 
 /// Maximum accepted RTR PDU length, used to cap the allocation in
@@ -447,14 +452,10 @@ pub fn parse_rtr_pdu(input: &[u8]) -> Result<(RtrPdu, usize), RtrError> {
 
             let error_text_offset = error_text_len_offset + 4;
 
-            // Validate the declared error text actually fits within the PDU
-            // before slicing: `error_text_len` is wire-controlled and
-            // independent of `length`, so an oversized value would otherwise
-            // index past the buffer and panic. Compare by subtraction (the
-            // check above guarantees `error_text_offset <= length_usize`)
-            // rather than addition, which could overflow `usize` on 32-bit
-            // targets and bypass the check.
-            if error_text_len > length_usize - error_text_offset {
+            // The Length field must end exactly where the error text ends: octets past that point
+            // belong to no field this PDU defines, so the frame is corrupt. `error_text_offset <=
+            // length_usize` is guaranteed by the check above, so the subtraction cannot wrap.
+            if error_text_len != length_usize - error_text_offset {
                 return Err(RtrError::InvalidLength {
                     expected: u32::try_from(error_text_offset.saturating_add(error_text_len))
                         .unwrap_or(u32::MAX),
@@ -485,7 +486,10 @@ pub fn parse_rtr_pdu(input: &[u8]) -> Result<(RtrPdu, usize), RtrError> {
 
 /// Read a single RTR PDU from a reader.
 ///
-/// This function reads exactly one complete PDU from the reader.
+/// This function reads exactly one complete PDU from the reader. It is the one-shot form: the
+/// bytes it read are dropped when the call fails, so a reader that can return
+/// [`io::ErrorKind::WouldBlock`] (a non-blocking socket) needs [`RtrPduReader`], which keeps them
+/// and resumes the same PDU.
 ///
 /// # Errors
 ///
@@ -501,43 +505,106 @@ pub fn parse_rtr_pdu(input: &[u8]) -> Result<(RtrPdu, usize), RtrError> {
 /// let pdu = read_rtr_pdu(&mut stream).unwrap();
 /// ```
 pub fn read_rtr_pdu<R: Read>(reader: &mut R) -> Result<RtrPdu, RtrError> {
-    // Read header first
-    let mut header = [0u8; RTR_HEADER_LEN];
-    reader.read_exact(&mut header)?;
+    RtrPduReader::new(reader).read_pdu()
+}
 
-    // Get length from header
-    let length = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+/// Reads RTR PDUs from a byte stream, keeping a PDU that arrived only partly.
+///
+/// [`read_rtr_pdu`] allocates a fresh buffer per call, so a reader that delivers part of a PDU and
+/// then returns [`io::ErrorKind::WouldBlock`] loses those bytes and the next attempt resumes in the
+/// middle of the PDU. This type keeps what it read and continues from there.
+#[derive(Debug)]
+pub struct RtrPduReader<R: Read> {
+    reader: R,
+    /// Bytes of the PDU being assembled, header first.
+    buffer: Vec<u8>,
+    /// Total length of that PDU, once its header has arrived.
+    length: Option<usize>,
+}
 
-    if length < RTR_HEADER_LEN {
-        return Err(RtrError::InvalidLength {
-            expected: RTR_HEADER_LEN as u32,
-            actual: length as u32,
-            pdu_type: header[1],
-        });
+impl<R: Read> RtrPduReader<R> {
+    /// Wrap a reader.
+    pub fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buffer: Vec::with_capacity(RTR_HEADER_LEN),
+            length: None,
+        }
     }
 
-    // Reject implausibly large PDUs before allocating, so a crafted header
-    // cannot drive a multi-gigabyte allocation (memory-exhaustion DoS).
-    if length > RTR_MAX_ERROR_REPORT_LEN {
-        return Err(RtrError::InvalidLength {
-            expected: RTR_MAX_ERROR_REPORT_LEN as u32,
-            actual: length as u32,
-            pdu_type: header[1],
-        });
+    /// Give the wrapped reader back.
+    pub fn into_inner(self) -> R {
+        self.reader
     }
 
-    // Allocate buffer for full PDU
-    let mut buffer = vec![0u8; length];
-    buffer[..RTR_HEADER_LEN].copy_from_slice(&header);
+    /// Read the next PDU, continuing a PDU that a previous call only partly read.
+    ///
+    /// A retryable I/O error (for example `WouldBlock` on a non-blocking socket) is returned as
+    /// [`RtrError::IoError`] with the bytes read so far kept, so calling this again resumes exactly
+    /// where it stopped. An invalid length leaves the stream unusable: the header is already
+    /// consumed and the body has no known end.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error from the reader, a truncated stream, or an invalid PDU.
+    pub fn read_pdu(&mut self) -> Result<RtrPdu, RtrError> {
+        if self.length.is_none() {
+            self.fill_to(RTR_HEADER_LEN)?;
+            let (length, pdu_type) = {
+                let header = &self.buffer[..RTR_HEADER_LEN];
+                (
+                    u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize,
+                    header[1],
+                )
+            };
+            if length < RTR_HEADER_LEN {
+                self.buffer.clear();
+                return Err(RtrError::InvalidLength {
+                    expected: RTR_HEADER_LEN as u32,
+                    actual: length as u32,
+                    pdu_type,
+                });
+            }
+            // Reject implausibly large PDUs before allocating, so a crafted header cannot drive a
+            // multi-gigabyte allocation (memory-exhaustion DoS).
+            if length > RTR_MAX_ERROR_REPORT_LEN {
+                self.buffer.clear();
+                return Err(RtrError::InvalidLength {
+                    expected: RTR_MAX_ERROR_REPORT_LEN as u32,
+                    actual: length as u32,
+                    pdu_type,
+                });
+            }
+            self.length = Some(length);
+        }
 
-    // Read remaining bytes
-    if length > RTR_HEADER_LEN {
-        reader.read_exact(&mut buffer[RTR_HEADER_LEN..])?;
+        let length = self
+            .length
+            .expect("length is set once the header has been read");
+        self.fill_to(length)?;
+        let (pdu, _) = parse_rtr_pdu(&self.buffer[..length])?;
+        self.buffer.clear();
+        self.length = None;
+        Ok(pdu)
     }
 
-    // Parse the complete PDU
-    let (pdu, _) = parse_rtr_pdu(&buffer)?;
-    Ok(pdu)
+    /// Fill the buffer up to `want` bytes, leaving what arrived in place when a read fails.
+    fn fill_to(&mut self, want: usize) -> Result<(), RtrError> {
+        let mut chunk = [0u8; 4096];
+        while self.buffer.len() < want {
+            let take = (want - self.buffer.len()).min(chunk.len());
+            let read = self.reader.read(&mut chunk[..take])?;
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "RTR PDU ended before its length field was satisfied",
+                )
+                .into());
+            }
+            self.buffer.extend_from_slice(&chunk[..read]);
+        }
+        Ok(())
+    }
 }
 
 fn validate_length(actual: u32, expected: u32, pdu_type: u8) -> Result<(), RtrError> {
@@ -1235,6 +1302,113 @@ mod tests {
 
         let pdu = read_rtr_pdu(&mut cursor).unwrap();
         assert!(matches!(pdu, RtrPdu::ResetQuery(_)));
+    }
+
+    /// Hands out `block_at` bytes, then reports `WouldBlock` once, then delivers the rest: a
+    /// non-blocking socket whose PDU is still in flight.
+    struct BlockOnce {
+        data: Vec<u8>,
+        pos: usize,
+        block_at: usize,
+        blocked: bool,
+    }
+
+    impl std::io::Read for BlockOnce {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.blocked && self.pos >= self.block_at {
+                self.blocked = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "not ready",
+                ));
+            }
+            let mut end = (self.pos + buf.len()).min(self.data.len());
+            if !self.blocked {
+                end = end.min(self.block_at);
+            }
+            let n = end - self.pos;
+            buf[..n].copy_from_slice(&self.data[self.pos..end]);
+            self.pos = end;
+            Ok(n)
+        }
+    }
+
+    /// A retry after `WouldBlock` must resume the PDU it was reading, not start inside its body.
+    #[test]
+    fn read_rtr_pdu_partial() {
+        let pdu = RtrPdu::IPv4Prefix(RtrIPv4Prefix {
+            version: RtrProtocolVersion::V1,
+            flags: 1,
+            prefix_length: 24,
+            max_length: 24,
+            prefix: Ipv4Addr::new(10, 0, 0, 0),
+            asn: Asn::from(65000u32),
+        });
+        let bytes = pdu.encode();
+        // Block after the eight-byte header and two body bytes, i.e. mid-PDU.
+        let mut reader = RtrPduReader::new(BlockOnce {
+            data: bytes,
+            pos: 0,
+            block_at: 10,
+            blocked: false,
+        });
+
+        match reader.read_pdu() {
+            Err(RtrError::IoError(e)) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+            other => panic!("expected WouldBlock while the PDU is incomplete, got {other:?}"),
+        }
+
+        let resumed = reader
+            .read_pdu()
+            .expect("retained bytes let the same PDU be finished");
+        assert_eq!(resumed, pdu);
+    }
+
+    /// An Error Report must end exactly where its diagnostic text ends, and a prefix PDU must carry
+    /// exactly its own body: octets past the last defined field are a corrupt frame, not padding.
+    #[test]
+    fn rtr_pdu_framing() {
+        // v1 Error Report, header (8) + encapsulated length (4) + text length (4) = 16 octets.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[1, 10]); // version 1, Error Report
+        bytes.extend_from_slice(&0u16.to_be_bytes()); // error code 0, corrupt data
+        bytes.extend_from_slice(&0u32.to_be_bytes()); // length, patched below
+        bytes.extend_from_slice(&0u32.to_be_bytes()); // no encapsulated PDU
+        bytes.extend_from_slice(&0u32.to_be_bytes()); // no error text
+        let exact = bytes.len() as u32;
+        bytes[4..8].copy_from_slice(&exact.to_be_bytes());
+        assert!(
+            parse_rtr_pdu(&bytes).is_ok(),
+            "the exact frame must still parse"
+        );
+
+        bytes.extend_from_slice(&[0, 0, 0, 0]); // four octets no field accounts for
+        let padded = bytes.len() as u32;
+        bytes[4..8].copy_from_slice(&padded.to_be_bytes());
+        match parse_rtr_pdu(&bytes) {
+            Err(RtrError::InvalidLength { .. }) => {}
+            other => panic!("trailing octets must be refused, got {other:?}"),
+        }
+
+        let mut prefix = RtrPdu::IPv4Prefix(RtrIPv4Prefix {
+            version: RtrProtocolVersion::V1,
+            flags: 1,
+            prefix_length: 24,
+            max_length: 24,
+            prefix: Ipv4Addr::new(10, 0, 0, 0),
+            asn: Asn::from(65000u32),
+        })
+        .encode();
+        assert_eq!(prefix.len(), 20);
+        assert!(parse_rtr_pdu(&prefix).is_ok());
+
+        prefix.extend_from_slice(&[0, 0, 0, 0]);
+        let padded = prefix.len() as u32;
+        prefix[4..8].copy_from_slice(&padded.to_be_bytes());
+        match parse_rtr_pdu(&prefix) {
+            Err(RtrError::InvalidLength { .. }) => {}
+            other => panic!("an over-long prefix PDU must be refused, got {other:?}"),
+        }
     }
 
     #[test]

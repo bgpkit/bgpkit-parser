@@ -1,6 +1,8 @@
 /*!
 Provides parsing for BMP and OpenBMP binary-formatted messages.
 */
+use crate::models::capabilities::{AddPathSendReceive, BgpCapabilityType};
+use crate::models::{Afi, BgpMessage, CapabilityValue, ParamValue, Safi};
 use crate::parser::bmp::error::ParserBmpError;
 use crate::parser::bmp::messages::*;
 pub use crate::parser::bmp::openbmp::parse_openbmp_header;
@@ -21,8 +23,94 @@ pub fn parse_openbmp_msg(mut data: Bytes) -> Result<BmpMessage, ParserBmpError> 
     parse_bmp_msg(&mut data)
 }
 
+/// What a BMP reader has to remember between messages.
+///
+/// BMP has no per-message ADD-PATH flag: a Route Monitoring message carries the UPDATE exactly as
+/// it crossed the wire, so whether its NLRI carry path identifiers is decided by the OPENs in Peer
+/// Up. Feed every message through [`parse_bmp_msg_with_session`] and this state follows along.
+///
+/// The decoder takes one ADD-PATH switch per message, so a session that negotiated ADD-PATH for some
+/// families only decodes the other families as if they had path identifiers. Per-family decoding is
+/// a follow-up; the switch is the documented behaviour of [`BmpSession::uses_add_path`].
+#[derive(Debug, Default, Clone)]
+pub struct BmpSession {
+    add_path_families: Vec<(Afi, Safi)>,
+}
+
+impl BmpSession {
+    /// A session that has not seen its Peer Up yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Families for which the monitored peer may send more than one path.
+    pub fn add_path_families(&self) -> &[(Afi, Safi)] {
+        &self.add_path_families
+    }
+
+    /// Whether the peer negotiated ADD-PATH at all.
+    pub fn uses_add_path(&self) -> bool {
+        !self.add_path_families.is_empty()
+    }
+
+    /// Record the ADD-PATH families the monitored peer advertised in its OPEN.
+    ///
+    /// Only the OPEN the peer sent is used: a Route Monitoring message carries what the peer sent,
+    /// so what the monitored router advertises does not decide the framing here.
+    pub fn observe_peer_up(&mut self, peer_up: &PeerUpNotification) {
+        self.add_path_families = add_path_families(&peer_up.received_open);
+    }
+}
+
+/// Families a BGP OPEN advertises ADD-PATH for, in a direction that lets the peer send several paths.
+fn add_path_families(open: &BgpMessage) -> Vec<(Afi, Safi)> {
+    let BgpMessage::Open(open) = open else {
+        return Vec::new();
+    };
+    open.opt_params
+        .iter()
+        .filter_map(|param| match &param.param_value {
+            ParamValue::Capacities(caps) => Some(caps),
+            ParamValue::Raw(_) => None,
+        })
+        .flatten()
+        .filter(|cap| cap.ty == BgpCapabilityType::ADD_PATH_CAPABILITY)
+        .filter_map(|cap| match &cap.value {
+            CapabilityValue::AddPath(add_path) => Some(&add_path.address_families),
+            _ => None,
+        })
+        .flatten()
+        .filter(|family| {
+            matches!(
+                family.send_receive,
+                AddPathSendReceive::Send | AddPathSendReceive::SendReceive
+            )
+        })
+        .map(|family| (family.afi, family.safi))
+        .collect()
+}
+
 /// Parse a BMP message.
 pub fn parse_bmp_msg(data: &mut Bytes) -> Result<BmpMessage, ParserBmpError> {
+    parse_bmp_msg_inner(data, None)
+}
+
+/// Parse a BMP message while carrying the state a session needs to read it correctly.
+///
+/// BMP carries no per-message ADD-PATH flag: a Route Monitoring message holds the UPDATE exactly as
+/// it crossed the wire, so whether its NLRI carry path identifiers is decided by what the OPEN
+/// messages in Peer Up negotiated. [`BmpSession`] remembers that, and this entry point feeds it.
+pub fn parse_bmp_msg_with_session(
+    data: &mut Bytes,
+    session: &mut BmpSession,
+) -> Result<BmpMessage, ParserBmpError> {
+    parse_bmp_msg_inner(data, Some(session))
+}
+
+fn parse_bmp_msg_inner(
+    data: &mut Bytes,
+    session: Option<&mut BmpSession>,
+) -> Result<BmpMessage, ParserBmpError> {
     let common_header = parse_bmp_common_header(data)?;
 
     let msg_len = common_header.msg_len as usize;
@@ -36,11 +124,22 @@ pub fn parse_bmp_msg(data: &mut Bytes) -> Result<BmpMessage, ParserBmpError> {
     match &common_header.msg_type {
         BmpMsgType::RouteMonitoring => {
             let per_peer_header = parse_per_peer_header(&mut content)?;
-            let msg = parse_route_monitoring(
-                &mut content,
-                &per_peer_header.asn_length(),
-                Some(&per_peer_header.peer_type),
-            )?;
+            let add_path = session.is_some_and(|session| session.uses_add_path());
+            let msg = if common_header.version >= 4 {
+                parse_route_monitoring_v4(
+                    &mut content,
+                    &per_peer_header.asn_length(),
+                    Some(&per_peer_header.peer_type),
+                    add_path,
+                )?
+            } else {
+                parse_route_monitoring_with_add_path(
+                    &mut content,
+                    &per_peer_header.asn_length(),
+                    Some(&per_peer_header.peer_type),
+                    add_path,
+                )?
+            };
             Ok(BmpMessage {
                 common_header,
                 per_peer_header: Some(per_peer_header),
@@ -86,6 +185,9 @@ pub fn parse_bmp_msg(data: &mut Bytes) -> Result<BmpMessage, ParserBmpError> {
                 &per_peer_header.asn_length(),
                 Some(&per_peer_header.peer_type),
             )?;
+            if let Some(session) = session {
+                session.observe_peer_up(&msg);
+            }
             Ok(BmpMessage {
                 common_header,
                 per_peer_header: Some(per_peer_header),
@@ -115,7 +217,10 @@ pub fn parse_bmp_msg(data: &mut Bytes) -> Result<BmpMessage, ParserBmpError> {
 #[allow(unused_variables)]
 mod tests {
     use super::*;
+    use crate::models::capabilities::{AddPathAddressFamily, AddPathCapability};
+    use crate::models::{Asn, BgpOpenMessage, Capability, OptParam};
     use crate::parser::bmp::openbmp::parse_openbmp_header;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn test_peer_down_notification() {
@@ -137,4 +242,207 @@ mod tests {
 
     #[test]
     fn parse_peer_up_notification() {}
+
+    /// A Peer Up whose peer-side OPEN advertises ADD-PATH send for IPv4 unicast.
+    fn peer_up_with_add_path() -> PeerUpNotification {
+        let open = |opt_params: Vec<OptParam>| {
+            BgpMessage::Open(BgpOpenMessage {
+                version: 4,
+                asn: Asn::new_32bit(64496),
+                hold_time: 180,
+                bgp_identifier: Ipv4Addr::new(192, 0, 2, 1),
+                extended_length: false,
+                opt_params,
+            })
+        };
+        PeerUpNotification {
+            local_addr: Ipv4Addr::new(192, 0, 2, 1).into(),
+            local_port: 179,
+            remote_port: 50_000,
+            sent_open: open(vec![]),
+            received_open: open(vec![OptParam {
+                param_type: 2, // capability
+                param_value: ParamValue::Capacities(vec![Capability {
+                    ty: BgpCapabilityType::ADD_PATH_CAPABILITY,
+                    value: CapabilityValue::AddPath(AddPathCapability {
+                        address_families: vec![AddPathAddressFamily {
+                            afi: Afi::Ipv4,
+                            safi: Safi::Unicast,
+                            send_receive: AddPathSendReceive::Send,
+                        }],
+                    }),
+                }]),
+            }]),
+            tlvs: vec![],
+        }
+    }
+
+    /// A 42-octet per-peer header for an IPv4 global-instance peer.
+    fn per_peer_header() -> Vec<u8> {
+        let mut header = Vec::new();
+        header.push(0); // peer type: global instance
+        header.push(0); // peer flags: IPv4 address, 2-octet AS field width does not apply here
+        header.extend_from_slice(&0u64.to_be_bytes()); // distinguisher
+        header.extend_from_slice(&[192, 0, 2, 1]); // peer address
+        header.extend_from_slice(&[0u8; 12]);
+        header.extend_from_slice(&64496u32.to_be_bytes()); // peer AS
+        header.extend_from_slice(&[192, 0, 2, 2]); // peer BGP id
+        header.extend_from_slice(&1_600_000_000u32.to_be_bytes()); // timestamp
+        header.extend_from_slice(&0u32.to_be_bytes()); // microseconds
+        header
+    }
+
+    /// A BMP common header of the given version around a message body.
+    fn bmp_message_version(version: u8, msg_type: u8, body: Vec<u8>) -> Vec<u8> {
+        let mut wire = vec![version];
+        wire.extend_from_slice(&((6 + body.len()) as u32).to_be_bytes());
+        wire.push(msg_type);
+        wire.extend_from_slice(&body);
+        wire
+    }
+
+    /// A BMP common header, version 3, around a message body.
+    fn bmp_message(msg_type: u8, body: Vec<u8>) -> Vec<u8> {
+        bmp_message_version(3, msg_type, body)
+    }
+
+    /// A minimal BGP UPDATE announcing one prefix.
+    fn bgp_update_announcing(prefix: [u8; 3], len: u8) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u16.to_be_bytes()); // no withdrawn routes
+        payload.extend_from_slice(&0u16.to_be_bytes()); // no path attributes
+        payload.push(len);
+        payload.extend_from_slice(&prefix);
+        let mut message = vec![0xFFu8; 16];
+        message.extend_from_slice(&((19 + payload.len()) as u16).to_be_bytes());
+        message.push(2); // UPDATE
+        message.extend_from_slice(&payload);
+        message
+    }
+
+    /// Version 4 puts the UPDATE inside the BGP Message TLV and may carry other TLVs around it. A
+    /// version 4 Route Monitoring without that TLV is an error rather than a scan for plausible
+    /// bytes, and an unknown TLV is skipped by its declared length.
+    #[test]
+    fn bmp_v4() {
+        let update = bgp_update_announcing([198, 51, 100], 24);
+
+        let mut body = per_peer_header();
+        body.extend_from_slice(&BMP_TLV_BGP_MESSAGE.to_be_bytes());
+        body.extend_from_slice(&(update.len() as u16).to_be_bytes());
+        body.extend_from_slice(&update);
+        body.extend_from_slice(&999u16.to_be_bytes()); // unknown TLV type
+        body.extend_from_slice(&3u16.to_be_bytes());
+        body.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
+        let mut wire = Bytes::from(bmp_message_version(4, 0, body));
+
+        let message = parse_bmp_msg(&mut wire).expect("a v4 route monitoring message parses");
+        assert_eq!(message.common_header.version, 4);
+        let BmpMessageBody::RouteMonitoring(monitoring) = message.message_body else {
+            panic!("expected a route monitoring message");
+        };
+        let BgpMessage::Update(update_message) = monitoring.bgp_message else {
+            panic!("expected an UPDATE");
+        };
+        assert_eq!(update_message.announced_prefixes.len(), 1);
+        assert_eq!(
+            update_message.announced_prefixes[0].prefix.to_string(),
+            "198.51.100.0/24"
+        );
+        assert_eq!(monitoring.tlvs.len(), 2, "both TLVs are kept, raw");
+        assert_eq!(monitoring.tlvs[1].tlv_type, 999);
+
+        // Without the mandatory BGP Message TLV the message is an error, not a scan for something
+        // that looks like an UPDATE.
+        let mut body = per_peer_header();
+        body.extend_from_slice(&999u16.to_be_bytes());
+        body.extend_from_slice(&(update.len() as u16).to_be_bytes());
+        body.extend_from_slice(&update);
+        let mut wire = Bytes::from(bmp_message_version(4, 0, body));
+        assert!(parse_bmp_msg(&mut wire).is_err());
+    }
+
+    /// A BGP UPDATE that announces 203.0.113.0/24 once per path identifier.
+    fn add_path_update(path_ids: &[u32]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u16.to_be_bytes()); // no withdrawn routes
+        payload.extend_from_slice(&0u16.to_be_bytes()); // no path attributes
+        for path_id in path_ids {
+            payload.extend_from_slice(&path_id.to_be_bytes());
+            payload.push(24);
+            payload.extend_from_slice(&[203, 0, 113]);
+        }
+        let mut message = vec![0xFFu8; 16];
+        message.extend_from_slice(&((19 + payload.len()) as u16).to_be_bytes());
+        message.push(2); // UPDATE
+        message.extend_from_slice(&payload);
+        message
+    }
+
+    /// Two path identifiers for one prefix must come out as two routes with distinct ids, and the
+    /// session's own ADD-PATH state is what makes the difference: the bytes carry no flag.
+    ///
+    /// The path ids start with `0x01` on purpose. The BGP decoder has an ambiguity rule for blocks
+    /// that start with `0x00` (issue #31), so only this shape shows what the session adds.
+    #[test]
+    fn bmp_add_path() {
+        const PATH_IDS: [u32; 2] = [0x0100_0000, 0x0100_0001];
+        let mut session = BmpSession::new();
+        session.observe_peer_up(&peer_up_with_add_path());
+        assert_eq!(
+            session.add_path_families(),
+            &[(Afi::Ipv4, Safi::Unicast)],
+            "the peer's OPEN is the source of the ADD-PATH decision"
+        );
+
+        let mut body = per_peer_header();
+        body.extend_from_slice(&add_path_update(&PATH_IDS));
+        let mut wire = Bytes::from(bmp_message(0, body));
+        let message = parse_bmp_msg_with_session(&mut wire, &mut session).expect("parse");
+        let BmpMessageBody::RouteMonitoring(monitoring) = message.message_body else {
+            panic!("expected a route monitoring message");
+        };
+        let bgp_message = monitoring.bgp_message;
+        let BgpMessage::Update(update) = bgp_message else {
+            panic!("expected an UPDATE");
+        };
+        let ids: Vec<u32> = update
+            .announced_prefixes
+            .iter()
+            .filter_map(|prefix| prefix.path_id)
+            .collect();
+        assert_eq!(
+            ids,
+            PATH_IDS.to_vec(),
+            "path identifiers must survive as separate routes"
+        );
+        assert!(
+            update
+                .announced_prefixes
+                .iter()
+                .all(|prefix| prefix.prefix.to_string() == "203.0.113.0/24"),
+            "both routes must keep the announced prefix, got {:?}",
+            update.announced_prefixes
+        );
+
+        // Without the session state the same octets are read as if there were no path identifiers:
+        // wrong data rather than an error, which is why the session has to be carried.
+        let mut body = per_peer_header();
+        body.extend_from_slice(&add_path_update(&PATH_IDS));
+        let mut wire = Bytes::from(bmp_message(0, body));
+        let message = parse_bmp_msg(&mut wire).expect("parse");
+        let BmpMessageBody::RouteMonitoring(monitoring) = message.message_body else {
+            panic!("expected a route monitoring message");
+        };
+        let BgpMessage::Update(update) = monitoring.bgp_message else {
+            panic!("expected an UPDATE");
+        };
+        assert!(
+            update
+                .announced_prefixes
+                .iter()
+                .all(|prefix| prefix.path_id.is_none()),
+            "the stateless entry point cannot invent path identifiers"
+        );
+    }
 }

@@ -582,6 +582,7 @@ mod tests {
             }),
             message_body: BmpMessageBody::RouteMonitoring(RouteMonitoring {
                 bgp_message: BgpMessage::KeepAlive,
+                tlvs: Vec::new(),
             }),
         };
 
@@ -634,6 +635,7 @@ mod tests {
             }),
             message_body: BmpMessageBody::RouteMonitoring(RouteMonitoring {
                 bgp_message: BgpMessage::Update(update),
+                tlvs: Vec::new(),
             }),
         };
 
