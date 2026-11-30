@@ -1234,6 +1234,55 @@ mod wire_parity_tests {
         assert_eq!(owned[0].peer_ip.to_string(), "192.0.2.30");
     }
 
+    /// An attribute block that cannot be read at all ends the record whether or not that entry's
+    /// peer is in the table. The borrowed path used to skip on the peer first, so it served the
+    /// entries behind a block the owned and route paths drop.
+    #[test]
+    fn unreadable_block_on_unknown_peer_entry() {
+        let attributes: Vec<u8> = [
+            origin_igp(),
+            as_path(&[64496, 3356], AsnLength::Bits32),
+            next_hop(),
+        ]
+        .concat();
+
+        let mut wire = peer_index_table_one_peer();
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u32.to_be_bytes()); // sequence number
+        body.push(24);
+        body.extend_from_slice(&[203, 0, 113]);
+        body.extend_from_slice(&2u16.to_be_bytes()); // two entries
+        body.extend_from_slice(&9u16.to_be_bytes()); // unknown peer
+        body.extend_from_slice(&1_600_000_000u32.to_be_bytes());
+        body.extend_from_slice(&3u16.to_be_bytes());
+        // Extended-length flag with only one length octet: the header cannot be read at all.
+        body.extend_from_slice(&[0x10, 0x01, 0x00]);
+        body.extend_from_slice(&0u16.to_be_bytes()); // the peer the table has
+        body.extend_from_slice(&1_600_000_000u32.to_be_bytes());
+        body.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
+        body.extend_from_slice(&attributes);
+        wire.extend_from_slice(&mrt_typed(
+            EntryType::TABLE_DUMP_V2,
+            TableDumpV2Type::RibIpv4Unicast as u16,
+            body,
+        ));
+
+        assert!(
+            borrowed_elems(&wire).is_empty(),
+            "the borrowed path drops the record"
+        );
+        let routes: Vec<_> = crate::BgpkitParser::from_reader(Cursor::new(wire.clone()))
+            .into_route_iter()
+            .collect();
+        assert!(routes.is_empty(), "the route path drops the record");
+        let mut elementor = crate::parser::mrt::mrt_elem::Elementor::new();
+        let owned: Vec<_> = crate::BgpkitParser::from_reader(Cursor::new(wire))
+            .into_record_iter()
+            .flat_map(|record| elementor.record_to_elems(record))
+            .collect();
+        assert!(owned.is_empty(), "the owned path drops the record");
+    }
+
     /// `count_elems` consumes the records, so a second call used to return only the accumulated
     /// `unserved_elems`. It must answer the same number both times.
     #[test]
