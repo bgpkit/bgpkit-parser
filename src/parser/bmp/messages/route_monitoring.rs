@@ -12,6 +12,9 @@ pub struct RouteMonitoring {
     pub bgp_message: BgpMessage,
     /// TLVs the message carried next to the UPDATE. Version 3 messages have none; in version 4 the
     /// UPDATE sits inside [`BMP_TLV_BGP_MESSAGE`] and any other TLV is kept here raw.
+    ///
+    /// `serde(default)` keeps a payload serialized before this field existed deserializable.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub tlvs: Vec<BmpTlv>,
 }
 

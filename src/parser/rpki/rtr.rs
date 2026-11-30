@@ -541,8 +541,8 @@ impl<R: Read> RtrPduReader<R> {
     ///
     /// A retryable I/O error (for example `WouldBlock` on a non-blocking socket) is returned as
     /// [`RtrError::IoError`] with the bytes read so far kept, so calling this again resumes exactly
-    /// where it stopped. An invalid length leaves the stream unusable: the header is already
-    /// consumed and the body has no known end.
+    /// where it stopped. Any other error keeps the same PDU too, so a retry repeats it rather than
+    /// reframing somewhere inside a message whose length is not known; drop the reader to start over.
     ///
     /// # Errors
     ///
@@ -558,7 +558,8 @@ impl<R: Read> RtrPduReader<R> {
                 )
             };
             if length < RTR_HEADER_LEN {
-                self.buffer.clear();
+                // Keep the octets: the next call reports the same framing error instead of
+                // reframing from the middle of a PDU whose end is unknown.
                 return Err(RtrError::InvalidLength {
                     expected: RTR_HEADER_LEN as u32,
                     actual: length as u32,
@@ -568,7 +569,6 @@ impl<R: Read> RtrPduReader<R> {
             // Reject implausibly large PDUs before allocating, so a crafted header cannot drive a
             // multi-gigabyte allocation (memory-exhaustion DoS).
             if length > RTR_MAX_ERROR_REPORT_LEN {
-                self.buffer.clear();
                 return Err(RtrError::InvalidLength {
                     expected: RTR_MAX_ERROR_REPORT_LEN as u32,
                     actual: length as u32,

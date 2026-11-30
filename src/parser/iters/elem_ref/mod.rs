@@ -86,6 +86,9 @@ pub(crate) struct ElemViewState {
     /// Total a completed [`count_elems`] returned, so asking twice cannot add the accumulated
     /// `unserved_elems` a second time or report an exhausted parser as zero elements.
     pub(crate) counted_elems: Option<usize>,
+    /// Set once a record has been framed for iteration, so `count_elems` can refuse to answer for a
+    /// parser that was already read from.
+    pub(crate) advanced: bool,
     /// Set once EOF or a non-recoverable framing/core-dump error ends iteration.
     finished: bool,
 }
@@ -104,6 +107,11 @@ pub(crate) fn count_elems<R: Read>(parser: &mut BgpkitParser<R>) -> Option<usize
     // accumulated `unserved_elems`. Answer from the first pass instead.
     if let Some(counted) = parser.elem_view_state.counted_elems {
         return Some(counted);
+    }
+    // A parser that already yielded records can only report the remainder, which is not the number
+    // its caller asked for. Refuse rather than return a smaller answer that looks authoritative.
+    if parser.elem_view_state.advanced {
+        return None;
     }
     let mut total = 0usize;
     while let Some(batch) = next_record_elems_impl(parser) {
@@ -263,6 +271,7 @@ pub(crate) fn next_batch<R: Read>(parser: &mut BgpkitParser<R>) -> NextBatch<'_>
             Some(framed) => framed,
             None => return NextBatch::End,
         };
+        parser.elem_view_state.advanced = true;
         // The same predicates the owned path applies, so a filtered run keeps the skips it had
         // before it moved onto the framed path.
         if record_excluded_by_filters(parser, &header, body_len) {
@@ -338,6 +347,7 @@ pub(crate) fn next_record_elems_impl<R: Read>(
 
     let framed = loop {
         let (common_header, raw_header, body_len) = frame_body_record(parser)?;
+        parser.elem_view_state.advanced = true;
         let kind = classify(&common_header, &parser.elem_view_state.body_buf[..body_len]);
         match kind {
             RecordKind::Rib {
@@ -725,16 +735,11 @@ impl<'a> Iterator for ElemRefIter<'a> {
                 let attrs = &data[header_len..end];
                 *data = &data[end..];
                 *remaining -= 1;
-                let Some(peer) = peers.get(peer_index as usize) else {
-                    // Skip the entry, as the route iterator does, instead of throwing away the
-                    // entries behind it.
-                    error!("peer ID {} not found in peer_index table", peer_index);
-                    continue;
-                };
                 // One walk decides both questions: whether the record survives (an unreadable header
                 // fails it, as it does on the owned path) and where its attributes end (a value that
                 // runs past the block stops the decode there, which is what the owned walker does
-                // with the attributes it already read).
+                // with the attributes it already read). It runs before the peer lookup: the record's
+                // fate cannot depend on whether this entry's peer happens to be in the table.
                 let (usable_len, truncated) = match scan_attr_block(attrs) {
                     AttrBlockScan::Usable {
                         usable_len,
@@ -749,6 +754,12 @@ impl<'a> Iterator for ElemRefIter<'a> {
                         *remaining = 0;
                         return None;
                     }
+                };
+                let Some(peer) = peers.get(peer_index as usize) else {
+                    // Skip the entry, as the route iterator does, instead of throwing away the
+                    // entries behind it.
+                    error!("peer ID {} not found in peer_index table", peer_index);
+                    continue;
                 };
                 return Some(ElemRef::new(
                     *prefix,
@@ -1246,6 +1257,26 @@ mod wire_parity_tests {
             parser.count_elems(),
             first,
             "a second count must not add the unserved elements again"
+        );
+
+        // A parser that already yielded a record can only report the remainder, so it refuses to
+        // answer instead of returning a smaller number that looks authoritative.
+        let attributes: Vec<u8> = [origin_igp(), next_hop()].concat();
+        let wire = rib_record(
+            TableDumpV2Type::RibIpv4Unicast as u16,
+            24,
+            &[203, 0, 113],
+            &attributes,
+        );
+        let mut parser = crate::BgpkitParser::from_reader(Cursor::new(wire));
+        assert!(
+            parser.next_record_elems().is_some(),
+            "one record to consume"
+        );
+        assert_eq!(
+            parser.count_elems(),
+            None,
+            "a partially read parser has no total to report"
         );
     }
 

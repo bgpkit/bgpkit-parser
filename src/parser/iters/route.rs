@@ -80,6 +80,8 @@ fn parse_route_attributes(
             break;
         }
 
+        // The value is present, so the mandatory-attribute check below must see it.
+        validation.mark_present(raw_attr_type);
         let attr_data = data.split_to(attr_length);
         let result = match attr_type {
             AttrType::AS_PATH => parse_as_path(attr_data, asn_len).map(|path| {

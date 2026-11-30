@@ -27,6 +27,13 @@ pub enum ParserBmpError {
     },
     /// A message type value this crate does not know; carries the raw value.
     UnknownMessageType(u8),
+    /// A version 4 message whose body this crate cannot frame yet.
+    UnsupportedMessageVersion {
+        /// Bare message type number.
+        msg_type: u8,
+        /// BMP version from the common header.
+        version: u8,
+    },
 }
 
 impl Display for ParserBmpError {
@@ -59,6 +66,10 @@ impl Display for ParserBmpError {
             ParserBmpError::UnknownMessageType(value) => {
                 write!(f, "Unknown BMP message type: {}", value)
             }
+            ParserBmpError::UnsupportedMessageVersion { msg_type, version } => write!(
+                f,
+                "BMP version {version} message type {msg_type} is not framed by this parser yet"
+            ),
         }
     }
 }

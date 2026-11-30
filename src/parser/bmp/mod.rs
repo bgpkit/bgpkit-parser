@@ -26,15 +26,19 @@ pub fn parse_openbmp_msg(mut data: Bytes) -> Result<BmpMessage, ParserBmpError> 
 /// What a BMP reader has to remember between messages.
 ///
 /// BMP has no per-message ADD-PATH flag: a Route Monitoring message carries the UPDATE exactly as
-/// it crossed the wire, so whether its NLRI carry path identifiers is decided by the OPENs in Peer
-/// Up. Feed every message through [`parse_bmp_msg_with_session`] and this state follows along.
+/// it crossed the wire, so whether its NLRI carry path identifiers is decided by the OPENs of the
+/// session that peer belongs to. Feed every message through [`parse_bmp_msg_with_session`] and this
+/// state follows along.
 ///
-/// The decoder takes one ADD-PATH switch per message, so a session that negotiated ADD-PATH for some
-/// families only decodes the other families as if they had path identifiers. Per-family decoding is
+/// The decoder takes one ADD-PATH switch per message, so a peer that negotiated ADD-PATH for some
+/// families only decodes its other families as if they had path identifiers. Per-family decoding is
 /// a follow-up; the switch is the documented behaviour of [`BmpSession::uses_add_path`].
 #[derive(Debug, Default, Clone)]
 pub struct BmpSession {
-    add_path_families: Vec<(Afi, Safi)>,
+    /// ADD-PATH families per monitored peer, keyed by the per-peer header without its timestamp.
+    /// A station usually multiplexes many peers, so one flat list would let the last Peer Up decide
+    /// the framing of every other peer's messages.
+    add_path: std::collections::HashMap<BmpPerPeerHeader, Vec<(Afi, Safi)>>,
 }
 
 impl BmpSession {
@@ -43,26 +47,36 @@ impl BmpSession {
         Self::default()
     }
 
-    /// Families for which the monitored peer may send more than one path.
-    pub fn add_path_families(&self) -> &[(Afi, Safi)] {
-        &self.add_path_families
+    /// Families a peer may send with a path identifier.
+    pub fn add_path_families(&self, header: &BmpPerPeerHeader) -> &[(Afi, Safi)] {
+        self.add_path
+            .get(&header.strip_timestamp())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
-    /// Whether the peer negotiated ADD-PATH at all.
-    pub fn uses_add_path(&self) -> bool {
-        !self.add_path_families.is_empty()
+    /// Whether this peer negotiated ADD-PATH at all.
+    pub fn uses_add_path(&self, header: &BmpPerPeerHeader) -> bool {
+        !self.add_path_families(header).is_empty()
     }
 
-    /// Record the ADD-PATH families the monitored peer advertised in its OPEN.
+    /// Record the ADD-PATH families of the session a Peer Up announces.
     ///
-    /// Only the OPEN the peer sent is used: a Route Monitoring message carries what the peer sent,
-    /// so what the monitored router advertises does not decide the framing here.
-    pub fn observe_peer_up(&mut self, peer_up: &PeerUpNotification) {
-        self.add_path_families = add_path_families(&peer_up.received_open);
+    /// The direction matters: a Route Monitoring message normally carries what the peer sent, so the
+    /// peer's own OPEN decides. With `IS_ADJ_RIB_OUT` set it carries what the monitored router sent
+    /// instead, and the router's OPEN decides. Either way the sender's `Send`/`SendReceive` entry is
+    /// the one that puts path identifiers on the wire.
+    pub fn observe_peer_up(&mut self, header: &BmpPerPeerHeader, peer_up: &PeerUpNotification) {
+        let sender_open = match &header.peer_flags {
+            PerPeerFlags::PeerFlags(flags) if flags.is_adj_rib_out() => &peer_up.sent_open,
+            _ => &peer_up.received_open,
+        };
+        self.add_path
+            .insert(header.strip_timestamp(), add_path_families(sender_open));
     }
 }
 
-/// Families a BGP OPEN advertises ADD-PATH for, in a direction that lets the peer send several paths.
+/// Families a BGP OPEN advertises ADD-PATH for, in a direction that lets its sender send several paths.
 fn add_path_families(open: &BgpMessage) -> Vec<(Afi, Safi)> {
     let BgpMessage::Open(open) = open else {
         return Vec::new();
@@ -121,10 +135,32 @@ fn parse_bmp_msg_inner(
     data.has_n_remaining(content_length)?;
     let mut content = data.split_to(content_length);
 
+    // Version 4 lets every message type carry TLVs. Route Monitoring (the UPDATE inside the BGP
+    // Message TLV), Peer Up, Initiation and Statistics Report keep their version 3 layout for the
+    // fields this crate reads and can ignore a trailing TLV block, so they are served as they are.
+    // Peer Down, Termination and Route Mirroring cannot be: Peer Down's variable-length data field
+    // runs to the end of the body, so a TLV block would be indistinguishable from it, and the other
+    // two would reject the TLV types version 4 adds. Refuse those rather than guess.
+    if common_header.version >= 4
+        && matches!(
+            common_header.msg_type,
+            BmpMsgType::PeerDownNotification
+                | BmpMsgType::TerminationMessage
+                | BmpMsgType::RouteMirroringMessage
+        )
+    {
+        return Err(ParserBmpError::UnsupportedMessageVersion {
+            msg_type: u8::from(common_header.msg_type),
+            version: common_header.version,
+        });
+    }
+
     match &common_header.msg_type {
         BmpMsgType::RouteMonitoring => {
             let per_peer_header = parse_per_peer_header(&mut content)?;
-            let add_path = session.is_some_and(|session| session.uses_add_path());
+            let add_path = session
+                .as_ref()
+                .is_some_and(|session| session.uses_add_path(&per_peer_header));
             let msg = if common_header.version >= 4 {
                 parse_route_monitoring_v4(
                     &mut content,
@@ -186,7 +222,7 @@ fn parse_bmp_msg_inner(
                 Some(&per_peer_header.peer_type),
             )?;
             if let Some(session) = session {
-                session.observe_peer_up(&msg);
+                session.observe_peer_up(&per_peer_header, &msg);
             }
             Ok(BmpMessage {
                 common_header,
@@ -360,6 +396,16 @@ mod tests {
         body.extend_from_slice(&update);
         let mut wire = Bytes::from(bmp_message_version(4, 0, body));
         assert!(parse_bmp_msg(&mut wire).is_err());
+
+        // A version 4 Peer Down cannot be framed: its variable-length data field runs to the end of
+        // the body, so a trailing TLV block would be indistinguishable from it.
+        let mut body = per_peer_header();
+        body.push(4); // peer down reason: remote system closed, no data
+        let mut wire = Bytes::from(bmp_message_version(4, 2, body));
+        assert!(matches!(
+            parse_bmp_msg(&mut wire),
+            Err(ParserBmpError::UnsupportedMessageVersion { msg_type: 2, .. })
+        ));
     }
 
     /// A BGP UPDATE that announces 203.0.113.0/24 once per path identifier.
@@ -379,20 +425,46 @@ mod tests {
         message
     }
 
+    /// The peer header these tests use, parsed from the same octets the message carries.
+    fn parsed_per_peer_header() -> BmpPerPeerHeader {
+        let mut data = Bytes::from(per_peer_header());
+        parse_per_peer_header(&mut data).expect("per-peer header")
+    }
+
     /// Two path identifiers for one prefix must come out as two routes with distinct ids, and the
     /// session's own ADD-PATH state is what makes the difference: the bytes carry no flag.
     ///
     /// The path ids start with `0x01` on purpose. The BGP decoder has an ambiguity rule for blocks
     /// that start with `0x00` (issue #31), so only this shape shows what the session adds.
+    const PATH_IDS: [u32; 2] = [0x0100_0000, 0x0100_0001];
+
     #[test]
     fn bmp_add_path() {
-        const PATH_IDS: [u32; 2] = [0x0100_0000, 0x0100_0001];
+        let header = parsed_per_peer_header();
         let mut session = BmpSession::new();
-        session.observe_peer_up(&peer_up_with_add_path());
+        session.observe_peer_up(&header, &peer_up_with_add_path());
         assert_eq!(
-            session.add_path_families(),
+            session.add_path_families(&header),
             &[(Afi::Ipv4, Safi::Unicast)],
             "the peer's OPEN is the source of the ADD-PATH decision"
+        );
+
+        // A station multiplexes peers: another peer's message must not inherit this peer's state.
+        let mut other = header;
+        other.peer_ip = "198.51.100.9".parse().unwrap();
+        assert!(
+            !session.uses_add_path(&other),
+            "ADD-PATH state is per peer, not per session"
+        );
+
+        // With IS_ADJ_RIB_OUT the message carries what the monitored router sent, so the router's
+        // OPEN decides; this Peer Up advertises nothing, so the answer is empty.
+        let mut adj_rib_out = header;
+        adj_rib_out.peer_flags = PerPeerFlags::PeerFlags(PeerFlags::IS_ADJ_RIB_OUT);
+        session.observe_peer_up(&adj_rib_out, &peer_up_with_add_path());
+        assert!(
+            !session.uses_add_path(&adj_rib_out),
+            "an Adj-RIB-Out peer is framed by the router's own OPEN"
         );
 
         let mut body = per_peer_header();
