@@ -125,7 +125,9 @@ pub fn parse_peer_up_notification(
             tlvs.push(PeerUpNotificationTlv {
                 info_type,
                 info_len,
-                info_value: std::str::from_utf8(&raw).map(str::to_string).unwrap_or_default(),
+                info_value: std::str::from_utf8(&raw)
+                    .map(str::to_string)
+                    .unwrap_or_default(),
             });
             continue;
         }
