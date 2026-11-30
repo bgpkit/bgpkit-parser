@@ -4,6 +4,44 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## v0.25.0 - 2026-11-29
+
+The 0.25 line replaces the record-framing core and unifies how element attributes are resolved. The
+beta sections below list every individual fix; this section is the headline set.
+
+### Changed
+
+* **New record-framing core**: records are framed once and the element iterator serves them from a
+  borrowed view, so a filtered scan no longer decodes the attributes of a record it cannot match.
+  Measured on a full rrc00 RIB (55,786,629 elements): a full-table count drops from 39.8 s to 2.3 s,
+  an origin-filtered scan from 55.4 s to 1.8 s, and a single-prefix query from 57.4 s to 1.0 s.
+* **`RouteMonitoring` (BMP) gains `tlvs`**: BMP version 4 puts the UPDATE inside a TLV, so the TLV list
+  is part of the parsed message (empty for version 3). Struct literals need the new field;
+  `serde(default)` keeps payloads serialized before it deserializable.
+
+### Added
+
+* **BMP ADD-PATH**: `BmpSession` records the families the peer negotiated in its OPEN, keyed per peer,
+  and `parse_bmp_msg_with_session` hands that to the decoder, so two path identifiers for one prefix
+  come out as two routes. A family counts only where both directions advertised it (RFC 7911 §4).
+* **BMP version 4, initial support**: Route Monitoring reads its UPDATE from the BGP Message TLV,
+  Peer Up keeps its field layout and walks the trailing TLV block, Statistics Report ignores it; the
+  message types whose layout cannot be separated from a TLV block are refused explicitly.
+
+### Fixed
+
+* Duplicate path attributes resolve first-wins on every element path, identically to the accessors.
+* `AGGREGATOR` and `AS4_AGGREGATOR` are resolved by attribute type and decoded at their own width.
+* TABLE_DUMP v1 elements merge `AS4_PATH`, and an AS4 merge keeps the confederation segments RFC 6793
+  requires.
+* A truncated attribute no longer satisfies the mandatory-attribute check, and an entry naming an
+  unknown peer index skips that entry instead of dropping the rest of the record.
+* `count_elems` returns the same answer twice and refuses a parser that was already read from.
+* `RtrPduReader` keeps a partly read PDU, so a retry after `WouldBlock` resumes it instead of
+  starting inside its body; Error Report framing must end exactly where its diagnostic text ends.
+* BMP TLVs are parsed inside their declared length, and a core dump gets its own file per failure
+  instead of overwriting a single path and panicking when the path is unwritable.
+
 ## v0.25.0-beta.2 - 2026-11-29
 
 ### Breaking changes
