@@ -16,6 +16,13 @@ All notable changes to this project will be documented in this file.
   parsed as far as it goes, but the length-mismatch warning compared the already clamped length and
   so stayed silent while an UPDATE lost its last prefixes. The element and route iterators share
   the check.
+* **BGP-LS NLRI wire format (RFC 9552)**: Node, Link, IPv4 Topology Prefix, and IPv6 Topology
+  Prefix NLRIs now parse and encode the mandatory Local/Remote Node Descriptors TLV containers
+  (types 256/257) and the Link/Prefix Descriptor TLV sequences. Previously the Local Node
+  Descriptor type was read as a length, so conforming NLRIs were rejected and the MP_REACH
+  attribute was retained raw; the encoder emitted zero-length NLRI placeholders. IPv4/IPv6 prefix
+  family now comes from the NLRI type, not the prefix length. Unsupported NLRI types, SAFI 72, and
+  ADD-PATH are retained raw rather than normalized into a misleading typed object.
 
 ### Documentation
 

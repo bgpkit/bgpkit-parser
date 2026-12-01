@@ -2,7 +2,9 @@ use crate::encoder::sink::put_u8_len_slice;
 use crate::error::EncodingError;
 use crate::models::*;
 use crate::parser::bgp::attributes::attr_03_next_hop::{encode_mp_next_hop, parse_mp_next_hop};
-use crate::parser::bgp::attributes::attr_29_linkstate::parse_link_state_nlri;
+use crate::parser::bgp::attributes::attr_29_linkstate::{
+    encode_link_state_nlri, parse_link_state_nlri,
+};
 use crate::parser::{parse_nlri_list, ReadUtils};
 use crate::ParserError;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -82,17 +84,29 @@ pub fn parse_nlri(
             return Err(ParserError::Unsupported(format!(
                 "unsupported address family combination {afi:?}/{safi:?}"
             )));
-        } else if afi == Afi::LinkState && (safi == Safi::LinkState || safi == Safi::LinkStateVpn) {
-            // Parse Link-State NLRI
+        } else if afi == Afi::LinkState && safi == Safi::LinkState {
+            // Parse RFC 9552 base Link-State NLRI (SAFI 71, types 1-4).
             if reachable {
                 // skip reserved byte for reachable NRLI
                 if input.read_u8()? != 0 {
                     warn!("NLRI reserved byte not 0 (parsing NLRI Link-State)");
                 }
             }
-            let ls_nlri = parse_link_state_nlri(input, afi, safi, next_hop, reachable)?;
+            let ls_nlri =
+                parse_link_state_nlri(input, afi, safi, next_hop, reachable, additional_paths)?;
             let link_state_list = ls_nlri.link_state_nlris;
+            // `parse_link_state_nlri` resolves an RFC 2545 global+link-local
+            // pair to its global half; use that value in the final Nlri rather
+            // than the raw pair from MP_REACH.
+            next_hop = ls_nlri.next_hop;
             (Vec::new(), None, link_state_list, None)
+        } else if afi == Afi::LinkState || safi == Safi::LinkState || safi == Safi::LinkStateVpn {
+            // BGP-LS-VPN needs an RD before the NLRI; Link-State AFI/SAFI
+            // combinations not modeled here must not fall through to the
+            // ordinary IP-prefix parser.
+            return Err(ParserError::Unsupported(format!(
+                "unsupported BGP-LS address family combination {afi:?}/{safi:?}"
+            )));
         } else if safi == Safi::MplsLabel {
             // Parse MPLS-labeled NLRI (RFC 3107/8277)
             // Use MultiLabel mode as default since it handles both single and multiple labels
@@ -525,6 +539,71 @@ pub fn encode_nlri(
         }
     }
 
+    if nlri.afi == Afi::LinkState || nlri.safi == Safi::LinkState || nlri.safi == Safi::LinkStateVpn
+    {
+        if nlri.afi != Afi::LinkState || nlri.safi != Safi::LinkState {
+            return Err(EncodingError::unencodable(
+                "BGP-LS MP NLRI",
+                format!(
+                    "AFI {:?}/SAFI {:?} is not the modeled RFC 9552 SAFI 71 combination",
+                    nlri.afi, nlri.safi
+                ),
+            ));
+        }
+        if add_path {
+            return Err(EncodingError::unencodable(
+                "BGP-LS NLRI",
+                "ADD-PATH is not modeled for BGP-LS NLRI",
+            ));
+        }
+        if !nlri.prefixes.is_empty()
+            || nlri.labeled_prefixes.is_some()
+            || nlri.evpn_nlris.is_some()
+            || nlri.flowspec_nlris.is_some()
+        {
+            return Err(EncodingError::unencodable(
+                "BGP-LS MP NLRI",
+                "BGP-LS NLRI cannot be mixed with IP, labeled, EVPN, or FlowSpec NLRI fields",
+            ));
+        }
+        match (reachable, nlri.next_hop) {
+            (true, Some(NextHopAddress::Ipv4(_)))
+            | (true, Some(NextHopAddress::Ipv6(_)))
+            | (true, Some(NextHopAddress::Ipv6LinkLocal(_, _))) => {}
+            (true, Some(NextHopAddress::VpnIpv6(_, _)))
+            | (true, Some(NextHopAddress::VpnIpv6LinkLocal(_, _, _, _))) => {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS NLRI next hop",
+                    "SAFI 71 does not use a VPN next hop",
+                ))
+            }
+            (true, None) => {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS NLRI next hop",
+                    "a BGP-LS announcement needs an IPv4 or IPv6 next hop",
+                ))
+            }
+            (false, Some(_)) => {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS NLRI next hop",
+                    "a BGP-LS withdrawal carries no next hop",
+                ))
+            }
+            (false, None) => {}
+        }
+        if reachable
+            && nlri
+                .link_state_nlris
+                .as_ref()
+                .is_none_or(|nlris| nlris.is_empty())
+        {
+            return Err(EncodingError::unencodable(
+                "BGP-LS NLRI",
+                "a BGP-LS announcement needs at least one NLRI",
+            ));
+        }
+    }
+
     // encode address family
     bytes.put_u16(nlri.afi as u16);
     bytes.put_u8(nlri.safi as u8);
@@ -608,17 +687,13 @@ pub fn encode_nlri(
             }
         }
     } else if nlri.afi == Afi::LinkState {
-        // RFC 7752: Write reserved byte for reachable Link-State NLRI
+        // RFC 4760 §3: the reserved octet precedes reachable NLRI.
         if reachable {
             bytes.put_u8(0);
         }
         if let Some(link_state_nlris) = &nlri.link_state_nlris {
-            // Encode Link-State NLRI entries
             for ls_nlri in link_state_nlris {
-                // Encode each Link-State NLRI (this would need a proper implementation)
-                // For now, we'll create a placeholder
-                bytes.put_u16(ls_nlri.nlri_type as u16);
-                bytes.put_u16(0); // Length placeholder - would need actual encoding
+                encode_link_state_nlri(ls_nlri, bytes)?;
             }
         }
     } else {
