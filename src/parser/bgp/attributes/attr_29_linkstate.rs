@@ -1458,6 +1458,21 @@ fn encode_ip_prefix(prefix: &NetworkPrefix, is_ipv6: bool) -> Result<Vec<u8>, En
         ));
     }
     let needed = prefix_len.div_ceil(8) as usize;
+    // RFC 9552 §5.2.3.2: the IP Prefix field is padded to an octet boundary
+    // and any trailing bits MUST be zero. Reject noncanonical typed input
+    // rather than emitting wire bytes that our own decoder raw-retains.
+    // Host bits beyond the serialized octets are not part of the field and
+    // therefore are not constrained here.
+    let rem = prefix_len % 8;
+    if rem != 0 {
+        let mask = (1u8 << (8 - rem)) - 1;
+        if address[needed - 1] & mask != 0 {
+            return Err(EncodingError::unencodable(
+                "BGP-LS IP Reachability",
+                format!("IP Reachability /{prefix_len} has non-zero trailing bits"),
+            ));
+        }
+    }
     let mut value = Vec::with_capacity(1 + needed);
     value.push(prefix_len);
     value.extend_from_slice(&address[..needed]);

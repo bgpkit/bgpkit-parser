@@ -187,22 +187,9 @@ fn link_model() -> LinkStateNlri {
 }
 
 fn prefix4_model() -> LinkStateNlri {
-    LinkStateNlri::new_prefix_nlri(
+    prefix_nlri_with(
         NlriType::Ipv4TopologyPrefix,
-        ProtocolId::Ospfv2,
-        0x2122_2324_2526_2728,
-        NodeDescriptor {
-            autonomous_system: Some(65000),
-            bgp_ls_identifier: Some(0),
-            ospf_area_id: Some(1),
-            igp_router_id: Some(vec![10, 0, 0, 1]),
-            unknown_tlvs: Vec::new(),
-        },
-        PrefixDescriptor {
-            ospf_route_type: Some(1),
-            ip_reachability_information: Some("192.0.2.0/24".parse().unwrap()),
-            ..Default::default()
-        },
+        "192.0.2.0/24".parse().unwrap(),
     )
 }
 
@@ -230,6 +217,26 @@ fn encode_reach(nlri: Nlri) -> Bytes {
     Attribute::from(AttributeValue::MpReachNlri(nlri))
         .encode(AsnLength::Bits32)
         .expect("MP_REACH encodes")
+}
+
+fn prefix_nlri_with(nlri_type: NlriType, prefix: NetworkPrefix) -> LinkStateNlri {
+    LinkStateNlri::new_prefix_nlri(
+        nlri_type,
+        ProtocolId::Ospfv2,
+        0x2122_2324_2526_2728,
+        NodeDescriptor {
+            autonomous_system: Some(65000),
+            bgp_ls_identifier: Some(0),
+            ospf_area_id: Some(1),
+            igp_router_id: Some(vec![10, 0, 0, 1]),
+            unknown_tlvs: Vec::new(),
+        },
+        PrefixDescriptor {
+            ospf_route_type: Some(1),
+            ip_reachability_information: Some(prefix),
+            ..Default::default()
+        },
+    )
 }
 
 fn tlv(type_code: u16, value: &[u8]) -> Vec<u8> {
@@ -1088,6 +1095,160 @@ fn encoder_rejects_prefix_family_mismatch() {
         matches!(err, EncodingError::Unencodable { field, .. } if field == "BGP-LS IP Reachability"),
         "{err:?}"
     );
+}
+
+#[test]
+fn encoder_rejects_non_zero_trailing_bits_in_ip_reachability() {
+    // RFC 9552 §5.2.3.2: the IP Prefix field is padded to an octet boundary
+    // and "any trailing bits MUST be set to 0". A directly constructed typed
+    // prefix can carry host bits set, so the encoder must reject what its own
+    // decoder raw-retains instead of emitting nonconforming wire bytes.
+    let cases = [
+        (NlriType::Ipv4TopologyPrefix, "192.0.2.129/25"),
+        (NlriType::Ipv4TopologyPrefix, "192.0.2.1/1"),
+        (NlriType::Ipv4TopologyPrefix, "10.1.0.0/15"),
+        (NlriType::Ipv4TopologyPrefix, "10.0.0.17/28"),
+        (NlriType::Ipv6TopologyPrefix, "2001:db8:8100::/33"),
+        (NlriType::Ipv6TopologyPrefix, "2001:db8:1::/25"),
+        (NlriType::Ipv6TopologyPrefix, "2001:db8::3/126"),
+    ];
+    for (nlri_type, prefix) in cases {
+        let model = prefix_nlri_with(nlri_type, prefix.parse().expect("valid prefix"));
+        let nlri = Nlri::new_link_state_reachable(
+            Some("10.0.0.1".parse().unwrap()),
+            Safi::LinkState,
+            vec![model],
+        );
+        let err = encode_error(AttributeValue::MpReachNlri(nlri));
+        assert!(
+            matches!(
+                &err,
+                EncodingError::Unencodable { field, reason }
+                    if *field == "BGP-LS IP Reachability"
+                        && reason.contains("non-zero trailing bits")
+            ),
+            "{prefix}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn encoder_round_trips_canonical_non_octet_aligned_prefixes() {
+    // Canonical prefixes, including prefix-length boundaries, keep the bits in
+    // the last serialized octet clear and must encode, decode, and re-encode
+    // unchanged.
+    let cases = [
+        (NlriType::Ipv4TopologyPrefix, "0.0.0.0/0"),
+        (NlriType::Ipv4TopologyPrefix, "128.0.0.0/1"),
+        (NlriType::Ipv4TopologyPrefix, "192.0.2.128/25"),
+        (NlriType::Ipv4TopologyPrefix, "192.0.2.2/31"),
+        (NlriType::Ipv4TopologyPrefix, "192.0.2.129/32"),
+        (NlriType::Ipv6TopologyPrefix, "::/0"),
+        (NlriType::Ipv6TopologyPrefix, "2001:db8:8000::/33"),
+        (NlriType::Ipv6TopologyPrefix, "2001:db8::2/127"),
+        (NlriType::Ipv6TopologyPrefix, "2001:db8::1/128"),
+    ];
+    for (nlri_type, prefix) in cases {
+        let model = prefix_nlri_with(nlri_type, prefix.parse().expect("valid prefix"));
+        let nlri = Nlri::new_link_state_reachable(
+            Some("10.0.0.1".parse().unwrap()),
+            Safi::LinkState,
+            vec![model.clone()],
+        );
+        let wire = update(&encode_reach(nlri));
+        let mut input = wire.clone();
+        let parsed = parse_bgp_message(&mut input, false, &AsnLength::Bits32).unwrap();
+        let BgpMessage::Update(update) = &parsed else {
+            panic!("expected UPDATE");
+        };
+        assert_eq!(
+            reach_nlri(update).link_state_nlris.as_deref(),
+            Some(&[model][..]),
+            "{prefix} must decode back to the same typed NLRI"
+        );
+        assert_eq!(
+            parsed.encode(AsnLength::Bits32).unwrap().as_ref(),
+            wire.as_ref(),
+            "{prefix} must re-encode byte-for-byte"
+        );
+    }
+}
+
+#[test]
+fn encoder_ignores_host_bits_outside_the_serialized_prefix_octets() {
+    // A /24 IPv4 prefix emits three octets and a /32 IPv6 prefix emits four.
+    // Host bits beyond those octets are outside the IP Prefix field, so
+    // RFC 9552 §5.2.3.2 does not constrain them; the encoder accepts them and
+    // decoding yields the canonical network address.
+    let cases = [
+        (
+            NlriType::Ipv4TopologyPrefix,
+            "192.0.2.129/24",
+            "192.0.2.0/24",
+        ),
+        (
+            NlriType::Ipv6TopologyPrefix,
+            "2001:db8::1/32",
+            "2001:db8::/32",
+        ),
+    ];
+    for (nlri_type, prefix, canonical) in cases {
+        let model = prefix_nlri_with(nlri_type, prefix.parse().unwrap());
+        let nlri = Nlri::new_link_state_reachable(
+            Some("10.0.0.1".parse().unwrap()),
+            Safi::LinkState,
+            vec![model],
+        );
+        let mut input = update(&encode_reach(nlri));
+        let parsed = parse_bgp_message(&mut input, false, &AsnLength::Bits32).unwrap();
+        let BgpMessage::Update(update) = &parsed else {
+            panic!("expected UPDATE");
+        };
+        assert_eq!(
+            reach_nlri(update).link_state_nlris.as_deref().unwrap()[0]
+                .prefix_descriptors
+                .as_ref()
+                .unwrap()
+                .ip_reachability_information,
+            Some(canonical.parse().unwrap()),
+            "{prefix} must decode as its canonical network"
+        );
+    }
+}
+
+#[test]
+fn encoder_writes_independent_wire_vectors_for_non_octet_aligned_prefixes() {
+    // Expected IP Reachability TLV values (type 265), independent of the
+    // decoder and of the encoder's own output used by the round-trip test.
+    let cases = [
+        (
+            NlriType::Ipv4TopologyPrefix,
+            "128.0.0.0/1",
+            &[0x01, 0x80][..],
+        ),
+        (
+            NlriType::Ipv6TopologyPrefix,
+            "2001:db8:8000::/33",
+            &[0x21, 0x20, 0x01, 0x0d, 0xb8, 0x80][..],
+        ),
+    ];
+    for (nlri_type, prefix, value) in cases {
+        let model = prefix_nlri_with(nlri_type, prefix.parse().unwrap());
+        let nlri = Nlri::new_link_state_reachable(
+            Some("10.0.0.1".parse().unwrap()),
+            Safi::LinkState,
+            vec![model],
+        );
+        let encoded = encode_reach(nlri);
+        let mut expected_tlv = vec![0x01, 0x09, 0x00, value.len() as u8];
+        expected_tlv.extend_from_slice(value);
+        assert!(
+            encoded
+                .windows(expected_tlv.len())
+                .any(|window| window == expected_tlv.as_slice()),
+            "{prefix}: {encoded:02x?}"
+        );
+    }
 }
 
 #[test]
@@ -2031,7 +2192,10 @@ fn bare_update_with_empty_bgp_ls_mp_unreach_is_end_of_rib() {
 }
 
 #[test]
-fn empty_mp_reach_is_an_empty_announcement_not_end_of_rib() {
+fn empty_mp_reach_preservation_is_not_an_announcement_or_end_of_rib() {
+    // RFC 7606 §5.2 qualifies this preservation: keeping the empty MP_REACH
+    // for analysis or byte-exact round-trip does not make it a valid route
+    // announcement.
     let wire = update(&mp_reach(&[10, 0, 0, 1], &[]));
     let mut input = wire.clone();
     let parsed = parse_bgp_message(&mut input, false, &AsnLength::Bits32).unwrap();

@@ -587,14 +587,14 @@ pub fn encode_nlri(
             }
             (false, None) => {}
         }
-        // An empty MP_REACH is retained as an empty announcement and written
-        // back as such. RFC 4760 gives the NLRI field no minimum length and
-        // does not forbid an empty list; RFC 4724 §2 defines End-of-RIB as an
-        // empty MP_UNREACH (or an empty UPDATE), not an empty MP_REACH. This
-        // also matches how the other families in this crate round-trip an
-        // empty MP_REACH. RFC 7606 §5.2 notes such an UPDATE is not a
-        // well-specified announcement, so no reachability semantics are
-        // claimed for it.
+        // An empty MP_REACH is preserved for analysis and byte-exact
+        // round-trip and written back as such. RFC 4760 gives the NLRI field
+        // no minimum length and does not forbid an empty list; RFC 4724 §2
+        // defines End-of-RIB as an empty MP_UNREACH (or an empty UPDATE), not
+        // an empty MP_REACH. This also matches how the other families in this
+        // crate round-trip an empty MP_REACH. RFC 7606 §5.2 notes such an
+        // UPDATE is not a well-specified announcement, so no reachability
+        // semantics are claimed for it.
     }
 
     // encode address family

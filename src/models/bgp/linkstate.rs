@@ -223,8 +223,9 @@ pub struct NodeDescriptor {
 ///
 /// Decoder normalization: the reserved R bits of an IS-IS MT-ID are ignored on
 /// receipt (RFC 9552 §5.2.2.1), so `multi_topology_id` holds the masked value
-/// and re-encoding writes canonical zero R bits. This is the one intentional
-/// non-byte-exact decode path in a Link Descriptor.
+/// and re-encoding writes canonical zero R bits. This masking and the
+/// encoder's canonical (type, length, value) ordering of Link Descriptor TLVs
+/// are the intentional non-byte-exact round-trip paths in a Link Descriptor.
 #[derive(Debug, PartialEq, Clone, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Default)]
@@ -248,6 +249,10 @@ pub struct LinkDescriptor {
 /// a Link or Prefix Descriptor. The encoder validates
 /// [`unknown_tlvs`](Self::unknown_tlvs) that carry a recognized descriptor
 /// type; other unknown types may repeat.
+///
+/// The encoder rejects [`ip_reachability_information`](Self::ip_reachability_information)
+/// when its final serialized octet has non-zero bits after the prefix length
+/// (RFC 9552 §5.2.3.2).
 #[derive(Debug, PartialEq, Clone, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Default)]
