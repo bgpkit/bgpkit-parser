@@ -709,6 +709,16 @@ impl Attribute {
     /// The length-field width follows the attribute's EXTENDED_LENGTH flag; a
     /// value that does not fit the resulting field yields
     /// [`EncodingError::ValueTooLarge`] instead of being truncated.
+    ///
+    /// # Atomicity
+    ///
+    /// This method writes into the caller's buffer incrementally and does not
+    /// roll back on error. If it returns an error, `buf` may already contain
+    /// the flag/type octets or part of the value. Use [`Attribute::encode`]
+    /// when an error must leave no output; that method encodes into a fresh
+    /// buffer that is discarded on failure. BGP-LS descriptor validation runs
+    /// before the descriptor bytes are appended where practical, but this
+    /// generic API does not promise transactional semantics.
     pub fn encode_to(&self, asn_len: AsnLength, buf: &mut BytesMut) -> Result<(), EncodingError> {
         buf.put_u8(self.flag.bits());
         buf.put_u8(self.value.attr_code());
@@ -802,6 +812,10 @@ impl Attribute {
 
 impl Attributes {
     /// Append the wire representation of all attributes to `buf`.
+    ///
+    /// Encoding stops at the first failing attribute. Earlier attributes, and
+    /// any partial bytes of the failing one, remain in `buf`; use
+    /// [`Attributes::encode`] when an error must leave no output.
     pub fn encode_to(&self, asn_len: AsnLength, buf: &mut BytesMut) -> Result<(), EncodingError> {
         for attr in &self.inner {
             attr.encode_to(asn_len, buf)?;

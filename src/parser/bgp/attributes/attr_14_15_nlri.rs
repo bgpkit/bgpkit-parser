@@ -95,10 +95,6 @@ pub fn parse_nlri(
             let ls_nlri =
                 parse_link_state_nlri(input, afi, safi, next_hop, reachable, additional_paths)?;
             let link_state_list = ls_nlri.link_state_nlris;
-            // `parse_link_state_nlri` resolves an RFC 2545 global+link-local
-            // pair to its global half; use that value in the final Nlri rather
-            // than the raw pair from MP_REACH.
-            next_hop = ls_nlri.next_hop;
             (Vec::new(), None, link_state_list, None)
         } else if afi == Afi::LinkState || safi == Safi::LinkState || safi == Safi::LinkStateVpn {
             // BGP-LS-VPN needs an RD before the NLRI; Link-State AFI/SAFI
@@ -591,17 +587,14 @@ pub fn encode_nlri(
             }
             (false, None) => {}
         }
-        if reachable
-            && nlri
-                .link_state_nlris
-                .as_ref()
-                .is_none_or(|nlris| nlris.is_empty())
-        {
-            return Err(EncodingError::unencodable(
-                "BGP-LS NLRI",
-                "a BGP-LS announcement needs at least one NLRI",
-            ));
-        }
+        // An empty MP_REACH is retained as an empty announcement and written
+        // back as such. RFC 4760 gives the NLRI field no minimum length and
+        // does not forbid an empty list; RFC 4724 §2 defines End-of-RIB as an
+        // empty MP_UNREACH (or an empty UPDATE), not an empty MP_REACH. This
+        // also matches how the other families in this crate round-trip an
+        // empty MP_REACH. RFC 7606 §5.2 notes such an UPDATE is not a
+        // well-specified announcement, so no reachability semantics are
+        // claimed for it.
     }
 
     // encode address family

@@ -133,7 +133,20 @@ impl Nlri {
         safi: Safi,
         nlri_list: Vec<crate::models::bgp::linkstate::LinkStateNlri>,
     ) -> Nlri {
-        let next_hop = next_hop.map(NextHopAddress::from);
+        Self::new_link_state_reachable_with_next_hop(
+            next_hop.map(NextHopAddress::from),
+            safi,
+            nlri_list,
+        )
+    }
+
+    /// Create a reachable BGP-LS NLRI retaining the complete MP_REACH next
+    /// hop, including both halves of an RFC 2545 global/link-local pair.
+    pub(crate) fn new_link_state_reachable_with_next_hop(
+        next_hop: Option<NextHopAddress>,
+        safi: Safi,
+        nlri_list: Vec<crate::models::bgp::linkstate::LinkStateNlri>,
+    ) -> Nlri {
         Nlri {
             afi: Afi::LinkState,
             safi,
