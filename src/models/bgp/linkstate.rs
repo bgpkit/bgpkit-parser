@@ -186,6 +186,17 @@ impl Tlv {
 }
 
 /// Node Descriptor TLVs
+///
+/// RFC 9552 §5.2.1.4 permits at most one instance of each sub-TLV type,
+/// including unknown types. The encoder enforces that across the typed fields
+/// and [`unknown_tlvs`](Self::unknown_tlvs).
+///
+/// Decoder tolerance: a missing IGP Router-ID, or a protocol-inappropriate
+/// Router-ID length, is still preserved in the typed model so analyzers can
+/// inspect it; the encoder reports those shapes as unencodable. In contrast,
+/// wire-invalid descriptor combinations (duplicates, invalid MT-ID
+/// multiplicity, link-local or identifier/address conflicts) are raw-retained
+/// on decode.
 #[derive(Debug, PartialEq, Clone, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Default)]
@@ -198,6 +209,23 @@ pub struct NodeDescriptor {
 }
 
 /// Link Descriptor TLVs
+///
+/// RFC 5305 §3.2/§3.3 and RFC 6119 §4.2/§4.3 permit multiple IPv4/IPv6
+/// interface and neighbor address TLVs (259-262): an interface or neighbor
+/// may have more than one address. The singular fields below hold the first
+/// valid instance in wire order. Additional valid instances are retained
+/// losslessly in [`unknown_tlvs`](Self::unknown_tlvs) with their original TLV
+/// Type and 4- or 16-octet address value. All instances are emitted by the
+/// encoder in canonical (type, length, value) order, so the typed field's
+/// identity may change across decode-encode-decode; no address is lost.
+/// Writing or reading [`unknown_tlvs`](Self::unknown_tlvs) for types 259-262
+/// is therefore meaningful, not unknown data.
+///
+/// Decoder normalization: the reserved R bits of an IS-IS MT-ID are ignored on
+/// receipt (RFC 9552 §5.2.2.1), so `multi_topology_id` holds the masked value
+/// and re-encoding writes canonical zero R bits. This masking and the
+/// encoder's canonical (type, length, value) ordering of Link Descriptor TLVs
+/// are the intentional non-byte-exact round-trip paths in a Link Descriptor.
 #[derive(Debug, PartialEq, Clone, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Default)]
@@ -208,10 +236,23 @@ pub struct LinkDescriptor {
     pub ipv6_interface_address: Option<Ipv6Addr>,
     pub ipv6_neighbor_address: Option<Ipv6Addr>,
     pub multi_topology_id: Option<u16>,
+    /// Unknown Link Descriptor TLVs, plus additional valid instances of the
+    /// repeatable address descriptor types 259-262 (see the type-level
+    /// documentation). The encoder rejects duplicates of the singleton TLVs
+    /// 258 and 263; other unknown types may repeat.
     pub unknown_tlvs: Vec<Tlv>,
 }
 
 /// Prefix Descriptor TLVs
+///
+/// RFC 9552 §5.2.2.1 allows a single MT-ID TLV carrying exactly one MT-ID in
+/// a Link or Prefix Descriptor. The encoder validates
+/// [`unknown_tlvs`](Self::unknown_tlvs) that carry a recognized descriptor
+/// type; other unknown types may repeat.
+///
+/// The encoder rejects [`ip_reachability_information`](Self::ip_reachability_information)
+/// when its final serialized octet has non-zero bits after the prefix length
+/// (RFC 9552 §5.2.3.2).
 #[derive(Debug, PartialEq, Clone, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Default)]

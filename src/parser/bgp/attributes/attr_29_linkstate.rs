@@ -1,9 +1,9 @@
-//! BGP Link-State attribute parsing - RFC 7752
+//! BGP Link-State attribute and RFC 9552 base NLRI parsing
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::encoder::sink::put_u16_len_slice;
+use crate::encoder::sink::{put_u16_len_slice, with_u16_len};
 use crate::error::{EncodingError, ParserError};
 use crate::models::*;
 use crate::parser::ReadUtils;
@@ -83,37 +83,80 @@ pub fn parse_link_state_attribute(mut data: Bytes) -> Result<AttributeValue, Par
     Ok(AttributeValue::LinkState(attr))
 }
 
-/// Parse BGP Link-State NLRI
+/// Parse BGP Link-State NLRI (RFC 9552 base types 1-4, SAFI 71).
+///
+/// `additional_paths` is rejected rather than guessed: `LinkStateNlri` has no
+/// path-id field, so accepting ADD-PATH here would either misread the path id
+/// as an NLRI type/length or silently drop it. The enclosing MP attribute is
+/// retained raw by the caller instead.
 pub fn parse_link_state_nlri(
     mut data: Bytes,
     _afi: Afi,
     safi: Safi,
     next_hop: Option<NextHopAddress>,
     is_reachable: bool,
+    additional_paths: bool,
 ) -> Result<Nlri, ParserError> {
-    let mut nlri_list = Vec::new();
+    if safi != Safi::LinkState {
+        return Err(ParserError::Unsupported(format!(
+            "BGP-LS NLRI with SAFI {:?} is not modeled (SAFI 72 requires a route distinguisher)",
+            safi
+        )));
+    }
+    if additional_paths {
+        return Err(ParserError::Unsupported(
+            "BGP-LS NLRI with ADD-PATH is not modeled".to_string(),
+        ));
+    }
+    if is_reachable {
+        match &next_hop {
+            None => {
+                return Err(ParserError::ParseError(
+                    "BGP-LS MP_REACH_NLRI has no next hop".to_string(),
+                ))
+            }
+            Some(NextHopAddress::VpnIpv6(_, _))
+            | Some(NextHopAddress::VpnIpv6LinkLocal(_, _, _, _)) => {
+                return Err(ParserError::Unsupported(
+                    "BGP-LS SAFI 71 does not use a VPN next hop".to_string(),
+                ))
+            }
+            Some(NextHopAddress::Ipv4(_))
+            | Some(NextHopAddress::Ipv6(_))
+            | Some(NextHopAddress::Ipv6LinkLocal(_, _)) => {}
+        }
+    } else if next_hop.is_some() {
+        return Err(ParserError::ParseError(
+            "BGP-LS MP_UNREACH_NLRI must not carry a next hop".to_string(),
+        ));
+    }
 
-    while data.remaining() >= 4 {
+    let mut nlri_list = Vec::new();
+    while data.remaining() > 0 {
+        if data.remaining() < 4 {
+            return Err(ParserError::TruncatedMsg(format!(
+                "BGP-LS NLRI has {} trailing byte(s) without a type/length header",
+                data.remaining()
+            )));
+        }
         let nlri_type = data.read_u16()?;
         let nlri_len = data.read_u16()?;
-
         if data.remaining() < nlri_len as usize {
             return Err(ParserError::TruncatedMsg(format!(
-                "Expected {} bytes for NLRI, but only {} remaining",
+                "Expected {} bytes for BGP-LS NLRI, but only {} remaining",
                 nlri_len,
                 data.remaining()
             )));
         }
-
-        let nlri_data = data.read_n_bytes(nlri_len as usize)?;
-        let parsed_nlri = parse_single_link_state_nlri(nlri_type, nlri_data.into())?;
-        nlri_list.push(parsed_nlri);
+        let nlri_data = data.split_to(nlri_len as usize);
+        nlri_list.push(parse_single_link_state_nlri(nlri_type, nlri_data)?);
     }
 
     let nlri = if is_reachable {
-        // an MP_REACH next hop can carry an RFC 2545 global + link-local pair; the NLRI keeps the
-        // global half, as the MRT/raw and RIS Live elem paths do
-        Nlri::new_link_state_reachable(next_hop.map(|nh| nh.global_addr()), safi, nlri_list)
+        // Keep the complete next hop. `NextHopAddress::Ipv6LinkLocal` retains
+        // both halves of an RFC 2545 pair in wire order; `global_addr()` and
+        // `link_local_addr()` resolve them by scope for consumers.
+        Nlri::new_link_state_reachable_with_next_hop(next_hop, safi, nlri_list)
     } else {
         Nlri::new_link_state_unreachable(safi, nlri_list)
     };
@@ -121,12 +164,26 @@ pub fn parse_link_state_nlri(
     Ok(nlri)
 }
 
-/// Parse a single Link-State NLRI entry
+/// Parse a single Link-State NLRI entry.
+///
+/// Only the RFC 9552 base types are decoded. Types 5-7 and unknown/private
+/// types are valid extensions but have no lossless typed model here, so they
+/// return `Unsupported` and the enclosing MP attribute is raw-retained.
 fn parse_single_link_state_nlri(
-    nlri_type: u16,
+    nlri_type_raw: u16,
     mut data: Bytes,
 ) -> Result<LinkStateNlri, ParserError> {
-    let nlri_type = NlriType::from(nlri_type);
+    let nlri_type = match nlri_type_raw {
+        1 => NlriType::Node,
+        2 => NlriType::Link,
+        3 => NlriType::Ipv4TopologyPrefix,
+        4 => NlriType::Ipv6TopologyPrefix,
+        other => {
+            return Err(ParserError::Unsupported(format!(
+                "BGP-LS NLRI type {other} is not modeled"
+            )))
+        }
+    };
 
     // Parse Protocol-ID (1 byte) and Identifier (8 bytes)
     if data.remaining() < 9 {
@@ -136,32 +193,59 @@ fn parse_single_link_state_nlri(
         )));
     }
 
-    let protocol_id = ProtocolId::from(data.read_u8()?);
+    let protocol_raw = data.read_u8()?;
+    let protocol_id = match protocol_raw {
+        1..=9 => ProtocolId::from(protocol_raw),
+        other => {
+            return Err(ParserError::Unsupported(format!(
+                "BGP-LS Protocol-ID {other} is not modeled"
+            )))
+        }
+    };
     let identifier = data.read_u64()?;
 
-    // Parse descriptors based on NLRI type
+    // Parse descriptor containers/sequences based on NLRI type. The outer
+    // NLRI length already bounds `data`; each nested length is checked again.
     let (local_node_descriptors, remote_node_descriptors, link_descriptors, prefix_descriptors) =
         match nlri_type {
             NlriType::Node => {
-                let local_desc = parse_node_descriptors(&mut data)?;
+                let local_desc =
+                    parse_node_descriptor_container(&mut data, 256, "Local Node Descriptors")?;
+                if !data.is_empty() {
+                    // RFC 9552 says unexpected TLVs must not make an NLRI
+                    // malformed, but the typed model has no top-level slot for
+                    // them. Preserve the bytes through the raw MP fallback
+                    // rather than dropping or relocating them.
+                    return Err(ParserError::Unsupported(
+                        "BGP-LS Node NLRI has TLVs after its Local Node Descriptors".to_string(),
+                    ));
+                }
                 (local_desc, None, None, None)
             }
             NlriType::Link => {
-                let local_desc = parse_node_descriptors(&mut data)?;
-                let remote_desc = parse_node_descriptors(&mut data)?;
-                let link_desc = parse_link_descriptors(&mut data)?;
+                let local_desc =
+                    parse_node_descriptor_container(&mut data, 256, "Local Node Descriptors")?;
+                let remote_desc =
+                    parse_node_descriptor_container(&mut data, 257, "Remote Node Descriptors")?;
+                let link_desc = parse_link_descriptor_sequence(&mut data, protocol_id)?;
                 (local_desc, Some(remote_desc), Some(link_desc), None)
             }
             NlriType::Ipv4TopologyPrefix | NlriType::Ipv6TopologyPrefix => {
-                let local_desc = parse_node_descriptors(&mut data)?;
-                let prefix_desc = parse_prefix_descriptors(&mut data)?;
+                let local_desc =
+                    parse_node_descriptor_container(&mut data, 256, "Local Node Descriptors")?;
+                let is_ipv6 = nlri_type == NlriType::Ipv6TopologyPrefix;
+                let prefix_desc =
+                    parse_prefix_descriptor_sequence(&mut data, is_ipv6, protocol_id)?;
+                if prefix_desc.ip_reachability_information.is_none() {
+                    return Err(ParserError::ParseError(
+                        "BGP-LS Prefix NLRI is missing the mandatory IP Reachability Information TLV"
+                            .to_string(),
+                    ));
+                }
                 (local_desc, None, None, Some(prefix_desc))
             }
-            _ => {
-                // For other NLRI types, just parse local node descriptors
-                let local_desc = parse_node_descriptors(&mut data)?;
-                (local_desc, None, None, None)
-            }
+            // The match above admits exactly the four base types.
+            _ => unreachable!("base BGP-LS NLRI type match"),
         };
 
     Ok(LinkStateNlri {
@@ -175,56 +259,104 @@ fn parse_single_link_state_nlri(
     })
 }
 
-/// Parse Node Descriptor TLVs
-fn parse_node_descriptors(data: &mut Bytes) -> Result<NodeDescriptor, ParserError> {
-    let mut node_desc = NodeDescriptor::default();
-
-    // Parse TLV length first
-    if data.remaining() < 2 {
-        return Ok(node_desc);
-    }
-    let desc_len = data.read_u16()?;
-
-    if data.remaining() < desc_len as usize {
+/// Parse a Local/Remote Node Descriptors TLV container.
+///
+/// RFC 9552 §5.2.1.2/§5.2.1.3: Type 256 (local) or 257 (remote), Length, then
+/// Node Descriptor sub-TLVs. The previous implementation read the type as a
+/// length, so conforming NLRIs never reached the sub-TLV parser.
+fn parse_node_descriptor_container(
+    data: &mut Bytes,
+    expected_type: u16,
+    label: &str,
+) -> Result<NodeDescriptor, ParserError> {
+    if data.remaining() < 4 {
         return Err(ParserError::TruncatedMsg(format!(
-            "Expected {} bytes for node descriptors, but only {} remaining",
-            desc_len,
+            "Expected a {label} TLV header, but only {} bytes remain",
             data.remaining()
         )));
     }
+    let tlv_type = data.read_u16()?;
+    let tlv_length = data.read_u16()?;
+    if tlv_type != expected_type {
+        return Err(ParserError::ParseError(format!(
+            "Expected {label} TLV type {expected_type}, got {tlv_type}"
+        )));
+    }
+    if tlv_length == 0 {
+        return Err(ParserError::ParseError(format!("{label} TLV is empty")));
+    }
+    if data.remaining() < tlv_length as usize {
+        return Err(ParserError::TruncatedMsg(format!(
+            "Expected {tlv_length} bytes for {label}, but only {} remain",
+            data.remaining()
+        )));
+    }
+    let value = data.split_to(tlv_length as usize);
+    parse_node_descriptor_value(value)
+}
 
-    let mut desc_data: Bytes = data.read_n_bytes(desc_len as usize)?.into();
+/// Parse the Node Descriptor sub-TLV payload inside a Local/Remote container.
+fn parse_node_descriptor_value(mut data: Bytes) -> Result<NodeDescriptor, ParserError> {
+    let mut node_desc = NodeDescriptor::default();
+    let mut seen_types: Vec<u16> = Vec::new();
 
-    while desc_data.remaining() >= 4 {
-        let sub_tlv_type = desc_data.read_u16()?;
-        let sub_tlv_len = desc_data.read_u16()?;
-
-        if desc_data.remaining() < sub_tlv_len as usize {
-            break;
+    while data.remaining() > 0 {
+        if data.remaining() < 4 {
+            return Err(ParserError::TruncatedMsg(format!(
+                "Node Descriptor has {} trailing byte(s) without a sub-TLV header",
+                data.remaining()
+            )));
         }
+        let sub_tlv_type = data.read_u16()?;
+        let sub_tlv_len = data.read_u16()?;
+        if data.remaining() < sub_tlv_len as usize {
+            return Err(ParserError::TruncatedMsg(format!(
+                "Expected {} bytes for Node Descriptor sub-TLV {sub_tlv_type}, but only {} remain",
+                sub_tlv_len,
+                data.remaining()
+            )));
+        }
+        let sub_tlv_data = data.split_to(sub_tlv_len as usize);
 
-        let sub_tlv_data = desc_data.split_to(sub_tlv_len as usize);
+        // RFC 9552 §5.2.1.4: at most one instance of each sub-TLV type may be
+        // present, including types this implementation does not model.
+        if seen_types.contains(&sub_tlv_type) {
+            return Err(ParserError::ParseError(format!(
+                "duplicate Node Descriptor sub-TLV type {sub_tlv_type}"
+            )));
+        }
+        seen_types.push(sub_tlv_type);
+
         match NodeDescriptorType::from(sub_tlv_type) {
             NodeDescriptorType::AutonomousSystem => {
-                if sub_tlv_len == 4 && sub_tlv_data.len() >= 4 {
-                    let bytes = sub_tlv_data.as_ref();
-                    node_desc.autonomous_system =
-                        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+                if sub_tlv_len != 4 {
+                    return Err(ParserError::ParseError(format!(
+                        "Autonomous System sub-TLV length {sub_tlv_len} is not 4"
+                    )));
                 }
+                let bytes = sub_tlv_data.as_ref();
+                node_desc.autonomous_system =
+                    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
             }
             NodeDescriptorType::BgpLsIdentifier => {
-                if sub_tlv_len == 4 && sub_tlv_data.len() >= 4 {
-                    let bytes = sub_tlv_data.as_ref();
-                    node_desc.bgp_ls_identifier =
-                        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+                if sub_tlv_len != 4 {
+                    return Err(ParserError::ParseError(format!(
+                        "BGP-LS Identifier sub-TLV length {sub_tlv_len} is not 4"
+                    )));
                 }
+                let bytes = sub_tlv_data.as_ref();
+                node_desc.bgp_ls_identifier =
+                    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
             }
             NodeDescriptorType::OspfAreaId => {
-                if sub_tlv_len == 4 && sub_tlv_data.len() >= 4 {
-                    let bytes = sub_tlv_data.as_ref();
-                    node_desc.ospf_area_id =
-                        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+                if sub_tlv_len != 4 {
+                    return Err(ParserError::ParseError(format!(
+                        "OSPF Area-ID sub-TLV length {sub_tlv_len} is not 4"
+                    )));
                 }
+                let bytes = sub_tlv_data.as_ref();
+                node_desc.ospf_area_id =
+                    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
             }
             NodeDescriptorType::IgpRouterId => {
                 node_desc.igp_router_id = Some(sub_tlv_data.to_vec());
@@ -240,80 +372,185 @@ fn parse_node_descriptors(data: &mut Bytes) -> Result<NodeDescriptor, ParserErro
     Ok(node_desc)
 }
 
-/// Parse Link Descriptor TLVs
-fn parse_link_descriptors(data: &mut Bytes) -> Result<LinkDescriptor, ParserError> {
-    let mut link_desc = LinkDescriptor::default();
-
-    // Parse TLV length first
-    if data.remaining() < 2 {
-        return Ok(link_desc);
-    }
-    let desc_len = data.read_u16()?;
-
-    if data.remaining() < desc_len as usize {
-        return Err(ParserError::TruncatedMsg(format!(
-            "Expected {} bytes for link descriptors, but only {} remaining",
-            desc_len,
-            data.remaining()
+/// Reject a repeated known sub-TLV instead of silently overwriting it.
+fn mark_unique_known(
+    seen: &mut Vec<u16>,
+    sub_tlv_type: u16,
+    label: &str,
+) -> Result<(), ParserError> {
+    if seen.contains(&sub_tlv_type) {
+        return Err(ParserError::ParseError(format!(
+            "duplicate {label} sub-TLV type {sub_tlv_type}"
         )));
     }
+    seen.push(sub_tlv_type);
+    Ok(())
+}
 
-    let mut desc_data: Bytes = data.read_n_bytes(desc_len as usize)?.into();
+/// Store the first valid instance of a repeatable address descriptor in the
+/// singular typed field; retain later instances raw under the same TLV type.
+fn store_repeated_address<T>(
+    slot: &mut Option<T>,
+    value: T,
+    extra_tlvs: &mut Vec<Tlv>,
+    type_code: u16,
+    raw_value: &[u8],
+) {
+    if slot.is_none() {
+        *slot = Some(value);
+    } else {
+        extra_tlvs.push(Tlv::new(type_code, raw_value.to_vec()));
+    }
+}
 
-    while desc_data.remaining() >= 4 {
-        let sub_tlv_type = desc_data.read_u16()?;
-        let sub_tlv_len = desc_data.read_u16()?;
+/// Parse the Link Descriptor TLV sequence (RFC 9552 §5.2.2).
+///
+/// There is no enclosing length field: the sequence runs to the end of the
+/// bounded NLRI body. Unknown TLVs are preserved in `unknown_tlvs`.
+///
+/// Interface and neighbor address TLVs (259-262) are repeatable: RFC 5305
+/// §3.2/§3.3 and RFC 6119 §4.2/§4.3 say each can occur multiple times. The
+/// first valid instance in wire order populates the singular typed field;
+/// later valid instances are retained in `unknown_tlvs` under their original
+/// type code so no address is lost.
+///
+/// A Multi-Topology ID TLV must carry exactly one 2-octet ID in a Link
+/// Descriptor (RFC 9552 §5.2.2.1); multi-ID TLVs are nonconforming and cause
+/// the enclosing MP attribute to be raw-retained by the caller.
+fn parse_link_descriptor_sequence(
+    data: &mut Bytes,
+    protocol_id: ProtocolId,
+) -> Result<LinkDescriptor, ParserError> {
+    let mut link_desc = LinkDescriptor::default();
+    let mut seen_known: Vec<u16> = Vec::new();
 
-        if desc_data.remaining() < sub_tlv_len as usize {
-            break;
+    while data.remaining() > 0 {
+        if data.remaining() < 4 {
+            return Err(ParserError::TruncatedMsg(format!(
+                "Link Descriptor has {} trailing byte(s) without a TLV header",
+                data.remaining()
+            )));
         }
-
-        let sub_tlv_data = desc_data.split_to(sub_tlv_len as usize);
+        let sub_tlv_type = data.read_u16()?;
+        let sub_tlv_len = data.read_u16()?;
+        if data.remaining() < sub_tlv_len as usize {
+            return Err(ParserError::TruncatedMsg(format!(
+                "Expected {} bytes for Link Descriptor TLV {sub_tlv_type}, but only {} remain",
+                sub_tlv_len,
+                data.remaining()
+            )));
+        }
+        let sub_tlv_data = data.split_to(sub_tlv_len as usize);
 
         match LinkDescriptorType::from(sub_tlv_type) {
             LinkDescriptorType::LinkLocalRemoteIdentifiers => {
-                if sub_tlv_len == 8 && sub_tlv_data.len() >= 8 {
-                    let bytes = sub_tlv_data.as_ref();
-                    let local_id = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                    let remote_id = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-                    link_desc.link_local_remote_identifiers = Some((local_id, remote_id));
+                mark_unique_known(&mut seen_known, sub_tlv_type, "Link Descriptor")?;
+                if sub_tlv_len != 8 {
+                    return Err(ParserError::ParseError(format!(
+                        "Link Local/Remote Identifiers length {sub_tlv_len} is not 8"
+                    )));
                 }
+                let bytes = sub_tlv_data.as_ref();
+                let local_id = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let remote_id = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                link_desc.link_local_remote_identifiers = Some((local_id, remote_id));
             }
             LinkDescriptorType::Ipv4InterfaceAddress => {
-                if sub_tlv_len == 4 && sub_tlv_data.len() >= 4 {
-                    let bytes = sub_tlv_data.as_ref();
-                    link_desc.ipv4_interface_address =
-                        Some(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]));
+                if sub_tlv_len != 4 {
+                    return Err(ParserError::ParseError(format!(
+                        "IPv4 Interface Address length {sub_tlv_len} is not 4"
+                    )));
                 }
+                let bytes = sub_tlv_data.as_ref();
+                let address = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
+                if address.is_link_local() {
+                    return Err(ParserError::ParseError(format!(
+                        "IPv4 Interface Address {address} is link-local; RFC 9552 §5.2.2 forbids it"
+                    )));
+                }
+                store_repeated_address(
+                    &mut link_desc.ipv4_interface_address,
+                    address,
+                    &mut link_desc.unknown_tlvs,
+                    sub_tlv_type,
+                    &sub_tlv_data,
+                );
             }
             LinkDescriptorType::Ipv4NeighborAddress => {
-                if sub_tlv_len == 4 && sub_tlv_data.len() >= 4 {
-                    let bytes = sub_tlv_data.as_ref();
-                    link_desc.ipv4_neighbor_address =
-                        Some(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]));
+                if sub_tlv_len != 4 {
+                    return Err(ParserError::ParseError(format!(
+                        "IPv4 Neighbor Address length {sub_tlv_len} is not 4"
+                    )));
                 }
+                let bytes = sub_tlv_data.as_ref();
+                let address = Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]);
+                if address.is_link_local() {
+                    return Err(ParserError::ParseError(format!(
+                        "IPv4 Neighbor Address {address} is link-local; RFC 9552 §5.2.2 forbids it"
+                    )));
+                }
+                store_repeated_address(
+                    &mut link_desc.ipv4_neighbor_address,
+                    address,
+                    &mut link_desc.unknown_tlvs,
+                    sub_tlv_type,
+                    &sub_tlv_data,
+                );
             }
             LinkDescriptorType::Ipv6InterfaceAddress => {
-                if sub_tlv_len == 16 && sub_tlv_data.len() >= 16 {
-                    let bytes = sub_tlv_data.as_ref();
-                    let mut addr_bytes = [0u8; 16];
-                    addr_bytes.copy_from_slice(&bytes[..16]);
-                    link_desc.ipv6_interface_address = Some(Ipv6Addr::from(addr_bytes));
+                if sub_tlv_len != 16 {
+                    return Err(ParserError::ParseError(format!(
+                        "IPv6 Interface Address length {sub_tlv_len} is not 16"
+                    )));
                 }
+                let mut addr_bytes = [0u8; 16];
+                addr_bytes.copy_from_slice(sub_tlv_data.as_ref());
+                let address = Ipv6Addr::from(addr_bytes);
+                if address.is_unicast_link_local() {
+                    return Err(ParserError::ParseError(format!(
+                        "IPv6 Interface Address {address} is link-local; RFC 9552 §5.2.2 forbids it"
+                    )));
+                }
+                store_repeated_address(
+                    &mut link_desc.ipv6_interface_address,
+                    address,
+                    &mut link_desc.unknown_tlvs,
+                    sub_tlv_type,
+                    &sub_tlv_data,
+                );
             }
             LinkDescriptorType::Ipv6NeighborAddress => {
-                if sub_tlv_len == 16 && sub_tlv_data.len() >= 16 {
-                    let bytes = sub_tlv_data.as_ref();
-                    let mut addr_bytes = [0u8; 16];
-                    addr_bytes.copy_from_slice(&bytes[..16]);
-                    link_desc.ipv6_neighbor_address = Some(Ipv6Addr::from(addr_bytes));
+                if sub_tlv_len != 16 {
+                    return Err(ParserError::ParseError(format!(
+                        "IPv6 Neighbor Address length {sub_tlv_len} is not 16"
+                    )));
                 }
+                let mut addr_bytes = [0u8; 16];
+                addr_bytes.copy_from_slice(sub_tlv_data.as_ref());
+                let address = Ipv6Addr::from(addr_bytes);
+                if address.is_unicast_link_local() {
+                    return Err(ParserError::ParseError(format!(
+                        "IPv6 Neighbor Address {address} is link-local; RFC 9552 §5.2.2 forbids it"
+                    )));
+                }
+                store_repeated_address(
+                    &mut link_desc.ipv6_neighbor_address,
+                    address,
+                    &mut link_desc.unknown_tlvs,
+                    sub_tlv_type,
+                    &sub_tlv_data,
+                );
             }
             LinkDescriptorType::MultiTopologyId => {
-                if sub_tlv_len == 2 && sub_tlv_data.len() >= 2 {
-                    let bytes = sub_tlv_data.as_ref();
-                    link_desc.multi_topology_id = Some(u16::from_be_bytes([bytes[0], bytes[1]]));
+                mark_unique_known(&mut seen_known, sub_tlv_type, "Link Descriptor")?;
+                if sub_tlv_len != 2 {
+                    return Err(ParserError::ParseError(format!(
+                        "Multi-Topology ID length {sub_tlv_len} is not 2 in a Link Descriptor"
+                    )));
                 }
+                let bytes = sub_tlv_data.as_ref();
+                link_desc.multi_topology_id =
+                    Some(decode_descriptor_mt_id(bytes, protocol_id, "Link")?);
             }
             _ => {
                 link_desc
@@ -323,57 +560,97 @@ fn parse_link_descriptors(data: &mut Bytes) -> Result<LinkDescriptor, ParserErro
         }
     }
 
+    // RFC 9552 §5.2.2: if interface/neighbor addresses are present, the Link
+    // Local/Remote Identifiers TLV MUST NOT be included. A received NLRI that
+    // violates this cannot be re-encoded from the typed representation, so it
+    // is raw-retained instead of producing an unencodable typed object.
+    if link_desc.link_local_remote_identifiers.is_some()
+        && link_descriptor_has_addresses(&link_desc)
+    {
+        return Err(ParserError::ParseError(
+            "Link Descriptor combines Link Local/Remote Identifiers with interface/neighbor addresses; RFC 9552 §5.2.2 forbids it"
+                .to_string(),
+        ));
+    }
+
     Ok(link_desc)
 }
 
-/// Parse Prefix Descriptor TLVs
-fn parse_prefix_descriptors(data: &mut Bytes) -> Result<PrefixDescriptor, ParserError> {
+/// Whether a Link Descriptor carries any interface/neighbor address, including
+/// additional instances retained in `unknown_tlvs`.
+fn link_descriptor_has_addresses(descriptor: &LinkDescriptor) -> bool {
+    descriptor.ipv4_interface_address.is_some()
+        || descriptor.ipv4_neighbor_address.is_some()
+        || descriptor.ipv6_interface_address.is_some()
+        || descriptor.ipv6_neighbor_address.is_some()
+        || descriptor.unknown_tlvs.iter().any(|tlv| {
+            (u16::from(LinkDescriptorType::Ipv4InterfaceAddress)
+                ..=u16::from(LinkDescriptorType::Ipv6NeighborAddress))
+                .contains(&tlv.tlv_type)
+        })
+}
+
+/// Parse the Prefix Descriptor TLV sequence (RFC 9552 §5.2.3).
+///
+/// `is_ipv6` comes from the NLRI type (3 = IPv4, 4 = IPv6), not from the
+/// prefix length: an IPv6 /32 and an IPv4 /32 are indistinguishable otherwise.
+fn parse_prefix_descriptor_sequence(
+    data: &mut Bytes,
+    is_ipv6: bool,
+    protocol_id: ProtocolId,
+) -> Result<PrefixDescriptor, ParserError> {
     let mut prefix_desc = PrefixDescriptor::default();
+    let mut seen_known: Vec<u16> = Vec::new();
 
-    // Parse TLV length first
-    if data.remaining() < 2 {
-        return Ok(prefix_desc);
-    }
-    let desc_len = data.read_u16()?;
-
-    if data.remaining() < desc_len as usize {
-        return Err(ParserError::TruncatedMsg(format!(
-            "Expected {} bytes for prefix descriptors, but only {} remaining",
-            desc_len,
-            data.remaining()
-        )));
-    }
-
-    let mut desc_data: Bytes = data.read_n_bytes(desc_len as usize)?.into();
-
-    while desc_data.remaining() >= 4 {
-        let sub_tlv_type = desc_data.read_u16()?;
-        let sub_tlv_len = desc_data.read_u16()?;
-
-        if desc_data.remaining() < sub_tlv_len as usize {
-            break;
+    while data.remaining() > 0 {
+        if data.remaining() < 4 {
+            return Err(ParserError::TruncatedMsg(format!(
+                "Prefix Descriptor has {} trailing byte(s) without a TLV header",
+                data.remaining()
+            )));
         }
-
-        let sub_tlv_data = desc_data.split_to(sub_tlv_len as usize);
+        let sub_tlv_type = data.read_u16()?;
+        let sub_tlv_len = data.read_u16()?;
+        if data.remaining() < sub_tlv_len as usize {
+            return Err(ParserError::TruncatedMsg(format!(
+                "Expected {} bytes for Prefix Descriptor TLV {sub_tlv_type}, but only {} remain",
+                sub_tlv_len,
+                data.remaining()
+            )));
+        }
+        let sub_tlv_data = data.split_to(sub_tlv_len as usize);
 
         match PrefixDescriptorType::from(sub_tlv_type) {
             PrefixDescriptorType::MultiTopologyId => {
-                if sub_tlv_len == 2 && sub_tlv_data.len() >= 2 {
-                    let bytes = sub_tlv_data.as_ref();
-                    prefix_desc.multi_topology_id = Some(u16::from_be_bytes([bytes[0], bytes[1]]));
+                mark_unique_known(&mut seen_known, sub_tlv_type, "Prefix Descriptor")?;
+                if sub_tlv_len != 2 {
+                    return Err(ParserError::ParseError(format!(
+                        "Multi-Topology ID length {sub_tlv_len} is not 2 in a Prefix Descriptor"
+                    )));
                 }
+                let bytes = sub_tlv_data.as_ref();
+                prefix_desc.multi_topology_id =
+                    Some(decode_descriptor_mt_id(bytes, protocol_id, "Prefix")?);
             }
             PrefixDescriptorType::OspfRouteType => {
-                if sub_tlv_len == 1 && !sub_tlv_data.is_empty() {
-                    let bytes = sub_tlv_data.as_ref();
-                    prefix_desc.ospf_route_type = Some(bytes[0]);
+                mark_unique_known(&mut seen_known, sub_tlv_type, "Prefix Descriptor")?;
+                if sub_tlv_len != 1 {
+                    return Err(ParserError::ParseError(format!(
+                        "OSPF Route Type length {sub_tlv_len} is not 1"
+                    )));
                 }
+                if !is_valid_ospf_route_type(sub_tlv_data[0]) {
+                    return Err(ParserError::ParseError(format!(
+                        "OSPF Route Type {} is not one of the RFC 9552 values 1-6",
+                        sub_tlv_data[0]
+                    )));
+                }
+                prefix_desc.ospf_route_type = Some(sub_tlv_data[0]);
             }
             PrefixDescriptorType::IpReachabilityInformation => {
-                // Parse IP prefix from the TLV data
-                if let Ok(prefix) = parse_ip_prefix_from_bytes(&sub_tlv_data) {
-                    prefix_desc.ip_reachability_information = Some(prefix);
-                }
+                mark_unique_known(&mut seen_known, sub_tlv_type, "Prefix Descriptor")?;
+                prefix_desc.ip_reachability_information =
+                    Some(parse_ip_prefix_from_bytes(&sub_tlv_data, is_ipv6)?);
             }
             _ => {
                 prefix_desc
@@ -386,52 +663,820 @@ fn parse_prefix_descriptors(data: &mut Bytes) -> Result<PrefixDescriptor, Parser
     Ok(prefix_desc)
 }
 
-/// Parse IP prefix from bytes (prefix length + address bytes)
-fn parse_ip_prefix_from_bytes(data: &[u8]) -> Result<NetworkPrefix, ParserError> {
+/// Decode the single MT-ID of a Link/Prefix Descriptor TLV.
+///
+/// RFC 9552 §5.2.2.1: the upper four bits are reserved. For IS-IS they are
+/// ignored on receipt; for OSPF they must be zero and only values 0-127 are
+/// valid. Other protocols have no RFC 9552 R-bit rule, so a non-zero reserved
+/// field is rejected rather than silently rewritten.
+fn decode_descriptor_mt_id(
+    bytes: &[u8],
+    protocol_id: ProtocolId,
+    descriptor: &str,
+) -> Result<u16, ParserError> {
+    let raw = u16::from_be_bytes([bytes[0], bytes[1]]);
+    if raw & 0xF000 != 0 {
+        return match protocol_id {
+            ProtocolId::IsisL1 | ProtocolId::IsisL2 => Ok(raw & 0x0FFF),
+            _ => Err(ParserError::ParseError(format!(
+                "{descriptor} Descriptor Multi-Topology ID {raw:#06x} has non-zero reserved bits"
+            ))),
+        };
+    }
+    if matches!(protocol_id, ProtocolId::Ospfv2 | ProtocolId::Ospfv3) && raw > 127 {
+        return Err(ParserError::ParseError(format!(
+            "{descriptor} Descriptor OSPF Multi-Topology ID {raw} exceeds 127"
+        )));
+    }
+    Ok(raw)
+}
+
+/// Parse an IP Reachability Information value: Prefix Length + prefix octets.
+fn parse_ip_prefix_from_bytes(data: &[u8], is_ipv6: bool) -> Result<NetworkPrefix, ParserError> {
     if data.is_empty() {
-        return Err(ParserError::TruncatedMsg("Empty prefix data".to_string()));
+        return Err(ParserError::TruncatedMsg(
+            "Empty IP Reachability Information TLV".to_string(),
+        ));
     }
 
     let prefix_len = data[0];
+    let max_len = if is_ipv6 { 128 } else { 32 };
+    if prefix_len > max_len {
+        return Err(ParserError::ParseError(format!(
+            "IP Reachability prefix length {prefix_len} is invalid for {}",
+            if is_ipv6 { "IPv6" } else { "IPv4" }
+        )));
+    }
+
+    let needed_bytes = prefix_len.div_ceil(8) as usize;
+    if data.len() != 1 + needed_bytes {
+        return Err(ParserError::ParseError(format!(
+            "IP Reachability TLV has {} value octet(s), expected 1 + {} for a /{prefix_len}",
+            data.len(),
+            needed_bytes
+        )));
+    }
     let addr_bytes = &data[1..];
 
-    if prefix_len <= 32 {
-        // IPv4 prefix
-        let needed_bytes = prefix_len.div_ceil(8) as usize;
-        if addr_bytes.len() < needed_bytes {
-            return Err(ParserError::TruncatedMsg(format!(
-                "Expected {} bytes for IPv4 prefix, but only {} available",
-                needed_bytes,
-                addr_bytes.len()
+    // RFC 9552 §5.2.3.2: trailing bits after the prefix length MUST be zero.
+    let rem = prefix_len % 8;
+    if rem != 0 {
+        let mask = (1u8 << (8 - rem)) - 1;
+        if addr_bytes[needed_bytes - 1] & mask != 0 {
+            return Err(ParserError::ParseError(format!(
+                "IP Reachability /{prefix_len} has non-zero trailing bits"
             )));
         }
+    }
 
-        let mut ipv4_bytes = [0u8; 4];
-        ipv4_bytes[..needed_bytes.min(4)].copy_from_slice(&addr_bytes[..needed_bytes.min(4)]);
-        let addr = Ipv4Addr::from(ipv4_bytes);
-
-        let ipnet = ipnet::Ipv4Net::new(addr, prefix_len)
-            .map_err(|_| ParserError::ParseError("Invalid IPv4 prefix".to_string()))?;
-        Ok(NetworkPrefix::new(ipnet::IpNet::V4(ipnet), None))
-    } else {
-        // IPv6 prefix
-        let needed_bytes = prefix_len.div_ceil(8) as usize;
-        if addr_bytes.len() < needed_bytes {
-            return Err(ParserError::TruncatedMsg(format!(
-                "Expected {} bytes for IPv6 prefix, but only {} available",
-                needed_bytes,
-                addr_bytes.len()
-            )));
-        }
-
+    if is_ipv6 {
         let mut ipv6_bytes = [0u8; 16];
-        ipv6_bytes[..needed_bytes.min(16)].copy_from_slice(&addr_bytes[..needed_bytes.min(16)]);
+        ipv6_bytes[..needed_bytes].copy_from_slice(addr_bytes);
         let addr = Ipv6Addr::from(ipv6_bytes);
-
         let ipnet = ipnet::Ipv6Net::new(addr, prefix_len)
             .map_err(|_| ParserError::ParseError("Invalid IPv6 prefix".to_string()))?;
         Ok(NetworkPrefix::new(ipnet::IpNet::V6(ipnet), None))
+    } else {
+        let mut ipv4_bytes = [0u8; 4];
+        ipv4_bytes[..needed_bytes].copy_from_slice(addr_bytes);
+        let addr = Ipv4Addr::from(ipv4_bytes);
+        let ipnet = ipnet::Ipv4Net::new(addr, prefix_len)
+            .map_err(|_| ParserError::ParseError("Invalid IPv4 prefix".to_string()))?;
+        Ok(NetworkPrefix::new(ipnet::IpNet::V4(ipnet), None))
     }
+}
+
+/// Encode one RFC 9552 base NLRI (types 1-4).
+///
+/// The caller writes the MP reserved octet and the AFI/SAFI/next-hop header;
+/// this function writes the NLRI Type, Total NLRI Length, and payload.
+pub fn encode_link_state_nlri(
+    nlri: &LinkStateNlri,
+    bytes: &mut BytesMut,
+) -> Result<(), EncodingError> {
+    let nlri_type = match nlri.nlri_type {
+        NlriType::Node => 1u16,
+        NlriType::Link => 2u16,
+        NlriType::Ipv4TopologyPrefix => 3u16,
+        NlriType::Ipv6TopologyPrefix => 4u16,
+        other => {
+            return Err(EncodingError::unencodable(
+                "BGP-LS NLRI type",
+                format!("{other:?} is not encoded by the base NLRI encoder"),
+            ))
+        }
+    };
+    if nlri.protocol_id == ProtocolId::Reserved {
+        return Err(EncodingError::unencodable(
+            "BGP-LS Protocol-ID",
+            "Reserved is not a valid Protocol-ID",
+        ));
+    }
+
+    // Reject descriptor combinations that would be silently dropped.
+    match nlri.nlri_type {
+        NlriType::Node => {
+            if nlri.remote_node_descriptors.is_some()
+                || nlri.link_descriptors.is_some()
+                || nlri.prefix_descriptors.is_some()
+            {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS Node NLRI",
+                    "Node NLRI cannot carry remote/link/prefix descriptors",
+                ));
+            }
+        }
+        NlriType::Link => {
+            if nlri.remote_node_descriptors.is_none() || nlri.link_descriptors.is_none() {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS Link NLRI",
+                    "Link NLRI requires local, remote, and link descriptors",
+                ));
+            }
+            if nlri.prefix_descriptors.is_some() {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS Link NLRI",
+                    "Link NLRI cannot carry prefix descriptors",
+                ));
+            }
+        }
+        NlriType::Ipv4TopologyPrefix | NlriType::Ipv6TopologyPrefix => {
+            if nlri.prefix_descriptors.is_none() {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS Prefix NLRI",
+                    "Prefix NLRI requires prefix descriptors",
+                ));
+            }
+            if nlri.remote_node_descriptors.is_some() || nlri.link_descriptors.is_some() {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS Prefix NLRI",
+                    "Prefix NLRI cannot carry remote/link descriptors",
+                ));
+            }
+        }
+        _ => unreachable!("base BGP-LS NLRI type match"),
+    }
+
+    bytes.put_u16(nlri_type);
+    with_u16_len(bytes, "BGP-LS NLRI length", |b| {
+        b.put_u8(nlri.protocol_id as u8);
+        b.put_u64(nlri.identifier);
+        encode_node_descriptor_container(256, &nlri.local_node_descriptors, nlri.protocol_id, b)?;
+
+        match nlri.nlri_type {
+            NlriType::Node => {}
+            NlriType::Link => {
+                let remote = nlri
+                    .remote_node_descriptors
+                    .as_ref()
+                    .expect("Link descriptor check above");
+                encode_node_descriptor_container(257, remote, nlri.protocol_id, b)?;
+                let link = nlri
+                    .link_descriptors
+                    .as_ref()
+                    .expect("Link descriptor check above");
+                encode_link_descriptor_sequence(link, nlri.protocol_id, b)?;
+            }
+            NlriType::Ipv4TopologyPrefix | NlriType::Ipv6TopologyPrefix => {
+                let prefix = nlri
+                    .prefix_descriptors
+                    .as_ref()
+                    .expect("Prefix descriptor check above");
+                let is_ipv6 = nlri.nlri_type == NlriType::Ipv6TopologyPrefix;
+                encode_prefix_descriptor_sequence(prefix, is_ipv6, nlri.protocol_id, b)?;
+            }
+            _ => unreachable!("base BGP-LS NLRI type match"),
+        }
+        Ok(())
+    })
+}
+
+fn encode_node_descriptor_container(
+    tlv_type: u16,
+    descriptor: &NodeDescriptor,
+    protocol_id: ProtocolId,
+    bytes: &mut BytesMut,
+) -> Result<(), EncodingError> {
+    let tlvs = node_descriptor_tlvs(descriptor, protocol_id)?;
+    let value = encode_tlv_sequence(&tlvs, "BGP-LS Node Descriptor sub-TLV length")?;
+    bytes.put_u16(tlv_type);
+    put_u16_len_slice(bytes, "BGP-LS node descriptor length", &value)?;
+    Ok(())
+}
+
+/// Build and validate the Node Descriptor sub-TLV set.
+///
+/// RFC 9552 §5.2.1.4: at most one instance of each sub-TLV type, including
+/// unknown types. RFC 9552 §5.2.1.4 also makes the IGP Router-ID mandatory for
+/// IS-IS, OSPF, Direct, and Static origins, with protocol-dependent lengths.
+/// The model has no origination context beyond `protocol_id`, so an OSPF
+/// Area-ID is not required here: it is mandatory only for area-scope LSAs.
+fn node_descriptor_tlvs(
+    descriptor: &NodeDescriptor,
+    protocol_id: ProtocolId,
+) -> Result<Vec<(u16, Vec<u8>)>, EncodingError> {
+    let mut tlvs: Vec<(u16, Vec<u8>)> = Vec::new();
+    if let Some(asn) = descriptor.autonomous_system {
+        tlvs.push((
+            u16::from(NodeDescriptorType::AutonomousSystem),
+            asn.to_be_bytes().to_vec(),
+        ));
+    }
+    if let Some(id) = descriptor.bgp_ls_identifier {
+        tlvs.push((
+            u16::from(NodeDescriptorType::BgpLsIdentifier),
+            id.to_be_bytes().to_vec(),
+        ));
+    }
+    if let Some(area) = descriptor.ospf_area_id {
+        tlvs.push((
+            u16::from(NodeDescriptorType::OspfAreaId),
+            area.to_be_bytes().to_vec(),
+        ));
+    }
+    if let Some(router_id) = &descriptor.igp_router_id {
+        tlvs.push((
+            u16::from(NodeDescriptorType::IgpRouterId),
+            router_id.clone(),
+        ));
+    }
+    for tlv in &descriptor.unknown_tlvs {
+        validate_node_descriptor_raw_tlv(tlv)?;
+        tlvs.push((tlv.tlv_type, tlv.value.clone()));
+    }
+
+    if tlvs.is_empty() {
+        return Err(EncodingError::unencodable(
+            "BGP-LS Node Descriptor",
+            "a Node Descriptor needs at least one sub-TLV",
+        ));
+    }
+
+    ensure_unique_descriptor_types(&tlvs, "BGP-LS Node Descriptor")?;
+    ensure_igp_router_id(descriptor, protocol_id)?;
+
+    sort_descriptor_tlvs(&mut tlvs);
+    Ok(tlvs)
+}
+
+/// Validate a raw Node Descriptor sub-TLV that came from `unknown_tlvs`.
+///
+/// The IGP Router-ID is checked separately from the effective value so that a
+/// typed or raw Router-ID is treated identically. Unknown types are opaque but
+/// still covered by the uniqueness rule in `node_descriptor_tlvs`.
+fn validate_node_descriptor_raw_tlv(tlv: &Tlv) -> Result<(), EncodingError> {
+    let four_octet_types = [
+        u16::from(NodeDescriptorType::AutonomousSystem),
+        u16::from(NodeDescriptorType::BgpLsIdentifier),
+        u16::from(NodeDescriptorType::OspfAreaId),
+    ];
+    if four_octet_types.contains(&tlv.tlv_type) && tlv.value.len() != 4 {
+        return Err(EncodingError::unencodable(
+            "BGP-LS Node Descriptor",
+            format!(
+                "sub-TLV type {} has length {}, expected 4",
+                tlv.tlv_type,
+                tlv.value.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// RFC 9552 §5.2.1.4: the IGP Router-ID is mandatory when originating from
+/// IS-IS, OSPF, Direct, or Static configuration, and its length and shape
+/// depend on the protocol.
+fn ensure_igp_router_id(
+    descriptor: &NodeDescriptor,
+    protocol_id: ProtocolId,
+) -> Result<(), EncodingError> {
+    let router_id = descriptor.igp_router_id.as_deref().or_else(|| {
+        descriptor
+            .unknown_tlvs
+            .iter()
+            .find(|tlv| tlv.tlv_type == u16::from(NodeDescriptorType::IgpRouterId))
+            .map(|tlv| tlv.value.as_slice())
+    });
+
+    let required = matches!(
+        protocol_id,
+        ProtocolId::IsisL1
+            | ProtocolId::IsisL2
+            | ProtocolId::Ospfv2
+            | ProtocolId::Ospfv3
+            | ProtocolId::Direct
+            | ProtocolId::Static
+    );
+    let Some(router_id) = router_id else {
+        return match required {
+            true => Err(EncodingError::unencodable(
+                "BGP-LS Node Descriptor",
+                format!("IGP Router-ID is mandatory for Protocol-ID {protocol_id:?}"),
+            )),
+            false => Ok(()),
+        };
+    };
+
+    match protocol_id {
+        ProtocolId::IsisL1 | ProtocolId::IsisL2 => match router_id.len() {
+            6 => Ok(()),
+            7 if router_id[6] != 0 => Ok(()),
+            7 => Err(EncodingError::unencodable(
+                "BGP-LS Node Descriptor",
+                "IS-IS pseudonode IGP Router-ID must have a non-zero PSN identifier",
+            )),
+            len => Err(EncodingError::unencodable(
+                "BGP-LS Node Descriptor",
+                format!("IS-IS IGP Router-ID length {len} is not 6 or 7"),
+            )),
+        },
+        ProtocolId::Ospfv2 | ProtocolId::Ospfv3 => match router_id.len() {
+            4 | 8 => Ok(()),
+            len => Err(EncodingError::unencodable(
+                "BGP-LS Node Descriptor",
+                format!("OSPF IGP Router-ID length {len} is not 4 or 8"),
+            )),
+        },
+        // RFC 9552 §5.2.1.4 says the value SHOULD be an IPv4/IPv6 address
+        // (4 or 16 octets) but MAY be the IGP Router-ID, which also permits
+        // the IS-IS (6/7) and OSPF (8) shapes. A 7-octet value is an IS-IS
+        // pseudonode Router-ID, so its PSN identifier must be non-zero.
+        ProtocolId::Direct | ProtocolId::Static => match router_id.len() {
+            4 | 6 | 8 | 16 => Ok(()),
+            7 if router_id[6] != 0 => Ok(()),
+            7 => Err(EncodingError::unencodable(
+                "BGP-LS Node Descriptor",
+                "7-octet IGP Router-ID has a zero PSN identifier",
+            )),
+            len => Err(EncodingError::unencodable(
+                "BGP-LS Node Descriptor",
+                format!("{protocol_id:?} IGP Router-ID length {len} is not 4, 6, 7, 8, or 16"),
+            )),
+        },
+        // RFC 9552 does not define a Router-ID shape for these Protocol-IDs;
+        // do not infer one.
+        _ => Ok(()),
+    }
+}
+
+fn encode_link_descriptor_sequence(
+    descriptor: &LinkDescriptor,
+    protocol_id: ProtocolId,
+    bytes: &mut BytesMut,
+) -> Result<(), EncodingError> {
+    let tlvs = link_descriptor_tlvs(descriptor, protocol_id)?;
+    let sequence = encode_tlv_sequence(&tlvs, "BGP-LS Link Descriptor TLV length")?;
+    bytes.extend_from_slice(&sequence);
+    Ok(())
+}
+
+/// Build and validate the Link Descriptor TLV set.
+///
+/// Repeatable address TLVs are preserved. Singleton TLVs (258 and 263) and the
+/// RFC 9552 §5.2.2 address/identifier combination rules are enforced before
+/// any byte is handed back to the caller.
+fn link_descriptor_tlvs(
+    descriptor: &LinkDescriptor,
+    protocol_id: ProtocolId,
+) -> Result<Vec<(u16, Vec<u8>)>, EncodingError> {
+    let mut tlvs: Vec<(u16, Vec<u8>)> = Vec::new();
+    if let Some((local, remote)) = descriptor.link_local_remote_identifiers {
+        let mut value = Vec::with_capacity(8);
+        value.extend_from_slice(&local.to_be_bytes());
+        value.extend_from_slice(&remote.to_be_bytes());
+        tlvs.push((
+            u16::from(LinkDescriptorType::LinkLocalRemoteIdentifiers),
+            value,
+        ));
+    }
+    if let Some(address) = descriptor.ipv4_interface_address {
+        validate_ipv4_descriptor_address(
+            u16::from(LinkDescriptorType::Ipv4InterfaceAddress),
+            address,
+        )?;
+        tlvs.push((
+            u16::from(LinkDescriptorType::Ipv4InterfaceAddress),
+            address.octets().to_vec(),
+        ));
+    }
+    if let Some(address) = descriptor.ipv4_neighbor_address {
+        validate_ipv4_descriptor_address(
+            u16::from(LinkDescriptorType::Ipv4NeighborAddress),
+            address,
+        )?;
+        tlvs.push((
+            u16::from(LinkDescriptorType::Ipv4NeighborAddress),
+            address.octets().to_vec(),
+        ));
+    }
+    if let Some(address) = descriptor.ipv6_interface_address {
+        validate_ipv6_descriptor_address(
+            u16::from(LinkDescriptorType::Ipv6InterfaceAddress),
+            address,
+        )?;
+        tlvs.push((
+            u16::from(LinkDescriptorType::Ipv6InterfaceAddress),
+            address.octets().to_vec(),
+        ));
+    }
+    if let Some(address) = descriptor.ipv6_neighbor_address {
+        validate_ipv6_descriptor_address(
+            u16::from(LinkDescriptorType::Ipv6NeighborAddress),
+            address,
+        )?;
+        tlvs.push((
+            u16::from(LinkDescriptorType::Ipv6NeighborAddress),
+            address.octets().to_vec(),
+        ));
+    }
+    if let Some(mt_id) = descriptor.multi_topology_id {
+        validate_descriptor_mt_id(mt_id, protocol_id, "Link")?;
+        tlvs.push((
+            u16::from(LinkDescriptorType::MultiTopologyId),
+            mt_id.to_be_bytes().to_vec(),
+        ));
+    }
+    for tlv in &descriptor.unknown_tlvs {
+        validate_link_descriptor_raw_tlv(tlv, protocol_id)?;
+        tlvs.push((tlv.tlv_type, tlv.value.clone()));
+    }
+
+    ensure_singleton_descriptor_types(
+        &tlvs,
+        &[
+            u16::from(LinkDescriptorType::LinkLocalRemoteIdentifiers),
+            u16::from(LinkDescriptorType::MultiTopologyId),
+        ],
+        "BGP-LS Link Descriptor",
+    )?;
+
+    // RFC 9552 §5.2.2: if interface/neighbor addresses are present, the Link
+    // Local/Remote Identifiers TLV MUST NOT be included.
+    let has_identifiers = tlvs.iter().any(|(type_code, _)| {
+        *type_code == u16::from(LinkDescriptorType::LinkLocalRemoteIdentifiers)
+    });
+    let has_addresses = tlvs.iter().any(|(type_code, _)| {
+        (u16::from(LinkDescriptorType::Ipv4InterfaceAddress)
+            ..=u16::from(LinkDescriptorType::Ipv6NeighborAddress))
+            .contains(type_code)
+    });
+    if has_identifiers && has_addresses {
+        return Err(EncodingError::unencodable(
+            "BGP-LS Link Descriptor",
+            "Link Local/Remote Identifiers and interface/neighbor addresses MUST NOT be combined",
+        ));
+    }
+
+    sort_descriptor_tlvs(&mut tlvs);
+    Ok(tlvs)
+}
+
+fn validate_link_descriptor_raw_tlv(
+    tlv: &Tlv,
+    protocol_id: ProtocolId,
+) -> Result<(), EncodingError> {
+    match tlv.tlv_type {
+        t if t == u16::from(LinkDescriptorType::LinkLocalRemoteIdentifiers) => {
+            if tlv.value.len() != 8 {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS Link Descriptor",
+                    format!(
+                        "Link Local/Remote Identifiers length {} is not 8",
+                        tlv.value.len()
+                    ),
+                ));
+            }
+        }
+        t if t == u16::from(LinkDescriptorType::Ipv4InterfaceAddress)
+            || t == u16::from(LinkDescriptorType::Ipv4NeighborAddress) =>
+        {
+            if tlv.value.len() != 4 {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS Link Descriptor",
+                    format!("IPv4 address TLV {t} length {} is not 4", tlv.value.len()),
+                ));
+            }
+            let bytes = &tlv.value;
+            validate_ipv4_descriptor_address(
+                t,
+                Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]),
+            )?;
+        }
+        t if t == u16::from(LinkDescriptorType::Ipv6InterfaceAddress)
+            || t == u16::from(LinkDescriptorType::Ipv6NeighborAddress) =>
+        {
+            if tlv.value.len() != 16 {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS Link Descriptor",
+                    format!("IPv6 address TLV {t} length {} is not 16", tlv.value.len()),
+                ));
+            }
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&tlv.value);
+            validate_ipv6_descriptor_address(t, Ipv6Addr::from(bytes))?;
+        }
+        t if t == u16::from(LinkDescriptorType::MultiTopologyId) => {
+            if tlv.value.len() != 2 {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS Link Descriptor",
+                    format!("Multi-Topology ID length {} is not 2", tlv.value.len()),
+                ));
+            }
+            validate_descriptor_mt_id(
+                u16::from_be_bytes([tlv.value[0], tlv.value[1]]),
+                protocol_id,
+                "Link",
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_ipv4_descriptor_address(
+    type_code: u16,
+    address: Ipv4Addr,
+) -> Result<(), EncodingError> {
+    if address.is_link_local() {
+        return Err(EncodingError::unencodable(
+            "BGP-LS Link Descriptor",
+            format!(
+                "TLV {type_code} carries link-local address {address}; RFC 9552 §5.2.2 forbids it"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_ipv6_descriptor_address(
+    type_code: u16,
+    address: Ipv6Addr,
+) -> Result<(), EncodingError> {
+    if address.is_unicast_link_local() {
+        return Err(EncodingError::unencodable(
+            "BGP-LS Link Descriptor",
+            format!(
+                "TLV {type_code} carries link-local address {address}; RFC 9552 §5.2.2 forbids it"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn encode_prefix_descriptor_sequence(
+    descriptor: &PrefixDescriptor,
+    is_ipv6: bool,
+    protocol_id: ProtocolId,
+    bytes: &mut BytesMut,
+) -> Result<(), EncodingError> {
+    let tlvs = prefix_descriptor_tlvs(descriptor, is_ipv6, protocol_id)?;
+    let sequence = encode_tlv_sequence(&tlvs, "BGP-LS Prefix Descriptor TLV length")?;
+    bytes.extend_from_slice(&sequence);
+    Ok(())
+}
+
+/// Build and validate the Prefix Descriptor TLV set.
+///
+/// RFC 9552 §5.2.2.1 allows one MT-ID TLV with one MT-ID. The mandatory IP
+/// Reachability TLV is unique and always emitted from the typed field, so a
+/// raw TLV 265 is a duplicate.
+fn prefix_descriptor_tlvs(
+    descriptor: &PrefixDescriptor,
+    is_ipv6: bool,
+    protocol_id: ProtocolId,
+) -> Result<Vec<(u16, Vec<u8>)>, EncodingError> {
+    let Some(prefix) = &descriptor.ip_reachability_information else {
+        return Err(EncodingError::unencodable(
+            "BGP-LS Prefix NLRI",
+            "IP Reachability Information is mandatory",
+        ));
+    };
+
+    let mut tlvs: Vec<(u16, Vec<u8>)> = Vec::new();
+    if let Some(mt_id) = descriptor.multi_topology_id {
+        validate_descriptor_mt_id(mt_id, protocol_id, "Prefix")?;
+        tlvs.push((
+            u16::from(PrefixDescriptorType::MultiTopologyId),
+            mt_id.to_be_bytes().to_vec(),
+        ));
+    }
+    if let Some(route_type) = descriptor.ospf_route_type {
+        validate_ospf_route_type(route_type)?;
+        tlvs.push((
+            u16::from(PrefixDescriptorType::OspfRouteType),
+            vec![route_type],
+        ));
+    }
+    tlvs.push((
+        u16::from(PrefixDescriptorType::IpReachabilityInformation),
+        encode_ip_prefix(prefix, is_ipv6)?,
+    ));
+    for tlv in &descriptor.unknown_tlvs {
+        validate_prefix_descriptor_raw_tlv(tlv, is_ipv6, protocol_id)?;
+        tlvs.push((tlv.tlv_type, tlv.value.clone()));
+    }
+
+    ensure_singleton_descriptor_types(
+        &tlvs,
+        &[
+            u16::from(PrefixDescriptorType::MultiTopologyId),
+            u16::from(PrefixDescriptorType::OspfRouteType),
+            u16::from(PrefixDescriptorType::IpReachabilityInformation),
+        ],
+        "BGP-LS Prefix Descriptor",
+    )?;
+
+    sort_descriptor_tlvs(&mut tlvs);
+    Ok(tlvs)
+}
+
+fn validate_prefix_descriptor_raw_tlv(
+    tlv: &Tlv,
+    is_ipv6: bool,
+    protocol_id: ProtocolId,
+) -> Result<(), EncodingError> {
+    match tlv.tlv_type {
+        t if t == u16::from(PrefixDescriptorType::MultiTopologyId) => {
+            if tlv.value.len() != 2 {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS Prefix Descriptor",
+                    format!("Multi-Topology ID length {} is not 2", tlv.value.len()),
+                ));
+            }
+            validate_descriptor_mt_id(
+                u16::from_be_bytes([tlv.value[0], tlv.value[1]]),
+                protocol_id,
+                "Prefix",
+            )?;
+        }
+        t if t == u16::from(PrefixDescriptorType::OspfRouteType) => {
+            if tlv.value.len() != 1 {
+                return Err(EncodingError::unencodable(
+                    "BGP-LS Prefix Descriptor",
+                    format!("OSPF Route Type length {} is not 1", tlv.value.len()),
+                ));
+            }
+            validate_ospf_route_type(tlv.value[0])?;
+        }
+        t if t == u16::from(PrefixDescriptorType::IpReachabilityInformation) => {
+            parse_ip_prefix_from_bytes(&tlv.value, is_ipv6).map_err(|error| {
+                EncodingError::unencodable(
+                    "BGP-LS Prefix Descriptor",
+                    format!("raw IP Reachability Information is invalid: {error}"),
+                )
+            })?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_ospf_route_type(route_type: u8) -> Result<(), EncodingError> {
+    if is_valid_ospf_route_type(route_type) {
+        Ok(())
+    } else {
+        Err(EncodingError::unencodable(
+            "BGP-LS OSPF Route Type",
+            format!("route type {route_type} is not one of the RFC 9552 values 1-6"),
+        ))
+    }
+}
+
+/// RFC 9552 §5.2.3.1: the route type is one of Intra-Area (1) through
+/// NSSA 2 (6). Value 0 is an OSPFv2 Extended Prefix TLV sentinel, not a
+/// BGP-LS route type.
+fn is_valid_ospf_route_type(route_type: u8) -> bool {
+    (1..=6).contains(&route_type)
+}
+
+/// Reject a duplicate descriptor type across typed fields and raw TLVs.
+fn ensure_unique_descriptor_types(
+    tlvs: &[(u16, Vec<u8>)],
+    field: &'static str,
+) -> Result<(), EncodingError> {
+    for (index, (type_code, _)) in tlvs.iter().enumerate() {
+        if tlvs[..index]
+            .iter()
+            .any(|(earlier, _)| earlier == type_code)
+        {
+            return Err(EncodingError::unencodable(
+                field,
+                format!("duplicate descriptor TLV type {type_code}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reject duplicates of descriptor types the specification makes singleton.
+///
+/// Unknown Link/Prefix Descriptor types are deliberately not covered: RFC 9552
+/// does not say every unknown type is a singleton.
+fn ensure_singleton_descriptor_types(
+    tlvs: &[(u16, Vec<u8>)],
+    singleton_types: &[u16],
+    field: &'static str,
+) -> Result<(), EncodingError> {
+    for type_code in singleton_types {
+        if tlvs.iter().filter(|(t, _)| t == type_code).count() > 1 {
+            return Err(EncodingError::unencodable(
+                field,
+                format!("duplicate descriptor TLV type {type_code}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// RFC 9552 §5.1 canonical ordering: type, then length, then value.
+fn sort_descriptor_tlvs(tlvs: &mut [(u16, Vec<u8>)]) {
+    tlvs.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.len().cmp(&b.1.len()))
+            .then(a.1.cmp(&b.1))
+    });
+}
+
+fn encode_tlv_sequence(
+    tlvs: &[(u16, Vec<u8>)],
+    field: &'static str,
+) -> Result<BytesMut, EncodingError> {
+    let mut out = BytesMut::new();
+    for (type_code, value) in tlvs {
+        out.put_u16(*type_code);
+        put_u16_len_slice(&mut out, field, value)?;
+    }
+    Ok(out)
+}
+
+/// Validate a single MT-ID in a Link or Prefix Descriptor.
+///
+/// RFC 9552 §5.2.2.1: the upper four bits are reserved and MUST be zero when
+/// originated; OSPF further restricts values to 0-127.
+fn validate_descriptor_mt_id(
+    value: u16,
+    protocol_id: ProtocolId,
+    descriptor: &str,
+) -> Result<(), EncodingError> {
+    if value & 0xF000 != 0 {
+        return Err(EncodingError::unencodable(
+            "BGP-LS MT-ID Descriptor",
+            format!("{descriptor} Descriptor MT-ID {value:#06x} has non-zero reserved bits"),
+        ));
+    }
+    if matches!(protocol_id, ProtocolId::Ospfv2 | ProtocolId::Ospfv3) && value > 127 {
+        return Err(EncodingError::unencodable(
+            "BGP-LS MT-ID Descriptor",
+            format!("{descriptor} Descriptor OSPF MT-ID {value} exceeds 127"),
+        ));
+    }
+    Ok(())
+}
+
+fn encode_ip_prefix(prefix: &NetworkPrefix, is_ipv6: bool) -> Result<Vec<u8>, EncodingError> {
+    if prefix.path_id.is_some() {
+        return Err(EncodingError::unencodable(
+            "BGP-LS IP Reachability",
+            "BGP-LS NLRI has no ADD-PATH identifier field in this model",
+        ));
+    }
+    let (address, max_len, family_is_ipv6) = match &prefix.prefix {
+        ipnet::IpNet::V4(net) => (net.addr().octets().to_vec(), 32u8, false),
+        ipnet::IpNet::V6(net) => (net.addr().octets().to_vec(), 128u8, true),
+    };
+    if family_is_ipv6 != is_ipv6 {
+        return Err(EncodingError::unencodable(
+            "BGP-LS IP Reachability",
+            "prefix family does not match the NLRI type",
+        ));
+    }
+    let prefix_len = prefix.prefix.prefix_len();
+    if prefix_len > max_len {
+        return Err(EncodingError::unencodable(
+            "BGP-LS IP Reachability",
+            format!("prefix length {prefix_len} exceeds {max_len}"),
+        ));
+    }
+    let needed = prefix_len.div_ceil(8) as usize;
+    // RFC 9552 §5.2.3.2: the IP Prefix field is padded to an octet boundary
+    // and any trailing bits MUST be zero. Reject noncanonical typed input
+    // rather than emitting wire bytes that our own decoder raw-retains.
+    // Host bits beyond the serialized octets are not part of the field and
+    // therefore are not constrained here.
+    let rem = prefix_len % 8;
+    if rem != 0 {
+        let mask = (1u8 << (8 - rem)) - 1;
+        if address[needed - 1] & mask != 0 {
+            return Err(EncodingError::unencodable(
+                "BGP-LS IP Reachability",
+                format!("IP Reachability /{prefix_len} has non-zero trailing bits"),
+            ));
+        }
+    }
+    let mut value = Vec::with_capacity(1 + needed);
+    value.push(prefix_len);
+    value.extend_from_slice(&address[..needed]);
+    Ok(value)
 }
 
 /// Encode BGP Link-State attribute
@@ -473,9 +1518,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_node_descriptors() {
+    fn test_parse_node_descriptor_container() {
         let mut data = BytesMut::new();
-        // Length = 16 bytes (8 + 8) = 2 TLVs with headers and data
+        // Local Node Descriptors TLV (256), length = 16 (8 + 8).
+        data.put_u16(256);
         data.put_u16(16);
         // AS Number TLV (512)
         data.put_u16(512);
@@ -487,41 +1533,86 @@ mod tests {
         data.put_u32(0);
 
         let mut bytes = data.freeze();
-        let result = parse_node_descriptors(&mut bytes).unwrap();
+        let result =
+            parse_node_descriptor_container(&mut bytes, 256, "Local Node Descriptors").unwrap();
 
         assert_eq!(result.autonomous_system, Some(65001));
         assert_eq!(result.ospf_area_id, Some(0));
+        assert!(bytes.is_empty());
     }
 
     #[test]
-    fn test_parse_link_descriptors() {
+    fn test_parse_link_descriptor_sequence() {
         let mut data = BytesMut::new();
-        // Length = 12 bytes
-        data.put_u16(12);
-        // Link Local/Remote Identifiers TLV (258)
+        // Link Local/Remote Identifiers TLV (258), no outer container length.
         data.put_u16(258);
         data.put_u16(8);
         data.put_u32(1); // Local ID
         data.put_u32(2); // Remote ID
 
         let mut bytes = data.freeze();
-        let result = parse_link_descriptors(&mut bytes).unwrap();
+        let result = parse_link_descriptor_sequence(&mut bytes, ProtocolId::Ospfv2).unwrap();
 
         assert_eq!(result.link_local_remote_identifiers, Some((1, 2)));
+        assert!(bytes.is_empty());
     }
 
     #[test]
-    fn test_parse_ip_prefix_from_bytes() {
-        // Test IPv4 prefix 192.168.1.0/24
-        let data = vec![24, 192, 168, 1];
-        let result = parse_ip_prefix_from_bytes(&data).unwrap();
+    fn test_parse_link_descriptor_repeated_addresses() {
+        let mut data = BytesMut::new();
+        for address in [[10, 0, 0, 1], [10, 0, 0, 2]] {
+            data.put_u16(259);
+            data.put_u16(4);
+            data.put_slice(&address);
+        }
+        data.put_u16(260);
+        data.put_u16(4);
+        data.put_slice(&[10, 0, 0, 3]);
 
+        let mut bytes = data.freeze();
+        let result = parse_link_descriptor_sequence(&mut bytes, ProtocolId::Ospfv2).unwrap();
+
+        assert_eq!(
+            result.ipv4_interface_address,
+            Some(Ipv4Addr::new(10, 0, 0, 1)),
+            "the first instance populates the typed field"
+        );
+        assert_eq!(
+            result.unknown_tlvs,
+            vec![Tlv::new(259, vec![10, 0, 0, 2])],
+            "later instances stay lossless under their original type"
+        );
+        assert_eq!(
+            result.ipv4_neighbor_address,
+            Some(Ipv4Addr::new(10, 0, 0, 3))
+        );
+    }
+
+    #[test]
+    fn test_parse_ip_prefix_from_bytes_uses_nlri_family() {
+        // IPv4 /24
+        let data = vec![24, 192, 168, 1];
+        let result = parse_ip_prefix_from_bytes(&data, false).unwrap();
         match result.prefix {
             ipnet::IpNet::V4(net) => {
                 assert_eq!(net.addr(), std::net::Ipv4Addr::new(192, 168, 1, 0));
                 assert_eq!(net.prefix_len(), 24);
             }
             _ => panic!("Expected IPv4 prefix"),
+        }
+
+        // IPv6 /32: the prefix length alone would look like IPv4.
+        let data = vec![32, 0x20, 0x01, 0x0d, 0xb8];
+        let result = parse_ip_prefix_from_bytes(&data, true).unwrap();
+        match result.prefix {
+            ipnet::IpNet::V6(net) => {
+                assert_eq!(net.prefix_len(), 32);
+                assert_eq!(
+                    net.addr(),
+                    "2001:db8::".parse::<std::net::Ipv6Addr>().unwrap()
+                );
+            }
+            _ => panic!("Expected IPv6 prefix"),
         }
     }
 
@@ -538,10 +1629,20 @@ mod tests {
             Safi::LinkState,
             Some(NextHopAddress::Ipv6LinkLocal(link_local, global)),
             true,
+            false,
         )
         .unwrap();
 
         assert_eq!(nlri.next_hop_addr(), std::net::IpAddr::V6(global));
+        assert_eq!(
+            nlri.next_hop,
+            Some(NextHopAddress::Ipv6LinkLocal(link_local, global)),
+            "the complete pair must remain in the model"
+        );
+        assert_eq!(
+            nlri.next_hop.expect("next hop").link_local_addr(),
+            Some(link_local)
+        );
     }
 
     #[test]

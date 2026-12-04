@@ -16,6 +16,27 @@ All notable changes to this project will be documented in this file.
   parsed as far as it goes, but the length-mismatch warning compared the already clamped length and
   so stayed silent while an UPDATE lost its last prefixes. The element and route iterators share
   the check.
+* **BGP-LS NLRI wire format (RFC 9552)**: Node, Link, IPv4 Topology Prefix, and IPv6 Topology
+  Prefix NLRIs now parse and encode the mandatory Local/Remote Node Descriptors TLV containers
+  (types 256/257) and the Link/Prefix Descriptor TLV sequences. Previously the Local Node
+  Descriptor type was read as a length, so conforming NLRIs were rejected and the MP_REACH
+  attribute was retained raw; the encoder emitted zero-length NLRI placeholders. IPv4/IPv6 prefix
+  family now comes from the NLRI type, not the prefix length. A complete RFC 2545 IPv6 next hop is
+  preserved (both addresses, 32 octets) instead of being reduced to the global half, and repeated
+  interface/neighbor address descriptors (259-262) are retained and re-encoded. The encoder rejects
+  duplicate singleton descriptors, typed/raw TLV collisions, invalid MT-ID multiplicity,
+  protocol-invalid IGP Router-ID shapes, and IP Reachability prefixes whose trailing bits after the
+  prefix length are non-zero (RFC 9552 §5.2.3.2), matching the decoder, which raw-retains the MP
+  attribute. An empty MP_REACH is preserved for analysis and byte-exact round-trip; it is not a
+  route announcement (RFC 7606 §5.2). End-of-RIB remains an empty MP_UNREACH. Unsupported NLRI
+  types, SAFI 72, and ADD-PATH are retained raw rather than normalized into a misleading typed
+  object. On decode, nonconforming Link Descriptors that combine Link Local/Remote Identifiers with
+  addresses, carry link-local address descriptors, repeat or multi-value an MT-ID, use an OSPF
+  MT-ID above 127, or carry an OSPF route type outside 1-6 are raw-retained, as are duplicate
+  unknown Node Descriptor sub-TLV types; a missing or misshaped IGP Router-ID remains available in
+  the typed model for analysis but is rejected by the encoder. IS-IS reserved MT-ID R bits are
+  ignored on receipt and re-encoded as zero (RFC 9552 §5.2.2.1). A BGP-LS IPv6 next-hop pair now
+  serializes as `NextHopAddress::Ipv6LinkLocal`, like the other families.
 
 ### Documentation
 

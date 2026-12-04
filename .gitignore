@@ -28,6 +28,7 @@ docs/
 !tests/fixtures/ripe/**/*.gz
 !tests/fixtures/packetlife/**/*.md
 !tests/fixtures/rislive/**/*.md
+!tests/fixtures/bgp_ls/**/*.md
 
 # WASM build artifacts
 pkg/
