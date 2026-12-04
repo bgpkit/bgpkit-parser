@@ -19,7 +19,7 @@
 //! The guards are expected to pass against the pre-correction parser as well;
 //! they pin behavior that must not regress while the defect tests change.
 
-use bgpkit_parser::error::EncodingError;
+use bgpkit_parser::error::{BgpValidationWarning, EncodingError};
 use bgpkit_parser::models::*;
 use bgpkit_parser::parser::bgp::messages::parse_bgp_message;
 use bytes::Bytes;
@@ -47,10 +47,10 @@ fn attribute(flags: u8, code: u8, value: &[u8]) -> Vec<u8> {
     out
 }
 
-fn mp_reach(next_hop: &[u8], nlri: &[u8]) -> Vec<u8> {
+fn mp_reach_afi_safi(afi: Afi, safi: Safi, next_hop: &[u8], nlri: &[u8]) -> Vec<u8> {
     let mut value = Vec::new();
-    value.extend_from_slice(&(Afi::LinkState as u16).to_be_bytes());
-    value.push(Safi::LinkState as u8);
+    value.extend_from_slice(&(afi as u16).to_be_bytes());
+    value.push(safi as u8);
     value.push(next_hop.len() as u8);
     value.extend_from_slice(next_hop);
     value.push(0); // RFC 4760 reserved octet
@@ -59,14 +59,11 @@ fn mp_reach(next_hop: &[u8], nlri: &[u8]) -> Vec<u8> {
 }
 
 fn mp_reach_safi(safi: Safi, next_hop: &[u8], nlri: &[u8]) -> Vec<u8> {
-    let mut value = Vec::new();
-    value.extend_from_slice(&(Afi::LinkState as u16).to_be_bytes());
-    value.push(safi as u8);
-    value.push(next_hop.len() as u8);
-    value.extend_from_slice(next_hop);
-    value.push(0); // RFC 4760 reserved octet
-    value.extend_from_slice(nlri);
-    attribute(0x80, u8::from(AttrType::MP_REACHABLE_NLRI), &value)
+    mp_reach_afi_safi(Afi::LinkState, safi, next_hop, nlri)
+}
+
+fn mp_reach(next_hop: &[u8], nlri: &[u8]) -> Vec<u8> {
+    mp_reach_safi(Safi::LinkState, next_hop, nlri)
 }
 
 fn mp_unreach(nlri: &[u8]) -> Vec<u8> {
@@ -1935,17 +1932,6 @@ fn encoder_requires_igp_router_id_for_igp_protocols() {
     ] {
         expect_unencodable(encode_node_with(protocol, None), "BGP-LS Node Descriptor");
     }
-
-    // Protocol-IDs outside the RFC 9552 Router-ID requirement do not invent one.
-    for protocol in [
-        ProtocolId::Bgp,
-        ProtocolId::RsvpTe,
-        ProtocolId::SegmentRouting,
-    ] {
-        encode_node_with(protocol, None)
-            .encode(AsnLength::Bits32)
-            .unwrap_or_else(|error| panic!("{protocol:?} should encode: {error:?}"));
-    }
 }
 
 #[test]
@@ -1961,7 +1947,9 @@ fn encoder_accepts_specification_backed_igp_router_id_shapes() {
         (ProtocolId::Ospfv3, vec![0u8; 8]),
         (ProtocolId::Direct, vec![0u8; 4]),
         (ProtocolId::Direct, vec![0u8; 6]), // MAY be an IS-IS Router-ID
+        (ProtocolId::Direct, vec![0u8; 7]), // opaque 7-octet value with zero final byte
         (ProtocolId::Direct, vec![0u8; 8]), // MAY be an OSPF Router-ID
+        (ProtocolId::Direct, vec![0u8; 10]), // opaque non-empty value
         (ProtocolId::Direct, {
             let mut id = vec![0u8; 7];
             id[6] = 1;
@@ -1969,14 +1957,32 @@ fn encoder_accepts_specification_backed_igp_router_id_shapes() {
         }),
         (ProtocolId::Direct, vec![0u8; 16]),
         (ProtocolId::Static, vec![0u8; 4]),
+        (ProtocolId::Static, vec![0u8; 5]), // opaque non-empty value
+        (ProtocolId::Static, vec![0u8; 7]), // opaque 7-octet value with zero final byte
         (ProtocolId::Static, vec![0u8; 8]),
         (ProtocolId::Static, vec![0u8; 16]),
-        (ProtocolId::Bgp, vec![0u8; 5]), // no RFC 9552 shape
     ];
     for (protocol, router_id) in valid {
-        encode_node_with(protocol, Some(router_id))
+        let encoded_attr = encode_node_with(protocol, Some(router_id.clone()))
             .encode(AsnLength::Bits32)
             .unwrap_or_else(|error| panic!("{protocol:?} should encode: {error:?}"));
+        let wire = update(&encoded_attr);
+        let mut input = wire.clone();
+        let parsed = parse_bgp_message(&mut input, false, &AsnLength::Bits32).unwrap();
+        let BgpMessage::Update(parsed_update) = &parsed else {
+            panic!("expected UPDATE");
+        };
+        let decoded = &ls_nlris(reach_nlri(parsed_update))[0];
+        assert_eq!(decoded.protocol_id, protocol);
+        assert_eq!(
+            decoded.local_node_descriptors.igp_router_id.as_deref(),
+            Some(router_id.as_slice())
+        );
+        assert_eq!(
+            parsed.encode(AsnLength::Bits32).unwrap().as_ref(),
+            wire.as_ref(),
+            "{protocol:?} with {router_id:?} must round-trip byte-for-byte"
+        );
     }
 }
 
@@ -1990,14 +1996,25 @@ fn encoder_rejects_invalid_protocol_dependent_router_id_shapes() {
         (ProtocolId::IsisL1, zero_psn),
         (ProtocolId::Ospfv2, vec![0u8; 6]),
         (ProtocolId::Ospfv3, vec![0u8; 16]),
-        (ProtocolId::Direct, vec![0u8; 5]),
-        (ProtocolId::Direct, vec![0u8; 7]), // zero PSN
-        (ProtocolId::Static, vec![0u8; 15]),
     ];
     for (protocol, router_id) in invalid {
         expect_unencodable(
             encode_node_with(protocol, Some(router_id)),
             "BGP-LS Node Descriptor",
+        );
+    }
+
+    // Direct and Static accept an opaque TLV 515, but not an absent value.
+    for protocol in [ProtocolId::Direct, ProtocolId::Static] {
+        let error = encode_node_with(protocol, Some(Vec::new()))
+            .encode(AsnLength::Bits32)
+            .expect_err("an empty Router-ID must be rejected");
+        assert_eq!(
+            error,
+            EncodingError::Unencodable {
+                field: "BGP-LS Node Descriptor",
+                reason: format!("{protocol:?} IGP Router-ID must not be empty"),
+            }
         );
     }
 }
@@ -2571,5 +2588,469 @@ fn decoder_preserves_nonconforming_router_id_but_encoder_refuses_it() {
     assert!(
         matches!(error, EncodingError::Unencodable { field, .. } if field == "BGP-LS Node Descriptor"),
         "{error:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Follow-up #383: RFC 9552 Table 2 Protocol-ID scope (Protocol-IDs 1-6)
+// ---------------------------------------------------------------------------
+
+fn assert_mp_reach_raw_exact(attr_wire: &[u8], case_name: &str) -> BgpUpdateMessage {
+    assert_eq!(
+        attr_wire[0] & 0x10,
+        0,
+        "{case_name}: helper expects one-octet attribute length"
+    );
+    let expected_value = &attr_wire[3..];
+    let wire = update(attr_wire);
+    let mut input = wire.clone();
+    let parsed = parse_bgp_message(&mut input, false, &AsnLength::Bits32).expect("UPDATE parses");
+    let BgpMessage::Update(parsed_update) = parsed else {
+        panic!("{case_name}: expected UPDATE");
+    };
+    assert_mp_raw(&parsed_update, AttrType::MP_REACHABLE_NLRI);
+    let attr = parsed_update
+        .attributes
+        .get_attr(AttrType::MP_REACHABLE_NLRI)
+        .unwrap_or_else(|| panic!("{case_name}: MP_REACHABLE_NLRI present"));
+    let AttributeValue::Raw(raw) = &attr.value else {
+        panic!("{case_name}: expected Raw, got {:?}", attr.value);
+    };
+    assert_eq!(
+        raw.bytes.as_ref(),
+        expected_value,
+        "{case_name}: raw attribute bytes must match input attribute value"
+    );
+    assert_eq!(
+        BgpMessage::Update(parsed_update.clone())
+            .encode(AsnLength::Bits32)
+            .unwrap()
+            .as_ref(),
+        wire.as_ref(),
+        "{case_name}: raw-retained MP_REACH must re-encode unchanged"
+    );
+    parsed_update
+}
+
+fn mp_reach_warning_reason(update: &BgpUpdateMessage) -> &str {
+    update
+        .attributes
+        .validation_warnings()
+        .iter()
+        .find_map(|warning| match warning {
+            BgpValidationWarning::OptionalAttributeError {
+                attr_type: AttrType::MP_REACHABLE_NLRI,
+                reason,
+            } => Some(reason.as_str()),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected OptionalAttributeError for MP_REACHABLE_NLRI, got {:?}",
+                update.attributes.validation_warnings()
+            )
+        })
+}
+
+#[test]
+fn non_table_2_protocol_ids_are_raw_retained_on_decode() {
+    for protocol_raw in [7u8, 8, 9] {
+        let mut link = bytes(GOBGP_LINK).to_vec();
+        link[4] = protocol_raw;
+        let parsed_update = assert_mp_reach_raw_exact(
+            &mp_reach(&[10, 0, 0, 1], &link),
+            &format!("Link NLRI with Protocol-ID {protocol_raw}"),
+        );
+        let reason = mp_reach_warning_reason(&parsed_update);
+        assert!(
+            reason.contains(&format!("Protocol-ID {protocol_raw}")),
+            "expected Protocol-ID {protocol_raw} rejection, got {reason:?}"
+        );
+    }
+
+    // Well-formed RFC 9086 §5.2 BGP-EPE PeerAdj Link NLRI: AS (512) + BGP
+    // Router-ID (516) at both local and remote endpoints, Link Local/Remote
+    // Identifiers (258), and link-local IPv6 session addresses (261/262).
+    let mut epe_local = tlv(512, &65000u32.to_be_bytes());
+    epe_local.extend_from_slice(&tlv(516, &[192, 0, 2, 1]));
+    let mut epe_remote = tlv(512, &65001u32.to_be_bytes());
+    epe_remote.extend_from_slice(&tlv(516, &[192, 0, 2, 2]));
+    let local_session_v6 = "fe80::1".parse::<Ipv6Addr>().unwrap();
+    let peer_session_v6 = "fe80::2".parse::<Ipv6Addr>().unwrap();
+    let mut epe_descriptors = tlv(258, &[0, 0, 0, 1, 0, 0, 0, 2]);
+    epe_descriptors.extend_from_slice(&tlv(261, &local_session_v6.octets()));
+    epe_descriptors.extend_from_slice(&tlv(262, &peer_session_v6.octets()));
+    let mut epe_link = link_wire(&epe_local, &epe_remote, &epe_descriptors);
+    epe_link[4] = ProtocolId::Bgp as u8;
+
+    let parsed_epe = assert_mp_reach_raw_exact(
+        &mp_reach(&[10, 0, 0, 1], &epe_link),
+        "BGP-EPE PeerAdj Link NLRI",
+    );
+    let reason = mp_reach_warning_reason(&parsed_epe);
+    assert!(
+        reason.contains("Protocol-ID 7"),
+        "retention reason must name Protocol-ID 7, got {reason:?}"
+    );
+    assert!(
+        !reason.contains("link-local"),
+        "PeerAdj must be retained at the Protocol-ID gate, not under RFC 9552 link-local rules: {reason:?}"
+    );
+}
+
+#[test]
+fn encoder_rejects_non_table_2_protocol_ids() {
+    let cases = [
+        (ProtocolId::Reserved, "Reserved is not a valid Protocol-ID"),
+        (
+            ProtocolId::Bgp,
+            "Bgp is not encoded by the base NLRI encoder",
+        ),
+        (
+            ProtocolId::RsvpTe,
+            "RsvpTe is not encoded by the base NLRI encoder",
+        ),
+        (
+            ProtocolId::SegmentRouting,
+            "SegmentRouting is not encoded by the base NLRI encoder",
+        ),
+    ];
+    for (protocol_id, expected_reason) in cases {
+        let mut link = link_model();
+        link.protocol_id = protocol_id;
+        let nlri = Nlri::new_link_state_reachable(
+            Some("10.0.0.1".parse().unwrap()),
+            Safi::LinkState,
+            vec![link],
+        );
+        let error = encode_error(AttributeValue::MpReachNlri(nlri));
+        assert_eq!(
+            error,
+            EncodingError::Unencodable {
+                field: "BGP-LS Protocol-ID",
+                reason: expected_reason.to_string(),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("encoding error: BGP-LS Protocol-ID cannot be encoded: {expected_reason}")
+        );
+    }
+}
+
+#[test]
+fn table_2_identifier_and_address_combination_is_raw_retained() {
+    let local = ospf_node_descriptors(65000, 1, &[10, 0, 0, 1]);
+    let remote = ospf_node_descriptors(65001, 2, &[10, 0, 0, 2]);
+
+    // 258 + non-link-local 259 for Protocol-ID 3 (OSPFv2) and Protocol-ID 6 (OSPFv3).
+    let mut combined = tlv(258, &[0, 0, 0, 1, 0, 0, 0, 2]);
+    combined.extend_from_slice(&tlv(259, &[10, 0, 0, 1]));
+    for protocol_id in [ProtocolId::Ospfv2, ProtocolId::Ospfv3] {
+        let mut wire = link_wire(&local, &remote, &combined);
+        wire[4] = protocol_id as u8;
+        let parsed = assert_mp_reach_raw_exact(
+            &mp_reach(&[10, 0, 0, 1], &wire),
+            &format!("258 + 259 for {protocol_id:?}"),
+        );
+        assert!(
+            mp_reach_warning_reason(&parsed).contains("Link Local/Remote Identifiers"),
+            "expected 258 + address prohibition for {protocol_id:?}"
+        );
+    }
+}
+
+#[test]
+fn table_2_link_local_address_descriptors_are_raw_retained() {
+    let local = ospf_node_descriptors(65000, 1, &[10, 0, 0, 1]);
+    let remote = ospf_node_descriptors(65001, 2, &[10, 0, 0, 2]);
+
+    // fe80::1 in TLV 261 with no TLV 258, and 169.254.0.1 in TLV 260 with no TLV 258.
+    let link_local_v6 = "fe80::1".parse::<Ipv6Addr>().unwrap();
+    let wire_261 = link_wire(&local, &remote, &tlv(261, &link_local_v6.octets()));
+    let parsed_261 =
+        assert_mp_reach_raw_exact(&mp_reach(&[10, 0, 0, 1], &wire_261), "fe80::1 in 261");
+    assert!(
+        mp_reach_warning_reason(&parsed_261).contains("is link-local"),
+        "expected link-local prohibition for TLV 261"
+    );
+
+    let wire_260 = link_wire(&local, &remote, &tlv(260, &[169, 254, 0, 1]));
+    let parsed_260 =
+        assert_mp_reach_raw_exact(&mp_reach(&[10, 0, 0, 1], &wire_260), "169.254.0.1 in 260");
+    assert!(
+        mp_reach_warning_reason(&parsed_260).contains("is link-local"),
+        "expected link-local prohibition for TLV 260"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Follow-up #384: Malformed-descriptor and framing guards
+// ---------------------------------------------------------------------------
+
+#[test]
+fn malformed_bgp_ls_descriptors_and_framing_are_raw_retained() {
+    let local = ospf_node_descriptors(65000, 1, &[10, 0, 0, 1]);
+    let remote = ospf_node_descriptors(65001, 2, &[10, 0, 0, 2]);
+    let valid_subtlv = tlv(512, &65000u32.to_be_bytes());
+
+    let container_256_overrun = {
+        let mut payload = vec![3]; // OSPFv2
+        payload.extend_from_slice(&0u64.to_be_bytes());
+        payload.extend_from_slice(&256u16.to_be_bytes());
+        payload.extend_from_slice(&20u16.to_be_bytes()); // claims 20, only 8 follow
+        payload.extend_from_slice(&valid_subtlv);
+        mp_reach(&[10, 0, 0, 1], &nlri(1, &payload))
+    };
+
+    let node_subtlv_overrun = {
+        let mut bad_subtlv = Vec::new();
+        bad_subtlv.extend_from_slice(&515u16.to_be_bytes());
+        bad_subtlv.extend_from_slice(&8u16.to_be_bytes()); // claims 8, only 4 follow
+        bad_subtlv.extend_from_slice(&[10, 0, 0, 1]);
+        mp_reach(
+            &[10, 0, 0, 1],
+            &nlri(1, &node_payload_with_local_descriptors(&bad_subtlv)),
+        )
+    };
+
+    let trailing_tlv_after_node_local = {
+        let mut payload = node_payload_with_local_descriptors(&local);
+        payload.extend_from_slice(&tlv(999, &[1, 2]));
+        mp_reach(&[10, 0, 0, 1], &nlri(1, &payload))
+    };
+
+    let proto_0 = {
+        let mut wire = bytes(GOBGP_NODE).to_vec();
+        wire[4] = 0;
+        mp_reach(&[10, 0, 0, 1], &wire)
+    };
+    let proto_10 = {
+        let mut wire = bytes(GOBGP_NODE).to_vec();
+        wire[4] = 10;
+        mp_reach(&[10, 0, 0, 1], &wire)
+    };
+
+    // Valid Link-State Node NLRI whose octets also frame cleanly as classic
+    // IPv4 prefixes if AFI 1 / SAFI 71 or 72 ever falls through to
+    // `parse_nlri_list`.
+    let ls_shaped_nlri = nlri(
+        1,
+        &node_payload_with_local_descriptors(&tlv(515, &[10, 0, 0, 0])),
+    );
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("256 container length past NLRI body", container_256_overrun),
+        (
+            "Node sub-TLV length past 256 container",
+            node_subtlv_overrun,
+        ),
+        (
+            "Node sub-TLV 512 with length 2",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &nlri(
+                    1,
+                    &node_payload_with_local_descriptors(&tlv(512, &[0x00, 0x01])),
+                ),
+            ),
+        ),
+        (
+            "Node sub-TLV 513 with length 2",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &nlri(
+                    1,
+                    &node_payload_with_local_descriptors(&tlv(513, &[0x00, 0x01])),
+                ),
+            ),
+        ),
+        (
+            "Node sub-TLV 514 with length 2",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &nlri(
+                    1,
+                    &node_payload_with_local_descriptors(&tlv(514, &[0x00, 0x01])),
+                ),
+            ),
+        ),
+        (
+            "Link identifiers 258 with length 4",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &link_wire(&local, &remote, &tlv(258, &[0, 0, 0, 1])),
+            ),
+        ),
+        (
+            "IPv4 neighbor address 260 with length 3",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &link_wire(&local, &remote, &tlv(260, &[10, 0, 0])),
+            ),
+        ),
+        (
+            "IPv6 interface address 261 with length 4",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &link_wire(&local, &remote, &tlv(261, &[0x20, 0x01, 0x0d, 0xb8])),
+            ),
+        ),
+        (
+            "IPv6 neighbor address 262 with length 4",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &link_wire(&local, &remote, &tlv(262, &[0x20, 0x01, 0x0d, 0xb8])),
+            ),
+        ),
+        (
+            "Link Descriptor TLV length overrun",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &link_wire(&local, &remote, &[0x01, 0x03, 0x00, 0x08, 10, 0, 0, 1]),
+            ),
+        ),
+        (
+            "Prefix Descriptor TLV length overrun",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &prefix_wire(3, &local, &[0x01, 0x09, 0x00, 0x08, 24, 192, 0, 2]),
+            ),
+        ),
+        (
+            "Link MT-ID 263 with length 1",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &link_wire(&local, &remote, &tlv(263, &[0x01])),
+            ),
+        ),
+        (
+            "Prefix MT-ID 263 with length 1",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &prefix_wire(
+                    3,
+                    &local,
+                    &[tlv(263, &[0x01]), tlv(265, &[24, 192, 0, 2])].concat(),
+                ),
+            ),
+        ),
+        (
+            "OSPF route type 264 with length 0",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &prefix_wire(
+                    3,
+                    &local,
+                    &[tlv(264, &[]), tlv(265, &[24, 192, 0, 2])].concat(),
+                ),
+            ),
+        ),
+        (
+            "IP Reachability 265 with length 0",
+            mp_reach(&[10, 0, 0, 1], &prefix_wire(3, &local, &tlv(265, &[]))),
+        ),
+        (
+            "Prefix length 33 on NLRI type 3",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &prefix_wire(3, &local, &tlv(265, &[33, 192, 0, 2, 0, 0])),
+            ),
+        ),
+        (
+            "Prefix length 129 on NLRI type 4",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &prefix_wire(
+                    4,
+                    &local,
+                    &tlv(
+                        265,
+                        &[
+                            129, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        ],
+                    ),
+                ),
+            ),
+        ),
+        (
+            "IPv4 /25 with first host bit set",
+            mp_reach(
+                &[10, 0, 0, 1],
+                &prefix_wire(3, &local, &tlv(265, &[25, 192, 0, 2, 0x40])),
+            ),
+        ),
+        ("Protocol-ID 0", proto_0),
+        ("Protocol-ID 10", proto_10),
+        (
+            "24-octet VPN next hop in MP_REACH",
+            mp_reach(&[0u8; 24], &bytes(GOBGP_NODE)),
+        ),
+        (
+            "TLV after Node local descriptors outside 256 container",
+            trailing_tlv_after_node_local,
+        ),
+        (
+            "AFI 1 / SAFI 71 carrying Link-State-shaped NLRI",
+            mp_reach_afi_safi(Afi::Ipv4, Safi::LinkState, &[10, 0, 0, 1], &ls_shaped_nlri),
+        ),
+        (
+            "AFI 1 / SAFI 72 carrying Link-State-shaped NLRI",
+            mp_reach_afi_safi(
+                Afi::Ipv4,
+                Safi::LinkStateVpn,
+                &[10, 0, 0, 1],
+                &ls_shaped_nlri,
+            ),
+        ),
+    ];
+
+    for (name, attr_wire) in &cases {
+        assert_mp_reach_raw_exact(attr_wire, name);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Follow-up #385: Direct/Static Router-ID tolerance and MT-ID error classes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn direct_node_nlri_with_ten_octet_router_id_round_trips_exactly() {
+    let router_id = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let mut local = tlv(512, &65000u32.to_be_bytes());
+    local.extend_from_slice(&tlv(515, &router_id));
+
+    let mut payload = vec![ProtocolId::Direct as u8];
+    payload.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
+    payload.extend_from_slice(&tlv(256, &local));
+    let wire = update(&mp_reach(&[10, 0, 0, 1], &nlri(1, &payload)));
+
+    let mut input = wire.clone();
+    let parsed = parse_bgp_message(&mut input, false, &AsnLength::Bits32).unwrap();
+    let BgpMessage::Update(parsed_update) = &parsed else {
+        panic!("expected UPDATE");
+    };
+    let decoded = &ls_nlris(reach_nlri(parsed_update))[0];
+    assert_eq!(decoded.protocol_id, ProtocolId::Direct);
+    assert_eq!(
+        decoded.local_node_descriptors.igp_router_id.as_deref(),
+        Some(&router_id[..])
+    );
+    assert_eq!(
+        parsed.encode(AsnLength::Bits32).unwrap().as_ref(),
+        wire.as_ref(),
+        "a Direct Node NLRI with a 10-octet TLV 515 must decode and re-encode byte-exactly"
+    );
+}
+
+#[test]
+fn direct_link_nlri_with_reserved_mt_id_bits_is_raw_retained() {
+    let local = ospf_node_descriptors(65000, 1, &[10, 0, 0, 1]);
+    let remote = ospf_node_descriptors(65001, 2, &[10, 0, 0, 2]);
+    let mut wire = link_wire(&local, &remote, &tlv(263, &0x1001u16.to_be_bytes()));
+    wire[4] = ProtocolId::Direct as u8;
+    assert_mp_reach_raw_exact(
+        &mp_reach(&[10, 0, 0, 1], &wire),
+        "Direct Link NLRI with MT-ID 0x1001",
     );
 }
