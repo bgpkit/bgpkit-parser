@@ -30,11 +30,14 @@ All notable changes to this project will be documented in this file.
   attribute. An empty MP_REACH is preserved for analysis and byte-exact round-trip; it is not a
   route announcement (RFC 7606 §5.2). End-of-RIB remains an empty MP_UNREACH. Unsupported NLRI
   types, SAFI 72, and ADD-PATH are retained raw rather than normalized into a misleading typed
-  object. On decode, nonconforming Link Descriptors that combine Link Local/Remote Identifiers with
-  addresses, carry link-local address descriptors, repeat or multi-value an MT-ID, use an OSPF
-  MT-ID above 127, or carry an OSPF route type outside 1-6 are raw-retained, as are duplicate
-  unknown Node Descriptor sub-TLV types; a missing or misshaped IGP Router-ID remains available in
-  the typed model for analysis but is rejected by the encoder. IS-IS reserved MT-ID R bits are
+  object, and Protocol-IDs outside 1-6, including BGP-EPE (RFC 9086), RSVP-TE, and SR Policy
+  (RFC 9857), preserve the entire received MP attribute byte-for-byte but cannot be encoded from a
+  typed NLRI. For Table 2 protocols, on decode nonconforming Link Descriptors that combine Link
+  Local/Remote Identifiers with addresses, carry link-local address descriptors, repeat or
+  multi-value an MT-ID, use an OSPF MT-ID above 127, or carry an OSPF route type outside 1-6 are
+  raw-retained, as are duplicate unknown Node Descriptor sub-TLV types; a missing or misshaped IGP
+  Router-ID remains available in the typed model for analysis but is rejected by the encoder
+  (Direct and Static accept any nonempty TLV 515). IS-IS reserved MT-ID R bits are
   ignored on receipt and re-encoded as zero (RFC 9552 §5.2.2.1). A BGP-LS IPv6 next-hop pair now
   serializes as `NextHopAddress::Ipv6LinkLocal`, like the other families.
 
