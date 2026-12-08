@@ -244,11 +244,26 @@ pub fn parse_ris_live_message_iter(msg_str: &str) -> Result<RisLiveElemIter, Par
     // RFC 4271 section 4.3: a prefix carried in both WITHDRAWN ROUTES and NLRI of one UPDATE is
     // announced, not withdrawn. The raw path applies this through `drop_reannounced_withdrawals`;
     // this projection builds its elems from the two arrays itself, so it applies the same rule
-    // through the same function rather than a second copy of it. Matching is on the network only:
-    // the JSON carries no path id, and it merges the classic and multiprotocol prefixes into the
-    // same two arrays, so one pass covers both address families. An update that only announces or
-    // only withdraws, which is nearly all of them, allocates nothing here.
-    if !withdrawn.is_empty() && !announced.is_empty() {
+    // through the same function rather than a second copy of it.
+    //
+    // Only what the rule is written for qualifies. Classic NLRI and WITHDRAWN ROUTES carry an IPv4
+    // prefix with an IPv4 next hop; an IPv6 prefix, or an IPv4 prefix with an IPv6 next hop, exists
+    // only in MP_REACH_NLRI / MP_UNREACH_NLRI, which every wire path leaves to the open decision in
+    // #380, so applying the rule to those here would make this projection disagree with
+    // `parse_ris_live_message_raw`. The JSON carries no path id, so the match is on the network.
+    let classic_announced = announced
+        .iter()
+        .filter(|(prefix, next_hop)| matches!(prefix, IpNet::V4(_)) && next_hop.is_ipv4())
+        .map(|(prefix, _)| NetworkPrefix {
+            prefix: *prefix,
+            path_id: None,
+        })
+        .collect::<Vec<_>>();
+    if !classic_announced.is_empty()
+        && withdrawn
+            .iter()
+            .any(|prefix| matches!(prefix, IpNet::V4(_)))
+    {
         let mut keyed_withdrawn = withdrawn
             .iter()
             .map(|prefix| NetworkPrefix {
@@ -256,14 +271,9 @@ pub fn parse_ris_live_message_iter(msg_str: &str) -> Result<RisLiveElemIter, Par
                 path_id: None,
             })
             .collect::<Vec<_>>();
-        let announced_prefixes = announced
-            .iter()
-            .map(|(prefix, _)| NetworkPrefix {
-                prefix: *prefix,
-                path_id: None,
-            })
-            .collect::<Vec<_>>();
-        drop_reannounced_withdrawals(&mut keyed_withdrawn, &announced_prefixes);
+        // An IPv6 withdrawal cannot match an IPv4 key, so it survives in place and the order of
+        // the remaining withdrawals is the message's own.
+        drop_reannounced_withdrawals(&mut keyed_withdrawn, &classic_announced);
         withdrawn = keyed_withdrawn
             .into_iter()
             .map(|prefix| prefix.prefix)
@@ -486,19 +496,28 @@ mod tests {
         attributes.add_attr(AttributeValue::AsPath(AsPath::from_sequence([64496, 64500])).into());
         attributes.add_attr(AttributeValue::NextHop("192.0.2.254".parse().unwrap()).into());
         let update = BgpUpdateMessage {
-            withdrawn_prefixes: vec!["203.0.113.0/24".parse().unwrap()],
+            withdrawn_prefixes: vec![
+                "203.0.113.0/24".parse().unwrap(),
+                "192.0.2.0/24".parse().unwrap(),
+                "10.0.0.0/20".parse().unwrap(),
+            ],
             attributes,
             announced_prefixes: vec![
                 "198.51.100.0/24".parse().unwrap(),
                 "203.0.113.0/24".parse().unwrap(),
+                "10.0.0.0/20".parse().unwrap(),
             ],
         };
         let wire = BgpMessage::Update(update)
             .encode(AsnLength::Bits32)
             .unwrap();
         let hex: String = wire.iter().map(|byte| format!("{byte:02X}")).collect();
+        // The withdrawal of 10.0.0.0/20 carries an address form the announcement does not, so only
+        // a comparison on the network drops it. 192.0.2.0/24 is withdrawn without being announced
+        // and must survive. The reannounced prefixes span two announcement groups, because
+        // inspecting only the first group leaves the second one's withdrawal in place.
         let msg_str = format!(
-            r#"{{"type":"ris_message","data":{{"timestamp":1740561857.910,"peer":"192.0.2.1","peer_asn":"64496","id":"x-1","host":"rrc00","type":"UPDATE","path":[64496,64500],"origin":"igp","announcements":[{{"next_hop":"192.0.2.254","prefixes":["198.51.100.0/24","203.0.113.0/24"]}}],"withdrawals":["203.0.113.0/24"],"raw":"{hex}"}}}}"#
+            r#"{{"type":"ris_message","data":{{"timestamp":1740561857.910,"peer":"192.0.2.1","peer_asn":"64496","id":"x-1","host":"rrc00","type":"UPDATE","path":[64496,64500],"origin":"igp","announcements":[{{"next_hop":"192.0.2.254","prefixes":["198.51.100.0/24"]}},{{"next_hop":"192.0.2.253","prefixes":["203.0.113.0/24","10.0.0.0/20"]}}],"withdrawals":["203.0.113.0/24","192.0.2.0/24","10.0.15.0/20"],"raw":"{hex}"}}}}"#
         );
 
         let summarize = |elems: Vec<BgpElem>| {
@@ -521,11 +540,46 @@ mod tests {
         assert_eq!(
             json_elems,
             vec![
+                ("10.0.0.0/20".to_string(), true),
+                ("192.0.2.0/24".to_string(), false),
                 ("198.51.100.0/24".to_string(), true),
-                ("203.0.113.0/24".to_string(), true)
+                ("203.0.113.0/24".to_string(), true),
             ]
         );
         assert_eq!(json_elems, raw_elems, "JSON and raw projection disagree");
+    }
+
+    #[test]
+    fn test_multiprotocol_reannouncement_keeps_both_elems() {
+        // A prefix carried only in MP_REACH_NLRI / MP_UNREACH_NLRI keeps its withdrawal: every
+        // wire path applies the same-prefix rule to the classic fields alone, and what to do for
+        // the multiprotocol ones is the open decision in #380. Applying it here would make this
+        // projection disagree with `parse_ris_live_message_raw`, and an IPv4 prefix whose next hop
+        // is IPv6 is a multiprotocol route for the same reason.
+        for (prefix, next_hop, peer) in [
+            ("2001:db8:100::/48", "2001:db8::2", "2001:db8::1"),
+            ("198.51.100.0/24", "2001:db8::2", "2001:db8::1"),
+        ] {
+            let msg_str = format!(
+                r#"{{"type":"ris_message","data":{{"timestamp":1740561857.910,"peer":"{peer}","peer_asn":"64496","id":"x-2","host":"rrc00","type":"UPDATE","path":[64496,64500],"origin":"igp","announcements":[{{"next_hop":"{next_hop}","prefixes":["{prefix}"]}}],"withdrawals":["{prefix}"]}}}}"#
+            );
+            let mut summary: Vec<(String, bool)> = parse_ris_live_message(&msg_str)
+                .unwrap()
+                .into_iter()
+                .map(|elem| {
+                    (
+                        elem.prefix.to_string(),
+                        elem.elem_type == ElemType::ANNOUNCE,
+                    )
+                })
+                .collect();
+            summary.sort();
+            assert_eq!(
+                summary,
+                vec![(prefix.to_string(), false), (prefix.to_string(), true),],
+                "{prefix} with next hop {next_hop} must stay withdrawn"
+            );
+        }
     }
 
     #[test]

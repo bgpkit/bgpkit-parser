@@ -393,9 +393,8 @@ pub(crate) fn next_record_elems_impl<R: Read>(
                     let state = &mut parser.elem_view_state;
                     let body = &state.body_buf[..body_len];
                     let filled = fill_update_entries(body, subtype, &mut state.update_entries);
-                    // Cleared before the record can be served, so a walk that abandons this record
-                    // cannot leave the previous record's truncation to be reported again.
-                    state.update_truncated = None;
+                    // Every record this walk serves overwrites the field before it is read, and the
+                    // read takes it, so a value cannot describe a later record.
                     filled.map(|filled| {
                         let offset =
                             filled.attrs.as_ptr() as usize - state.body_buf.as_ptr() as usize;

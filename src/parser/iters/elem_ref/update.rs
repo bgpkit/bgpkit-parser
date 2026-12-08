@@ -114,8 +114,9 @@ pub(super) fn update_record_elems<'a>(
         return None;
     }
     // The record is served, so the loss is reported here: the fallback path parses the record
-    // itself and reports its own mismatch, and a record that fails this check logs nothing.
-    if let Some((declared, available)) = state.update_truncated {
+    // itself and reports its own mismatch, and a record that fails this check logs nothing. Taking
+    // the value keeps it from outliving the record it describes.
+    if let Some((declared, available)) = state.update_truncated.take() {
         crate::parser::bgp::messages::warn_on_body_length_mismatch(declared, available);
     }
     Some(RecordElems::update(
