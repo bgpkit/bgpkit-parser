@@ -113,6 +113,11 @@ pub(super) fn update_record_elems<'a>(
     if offset + len > body_len {
         return None;
     }
+    // The record is served, so the loss is reported here: the fallback path parses the record
+    // itself and reports its own mismatch, and a record that fails this check logs nothing.
+    if let Some((declared, available)) = state.update_truncated {
+        crate::parser::bgp::messages::warn_on_body_length_mismatch(declared, available);
+    }
     Some(RecordElems::update(
         header, entries, attrs, peer_ip, peer_asn, timestamp, next_hop,
     ))
@@ -134,11 +139,25 @@ fn warn_on_truncated_attribute(attrs: &[u8]) {
     }
 }
 
+/// What the walk found for one `BGP4MP` update.
+pub(crate) struct FilledUpdate<'a> {
+    /// The attribute block, as a slice of the record body.
+    pub(super) attrs: &'a [u8],
+    /// The next hop every element of this update shares.
+    pub(super) next_hop: Option<IpAddr>,
+    /// Declared and present body lengths when the BGP header overstates what the record holds.
+    ///
+    /// The walk reports the pair instead of logging it: a record this walk cannot finish falls
+    /// back to the owned parser, which reports the same mismatch itself, so logging here would
+    /// report one truncated message twice. The caller logs it once the record is served.
+    pub(super) truncated_message: Option<(usize, usize)>,
+}
+
 pub(crate) fn fill_update_entries<'a>(
     body: &'a [u8],
     subtype: u16,
     out: &mut Vec<UpdateEntry>,
-) -> Option<(&'a [u8], Option<IpAddr>)> {
+) -> Option<FilledUpdate<'a>> {
     out.clear();
     let add_path = match Bgp4MpType::try_from(subtype).ok()? {
         Bgp4MpType::MessageAs4 | Bgp4MpType::MessageAs4Local => false,
@@ -166,8 +185,12 @@ pub(crate) fn fill_update_entries<'a>(
         return None;
     }
     // The owned parser clamps a declared length that runs past the body instead of rejecting the
-    // record, so the same octets are read here.
-    rest = rest.get(19..message_len.min(rest.len()))?;
+    // record, so the same octets are read here. The clamp loses the trailing NLRI, so it is kept
+    // and reported by whoever serves the record.
+    let available = rest.len() - 19;
+    let declared = message_len - 19;
+    let truncated_message = (declared != available).then_some((declared, available));
+    rest = rest.get(19..19 + declared.min(available))?;
     if rest.len() < 2 {
         return None;
     }
@@ -266,7 +289,11 @@ pub(crate) fn fill_update_entries<'a>(
     if let Some(nlri) = unreach {
         push_nlri_entries(nlri, add_path, ElemType::WITHDRAW, out);
     }
-    Some((attrs, next_hop))
+    Some(FilledUpdate {
+        attrs,
+        next_hop,
+        truncated_message,
+    })
 }
 
 /// Append the prefixes one decoded `MP_REACH_NLRI` / `MP_UNREACH_NLRI` carries.

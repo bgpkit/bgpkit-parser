@@ -150,4 +150,20 @@ fn length_mismatch_is_logged_against_the_declared_length() {
         .count();
     assert_eq!(routes, 1);
     assert_eq!(take_mismatches().len(), 1, "route iterator");
+
+    // The borrowed element view frames the message itself instead of going through
+    // `bgp_body_length`, so it clamps the same declared length. It used to do that in silence and
+    // return the prefixes it could reach, which is the loss this warning exists to make visible.
+    let mut view = BgpkitParser::from_reader(Cursor::new(truncated_record()));
+    let mut view_prefixes: Vec<String> = Vec::new();
+    while let Some(record) = view.next_record_elems() {
+        view_prefixes.extend(record.iter().map(|elem| elem.prefix().to_string()));
+    }
+    assert_eq!(view_prefixes, vec!["203.0.113.0/24".to_string()]);
+    assert_eq!(take_mismatches().len(), 1, "record element view");
+
+    // `count_elems` runs the same walk, so it reports the same record the same way.
+    let counted = BgpkitParser::from_reader(Cursor::new(truncated_record())).count_elems();
+    assert_eq!(counted, Some(1));
+    assert_eq!(take_mismatches().len(), 1, "count_elems");
 }

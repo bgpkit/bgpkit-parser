@@ -80,6 +80,9 @@ pub(crate) struct ElemViewState {
     pub(crate) update_attrs: (usize, usize),
     /// The next hop that update's elements share, decoded by the same walk.
     pub(crate) update_next_hop: Option<IpAddr>,
+    /// Declared and present body lengths when that update's BGP header overstates the record, so
+    /// the served batch can report the truncation once.
+    pub(crate) update_truncated: Option<(usize, usize)>,
     /// Elements belonging to records this view does not serve, counted by the owned path so a
     /// caller that only counts gets the same total as `into_elem_iter`.
     pub(crate) unserved_elems: usize,
@@ -389,11 +392,16 @@ pub(crate) fn next_record_elems_impl<R: Read>(
                 let walked = if as4 && would_yield {
                     let state = &mut parser.elem_view_state;
                     let body = &state.body_buf[..body_len];
-                    let outcome = fill_update_entries(body, subtype, &mut state.update_entries);
-                    outcome.map(|(attrs, next_hop)| {
-                        let offset = attrs.as_ptr() as usize - state.body_buf.as_ptr() as usize;
-                        state.update_attrs = (offset, attrs.len());
-                        state.update_next_hop = next_hop;
+                    let filled = fill_update_entries(body, subtype, &mut state.update_entries);
+                    // Cleared before the record can be served, so a walk that abandons this record
+                    // cannot leave the previous record's truncation to be reported again.
+                    state.update_truncated = None;
+                    filled.map(|filled| {
+                        let offset =
+                            filled.attrs.as_ptr() as usize - state.body_buf.as_ptr() as usize;
+                        state.update_attrs = (offset, filled.attrs.len());
+                        state.update_next_hop = filled.next_hop;
+                        state.update_truncated = filled.truncated_message;
                     })
                 } else {
                     None
