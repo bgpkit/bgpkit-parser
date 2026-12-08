@@ -854,8 +854,13 @@ impl From<&BgpElem> for Attributes {
             value.next_hop,
         )));
 
-        if let Some(v) = value.next_hop {
-            values.push(AttributeValue::NextHop(v));
+        // NEXT_HOP is a 4-octet IPv4 address (RFC 4271 section 4.3). An IPv6
+        // next hop, including the RFC 5549 IPv4-over-IPv6 case, travels in
+        // MP_REACH_NLRI only: writing it here produces a 16-octet NEXT_HOP
+        // that a reader must reject under RFC 7606 and may reinterpret as a
+        // truncated IPv4 address.
+        if let Some(IpAddr::V4(v4)) = value.next_hop {
+            values.push(AttributeValue::NextHop(IpAddr::V4(v4)));
         }
 
         if let Some(v) = value.as_path.as_ref() {

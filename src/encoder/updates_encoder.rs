@@ -121,4 +121,51 @@ mod tests {
             let _parsed = parse_mrt_record(&mut cursor).unwrap();
         }
     }
+
+    #[test]
+    fn test_encoded_v6_update_keeps_v6_next_hop() {
+        use crate::models::{AsPath, Origin};
+        use crate::BgpkitParser;
+
+        let next_hop: IpAddr = "2001:db8::2".parse().unwrap();
+        let mut elem = BgpElem {
+            peer_ip: IpAddr::V6("2001:db8::1".parse().unwrap()),
+            peer_asn: Asn::from(65000),
+            next_hop: Some(next_hop),
+            as_path: Some(AsPath::from_sequence([65000u32, 65001])),
+            origin: Some(Origin::IGP),
+            ..Default::default()
+        };
+        elem.prefix = NetworkPrefix::from_str("2001:db8:1::/48").unwrap();
+
+        let mut encoder = MrtUpdatesEncoder::new();
+        encoder.process_elem(&elem);
+        let bytes = encoder.export_bytes().unwrap();
+
+        // NEXT_HOP is a 4-octet IPv4 address. An IPv6 next hop belongs only in
+        // MP_REACH_NLRI, so the encoded UPDATE must not carry a NEXT_HOP
+        // attribute at all.
+        let mut cursor = Cursor::new(bytes.clone());
+        let record = parse_mrt_record(&mut cursor).unwrap();
+        let update = match record.message {
+            MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(m)) => match m.bgp_message {
+                BgpMessage::Update(u) => u,
+                _ => panic!("expected an UPDATE"),
+            },
+            _ => panic!("expected a BGP4MP message"),
+        };
+        assert!(
+            !update
+                .attributes
+                .has_attr(crate::models::AttrType::NEXT_HOP),
+            "a v6 next hop must not be encoded as a NEXT_HOP attribute"
+        );
+
+        // Reading the file back must return the next hop that went in.
+        let elems: Vec<BgpElem> = BgpkitParser::from_reader(Cursor::new(bytes))
+            .into_elem_iter()
+            .collect();
+        assert_eq!(elems.len(), 1);
+        assert_eq!(elems[0].next_hop, Some(next_hop));
+    }
 }
