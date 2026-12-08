@@ -160,12 +160,26 @@ fn length_mismatch_is_logged_against_the_declared_length() {
         view_prefixes.extend(record.iter().map(|elem| elem.prefix().to_string()));
     }
     assert_eq!(view_prefixes, vec!["203.0.113.0/24".to_string()]);
-    assert_eq!(take_mismatches().len(), 1, "record element view");
+    assert_eq!(
+        take_mismatches(),
+        vec![format!(
+            "BGP message length {declared_body} does not match the actual length {} (parsing BGP message)",
+            declared_body - 4
+        )],
+        "record element view reports the same numbers as the owned path"
+    );
 
     // `count_elems` runs the same walk, so it reports the same record the same way.
     let counted = BgpkitParser::from_reader(Cursor::new(truncated_record())).count_elems();
     assert_eq!(counted, Some(1));
-    assert_eq!(take_mismatches().len(), 1, "count_elems");
+    assert_eq!(
+        take_mismatches(),
+        vec![format!(
+            "BGP message length {declared_body} does not match the actual length {} (parsing BGP message)",
+            declared_body - 4
+        )],
+        "count_elems reports the same numbers"
+    );
 
     // The declared length can also fall short of the octets present. Both directions are the same
     // loss on this path: the walk keeps the pair and `bgp_body_length` reports either.

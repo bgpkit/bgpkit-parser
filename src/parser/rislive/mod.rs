@@ -251,19 +251,26 @@ pub fn parse_ris_live_message_iter(msg_str: &str) -> Result<RisLiveElemIter, Par
     // only in MP_REACH_NLRI / MP_UNREACH_NLRI, which every wire path leaves to the open decision in
     // #380, so applying the rule to those here would make this projection disagree with
     // `parse_ris_live_message_raw`. The JSON carries no path id, so the match is on the network.
-    let classic_announced = announced
+    let is_classic =
+        |prefix: &IpNet, next_hop: &IpAddr| matches!(prefix, IpNet::V4(_)) && next_hop.is_ipv4();
+    let has_classic_announcement = announced
         .iter()
-        .filter(|(prefix, next_hop)| matches!(prefix, IpNet::V4(_)) && next_hop.is_ipv4())
-        .map(|(prefix, _)| NetworkPrefix {
-            prefix: *prefix,
-            path_id: None,
-        })
-        .collect::<Vec<_>>();
-    if !classic_announced.is_empty()
+        .any(|(prefix, next_hop)| is_classic(prefix, next_hop));
+    if has_classic_announcement
         && withdrawn
             .iter()
             .any(|prefix| matches!(prefix, IpNet::V4(_)))
     {
+        // Collected only here: an update that announces without withdrawing, or with no classic
+        // entry, is nearly all of them and must not allocate.
+        let classic_announced = announced
+            .iter()
+            .filter(|(prefix, next_hop)| is_classic(prefix, next_hop))
+            .map(|(prefix, _)| NetworkPrefix {
+                prefix: *prefix,
+                path_id: None,
+            })
+            .collect::<Vec<_>>();
         let mut keyed_withdrawn = withdrawn
             .iter()
             .map(|prefix| NetworkPrefix {
@@ -580,6 +587,29 @@ mod tests {
                 "{prefix} with next hop {next_hop} must stay withdrawn"
             );
         }
+    }
+
+    #[test]
+    fn test_mixed_family_update_keeps_the_ipv6_withdrawal() {
+        // The classic pass must leave a withdrawal it cannot match in place, and keep the surviving
+        // withdrawals in the message's own order. Only 203.0.113.0/24 is reannounced, so the IPv6
+        // entry and 198.51.100.0/24 survive, first one first. The IPv6 prefix is announced with an
+        // IPv4 next hop on purpose: a prefix family, not the next hop, decides whether an entry
+        // counts as classic, and this frame carries an IPv4 withdrawal so the pass actually runs.
+        let msg_str = r#"{"type":"ris_message","data":{"timestamp":1740561857.910,"peer":"192.0.2.1","peer_asn":"64496","id":"x-3","host":"rrc00","type":"UPDATE","path":[64496,64500],"origin":"igp","announcements":[{"next_hop":"192.0.2.254","prefixes":["203.0.113.0/24"]},{"next_hop":"192.0.2.253","prefixes":["2001:db8:100::/48"]}],"withdrawals":["2001:db8:100::/48","203.0.113.0/24","198.51.100.0/24"]}}"#;
+        let withdrawn: Vec<String> = parse_ris_live_message(msg_str)
+            .unwrap()
+            .into_iter()
+            .filter(|elem| elem.elem_type == ElemType::WITHDRAW)
+            .map(|elem| elem.prefix.to_string())
+            .collect();
+        assert_eq!(
+            withdrawn,
+            vec![
+                "2001:db8:100::/48".to_string(),
+                "198.51.100.0/24".to_string()
+            ]
+        );
     }
 
     #[test]
