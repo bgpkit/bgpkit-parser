@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+* **MRT element encoding**: an element whose next hop is IPv6 no longer emits a NEXT_HOP attribute.
+  NEXT_HOP is a 4-octet IPv4 address (RFC 4271 §4.3), so the encoder was writing a 16-octet
+  attribute that a conforming reader must treat as malformed (RFC 7606 §7.3); bgpkit-parser then read
+  the first four octets back as an IPv4 address, so 2001:418:0:5000::106 round-tripped as
+  32.1.4.24. IPv6 next hops remain in MP_REACH_NLRI, which the encoder already writes, and IPv4
+  next hops are unchanged.
 * **Element output change**: a prefix an UPDATE lists in both WITHDRAWN ROUTES and NLRI now yields
   only its announcement. RFC 4271 §4.3 has a receiver treat such a message as though the withdrawn
   list did not contain the prefix; the element, route and borrowed-element paths emitted the
