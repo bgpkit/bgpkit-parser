@@ -21,6 +21,10 @@ All notable changes to this project will be documented in this file.
   in silence while `into_elem_iter` warned, and an UPDATE cut short in its trailing NLRI lost
   prefixes with no trace. The warning is emitted once, when the record is served, so a record that
   falls back to the owned parser is not reported twice.
+* The RIS Live JSON projection now applies the same RFC 4271 §4.3 rule as the wire path: a prefix
+  listed in both `announcements` and `withdrawals` of one message yields only its announcement,
+  matching `parse_ris_live_message_raw`. The match is on the network, since the JSON carries no
+  path identifier.
 * **BGP-LS NLRI wire format (RFC 9552)**: Node, Link, IPv4 Topology Prefix, and IPv6 Topology
   Prefix NLRIs now parse and encode the mandatory Local/Remote Node Descriptors TLV containers
   (types 256/257) and the Link/Prefix Descriptor TLV sequences. Previously the Local Node

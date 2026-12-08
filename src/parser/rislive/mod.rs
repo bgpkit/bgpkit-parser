@@ -44,6 +44,7 @@ pub use crate::parser::rislive::messages::{
     parse_ris_live_message_raw_full, RisLiveMeta, RisLiveRawFull,
 };
 use crate::parser::rislive::messages::{RisLiveMessage, RisMessageEnum};
+use crate::parser::utils::drop_reannounced_withdrawals;
 
 use crate::models::*;
 use ipnet::IpNet;
@@ -234,11 +235,40 @@ pub fn parse_ris_live_message_iter(msg_str: &str) -> Result<RisLiveElemIter, Par
             announced.push((parse_prefix(prefix.as_str())?, next_hop));
         }
     }
-    let withdrawn = withdrawals
+    let mut withdrawn = withdrawals
         .unwrap_or_default()
         .iter()
         .map(|prefix| parse_prefix(prefix.as_str()))
         .collect::<Result<Vec<_>, _>>()?;
+
+    // RFC 4271 section 4.3: a prefix carried in both WITHDRAWN ROUTES and NLRI of one UPDATE is
+    // announced, not withdrawn. The raw path applies this through `drop_reannounced_withdrawals`;
+    // this projection builds its elems from the two arrays itself, so it applies the same rule
+    // through the same function rather than a second copy of it. Matching is on the network only:
+    // the JSON carries no path id, and it merges the classic and multiprotocol prefixes into the
+    // same two arrays, so one pass covers both address families. An update that only announces or
+    // only withdraws, which is nearly all of them, allocates nothing here.
+    if !withdrawn.is_empty() && !announced.is_empty() {
+        let mut keyed_withdrawn = withdrawn
+            .iter()
+            .map(|prefix| NetworkPrefix {
+                prefix: *prefix,
+                path_id: None,
+            })
+            .collect::<Vec<_>>();
+        let announced_prefixes = announced
+            .iter()
+            .map(|(prefix, _)| NetworkPrefix {
+                prefix: *prefix,
+                path_id: None,
+            })
+            .collect::<Vec<_>>();
+        drop_reannounced_withdrawals(&mut keyed_withdrawn, &announced_prefixes);
+        withdrawn = keyed_withdrawn
+            .into_iter()
+            .map(|prefix| prefix.prefix)
+            .collect();
+    }
 
     let origin_asns = path
         .as_ref()
@@ -442,6 +472,60 @@ mod tests {
         let elems = parse_ris_live_message(msg_str).unwrap();
         assert_eq!(elems.len(), 1);
         assert_eq!(elems[0].elem_type, ElemType::WITHDRAW);
+    }
+
+    #[test]
+    fn test_reannounced_prefix_is_not_withdrawn() {
+        // RFC 4271 section 4.3: a prefix carried in both the NLRI and WITHDRAWN ROUTES of one
+        // UPDATE is announced, not withdrawn. The raw projection drops the withdrawal through
+        // `Elementor::record_to_elems`; the JSON projection builds its elems from the two arrays
+        // itself, so it has to apply the same rule. The JSON carries no path id, so the match is
+        // on the network.
+        let mut attributes = Attributes::default();
+        attributes.add_attr(AttributeValue::Origin(Origin::IGP).into());
+        attributes.add_attr(AttributeValue::AsPath(AsPath::from_sequence([64496, 64500])).into());
+        attributes.add_attr(AttributeValue::NextHop("192.0.2.254".parse().unwrap()).into());
+        let update = BgpUpdateMessage {
+            withdrawn_prefixes: vec!["203.0.113.0/24".parse().unwrap()],
+            attributes,
+            announced_prefixes: vec![
+                "198.51.100.0/24".parse().unwrap(),
+                "203.0.113.0/24".parse().unwrap(),
+            ],
+        };
+        let wire = BgpMessage::Update(update)
+            .encode(AsnLength::Bits32)
+            .unwrap();
+        let hex: String = wire.iter().map(|byte| format!("{byte:02X}")).collect();
+        let msg_str = format!(
+            r#"{{"type":"ris_message","data":{{"timestamp":1740561857.910,"peer":"192.0.2.1","peer_asn":"64496","id":"x-1","host":"rrc00","type":"UPDATE","path":[64496,64500],"origin":"igp","announcements":[{{"next_hop":"192.0.2.254","prefixes":["198.51.100.0/24","203.0.113.0/24"]}}],"withdrawals":["203.0.113.0/24"],"raw":"{hex}"}}}}"#
+        );
+
+        let summarize = |elems: Vec<BgpElem>| {
+            let mut summary: Vec<(String, bool)> = elems
+                .into_iter()
+                .map(|elem| {
+                    (
+                        elem.prefix.to_string(),
+                        elem.elem_type == ElemType::ANNOUNCE,
+                    )
+                })
+                .collect();
+            summary.sort();
+            summary
+        };
+
+        let json_elems = summarize(parse_ris_live_message(&msg_str).unwrap());
+        let raw_elems = summarize(parse_ris_live_message_raw(&msg_str).unwrap());
+
+        assert_eq!(
+            json_elems,
+            vec![
+                ("198.51.100.0/24".to_string(), true),
+                ("203.0.113.0/24".to_string(), true)
+            ]
+        );
+        assert_eq!(json_elems, raw_elems, "JSON and raw projection disagree");
     }
 
     #[test]
