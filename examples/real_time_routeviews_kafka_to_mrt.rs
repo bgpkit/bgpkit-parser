@@ -1,99 +1,169 @@
-//! This example shows how to consume BGP messages from RouteViews AMSIX peer at AS34968 and archive
-//! the received BGP messages to a MRT file.
-pub use bgpkit_parser::parse_bmp_msg;
-use bgpkit_parser::parse_openbmp_header;
-use bytes::Bytes;
-use kafka::consumer::{Consumer, FetchOffset, GroupOffsetStorage};
-use kafka::error::Error as KafkaError;
+//! Consume the RouteViews AMSIX AS34968 topic from the Kafka brokers and archive the received BGP
+//! messages into an MRT file.
+//!
+//! The RouteViews brokers run Kafka 4.x, which dropped the old client protocol API versions
+//! ([KIP-896]). The `kafka` crate is unmaintained and still sends `ListOffsets` v0 and `Fetch` v0,
+//! so the broker closes the connection instead of replying. `rskafka` negotiates API versions with
+//! an `ApiVersions` request first and consumes with `Fetch` v4, which Kafka 4.x still accepts.
+//!
+//! `rskafka` has no consumer groups, so this example does not commit offsets: every run starts at
+//! the earliest record still retained by the topic. The partitions are polled in turn because the
+//! single output file is written from one place.
+//!
+//! [KIP-896]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-896%3A+Remove+old+client+protocol+API+versions+in+Kafka+4.0
+
 use std::io::Write;
-use std::process::exit;
-use std::thread::sleep;
-use std::time::Duration;
-use tracing::{error, info};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use bgpkit_parser::models::MrtRecord;
+use bgpkit_parser::{parse_bmp_msg, parse_openbmp_header};
+use bytes::Bytes;
+use log::{error, info};
+use rskafka::client::error::{Error as ClientError, ProtocolError};
+use rskafka::client::partition::{OffsetAt, PartitionClient, UnknownTopicHandling};
+use rskafka::client::ClientBuilder;
+use rskafka::record::Record;
+
+const BROKER: &str = "stream.routeviews.org:9092";
+const TOPIC: &str = "routeviews.amsix.34968.bmp_raw";
 const MRT_OUTPUT_FILE: &str = "bgpkit_routeviews_archive_example.mrt.bz2";
+/// Upper bound of a single fetch, and how long the broker may hold an empty fetch open.
+const MAX_FETCH_BYTES: i32 = 10_000_000;
+const FETCH_MAX_WAIT_MS: i32 = 500;
 
-fn consume_and_archive(
-    group: String,
-    topic: String,
-    brokers: Vec<String>,
-) -> Result<(), KafkaError> {
-    let mut con = Consumer::from_hosts(brokers)
-        .with_topic(topic)
-        .with_group(group)
-        .with_fetch_max_bytes_per_partition(100_000)
-        .with_retry_max_bytes_limit(1_000_000)
-        .with_fallback_offset(FetchOffset::Earliest)
-        .with_offset_storage(Some(GroupOffsetStorage::Kafka))
-        .create()?;
+/// Set by the Ctrl+C handler; the archiving loop checks it between batches.
+static STOP: AtomicBool = AtomicBool::new(false);
 
-    let mut archive_writer = oneio::get_writer(MRT_OUTPUT_FILE).unwrap();
-    info!(
-        "Start archiving BGP messages from RouteViews AMSIX peer at AS34968 to {}",
-        MRT_OUTPUT_FILE
-    );
-    let mut records_count = 0;
-
-    loop {
-        let mss = con.poll()?;
-        if mss.is_empty() {
-            info!("No messages available right now, wait for 5 seconds.");
-            sleep(Duration::from_secs(5));
-            continue;
-        }
-
-        for ms in mss.iter() {
-            for m in ms.messages() {
-                let mut bytes = Bytes::from(m.value.to_vec());
-                let _header = parse_openbmp_header(&mut bytes).unwrap();
-                let bmp_msg = parse_bmp_msg(&mut bytes);
-                match bmp_msg {
-                    Ok(msg) => {
-                        let mrt_record = match bgpkit_parser::models::MrtRecord::try_from(&msg) {
-                            Ok(r) => r,
-                            Err(msg) => {
-                                dbg!(msg);
-                                continue;
-                            }
-                        };
-
-                        let bytes = mrt_record.encode().unwrap();
-                        archive_writer.write_all(&bytes).unwrap();
-                        archive_writer.flush().unwrap();
-                        records_count += 1;
-                        if records_count % 1000 == 0 {
-                            info!("Archived {} records", records_count);
-                        }
-                    }
-                    Err(_e) => {
-                        let hex = hex::encode(bytes);
-                        error!("cannot parse BMP: {}", hex);
-                        break;
-                    }
-                }
-            }
-            let _ = con.consume_messageset(ms);
-        }
-        con.commit_consumed()?;
-    }
-}
-
-pub fn main() {
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
-    ctrlc::set_handler(move || {
-        info!("received Ctrl+C!");
-        info!(
-            "BGP messages from RouteViews AMSIX peer at AS34968 archived to {}",
-            MRT_OUTPUT_FILE
-        );
-        info!("bgpkit-parser {}", MRT_OUTPUT_FILE);
-        exit(0);
-    })
-    .expect("Error setting Ctrl-C handler");
+    ctrlc::set_handler(|| {
+        info!("received Ctrl+C, finishing the current batch");
+        STOP.store(true, Ordering::Relaxed);
+    })?;
+    let archived = AtomicUsize::new(0);
 
-    let broker = "stream.routeviews.org:9092".to_owned();
-    let topic = "routeviews.amsix.34968.bmp_raw".to_owned();
-    let group = "bgpkit-parser-example".to_owned();
+    let client = ClientBuilder::new(vec![BROKER.to_owned()])
+        .client_id("bgpkit-parser-example")
+        .build()
+        .await?;
 
-    consume_and_archive(group, topic, vec![broker]).unwrap();
+    // One cursor per partition, each starting at the earliest record the topic still retains.
+    let mut partitions: Vec<(PartitionClient, i64)> = Vec::new();
+    for topic in client.list_topics().await? {
+        if topic.name != TOPIC {
+            continue;
+        }
+        for partition in topic.partitions.iter().copied() {
+            let partition_client = client
+                .partition_client(&topic.name, partition, UnknownTopicHandling::Retry)
+                .await?;
+            let next_offset = partition_client.get_offset(OffsetAt::Earliest).await?;
+            partitions.push((partition_client, next_offset));
+        }
+    }
+    if partitions.is_empty() {
+        anyhow::bail!("topic {TOPIC} not found on {BROKER}");
+    }
+    info!(
+        "archiving {} partition(s) of {TOPIC} to {MRT_OUTPUT_FILE}",
+        partitions.len()
+    );
+
+    // The bz2 encoder is used directly instead of `oneio::get_writer`: oneio's writer wraps
+    // reqwest's blocking client, whose runtime cannot be dropped once it is inside an async task.
+    let file = std::fs::File::create(MRT_OUTPUT_FILE)?;
+    let mut writer = bzip2::write::BzEncoder::new(file, bzip2::Compression::best());
+    'archiving: loop {
+        for (partition_client, next_offset) in partitions.iter_mut() {
+            if STOP.load(Ordering::Relaxed) {
+                break 'archiving;
+            }
+            let records = match partition_client
+                .fetch_records(*next_offset, 1..MAX_FETCH_BYTES, FETCH_MAX_WAIT_MS)
+                .await
+            {
+                Ok((records, _high_watermark)) => records,
+                Err(err) if is_offset_out_of_range(&err) => {
+                    // The topic's retention policy pruned the offset we were waiting on. Rewind to
+                    // the earliest record that still exists instead of failing the partition.
+                    *next_offset = partition_client.get_offset(OffsetAt::Earliest).await?;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+
+            for fetched in records {
+                *next_offset = fetched.offset + 1;
+                let Some(mrt_bytes) = encode_mrt_record(fetched.record) else {
+                    continue;
+                };
+                writer.write_all(&mrt_bytes)?;
+                let count = archived.fetch_add(1, Ordering::Relaxed) + 1;
+                if count.is_multiple_of(1000) {
+                    info!("archived {count} records");
+                }
+            }
+            writer.flush()?;
+        }
+    }
+
+    // Finish the bz2 stream so the archive stays readable after the interrupt.
+    writer.finish()?;
+    info!(
+        "archived {} BGP messages to {MRT_OUTPUT_FILE}",
+        archived.load(Ordering::Relaxed)
+    );
+    Ok(())
+}
+
+fn is_offset_out_of_range(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::ServerError {
+            protocol_error: ProtocolError::OffsetOutOfRange,
+            ..
+        }
+    )
+}
+
+/// Parse one OpenBMP message and re-encode it as an MRT record.
+fn encode_mrt_record(record: Record) -> Option<Bytes> {
+    let mut bytes = Bytes::from(record.value?);
+
+    let _header = match parse_openbmp_header(&mut bytes) {
+        Ok(header) => header,
+        Err(err) => {
+            error!("failed to parse OpenBMP header: {err}");
+            return None;
+        }
+    };
+
+    let msg = match parse_bmp_msg(&mut bytes) {
+        Ok(msg) => msg,
+        Err(err) => {
+            error!(
+                "cannot parse BMP: {err}; remaining bytes: {}",
+                hex::encode(&bytes)
+            );
+            return None;
+        }
+    };
+
+    let mrt_record = match MrtRecord::try_from(&msg) {
+        Ok(record) => record,
+        Err(msg) => {
+            error!("cannot convert BMP message to an MRT record: {msg:?}");
+            return None;
+        }
+    };
+
+    match mrt_record.encode() {
+        Ok(bytes) => Some(bytes),
+        Err(err) => {
+            error!("cannot encode MRT record: {err}");
+            None
+        }
+    }
 }

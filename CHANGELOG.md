@@ -41,6 +41,16 @@ All notable changes to this project will be documented in this file.
   ignored on receipt and re-encoded as zero (RFC 9552 §5.2.2.1). A BGP-LS IPv6 next-hop pair now
   serializes as `NextHopAddress::Ipv6LinkLocal`, like the other families.
 
+### Changed
+
+* The two RouteViews Kafka examples now use `rskafka` instead of the unmaintained `kafka` crate,
+  which cannot talk to the Kafka 4.x brokers behind `stream.routeviews.org:9092`: KIP-896 removed
+  the `ListOffsets` v0 and `Fetch` v0 requests it sends, so the broker closes the connection and the
+  example panicked on `Consumer::create()`. `rskafka` negotiates API versions and consumes with
+  `Fetch` v4. Neither example keeps a consumer group any more, so `real_time_routeviews_kafka_openbmp`
+  follows the latest offset and `real_time_routeviews_kafka_to_mrt` archives from the earliest
+  retained record of each partition, without committing offsets.
+
 ### Documentation
 
 * A prefix decoded from the wire keeps the bits set after its prefix length (RFC 4271 §4.3 calls
