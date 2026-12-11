@@ -2,7 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## v0.25.1 - 2026-12-10
+
+A patch release. Every change below fixes decoding, encoding, or reporting behaviour; no public
+item is removed. BGP-LS NLRIs a conforming peer sends now parse instead of being held raw, and an
+element-to-attribute round trip no longer emits a NEXT_HOP a conforming reader must reject.
 
 ### Fixed
 
@@ -72,8 +76,9 @@ beta sections below list every individual fix; this section is the headline set.
 
 * **New record-framing core**: records are framed once and the element iterator serves them from a
   borrowed view, so a filtered scan no longer decodes the attributes of a record it cannot match.
-  Measured on a full rrc00 RIB (55,786,629 elements): a full-table count drops from 39.8 s to 2.3 s,
-  an origin-filtered scan from 55.4 s to 1.8 s, and a single-prefix query from 57.4 s to 1.0 s.
+  Measured on a full rrc00 RIB (55,786,629 elements) with the input uncompressed and in page cache,
+  single core: against the 0.24.0 release a full-table count drops from 39.8 s to 2.3 s, an
+  origin-filtered scan from 55.4 s to 1.8 s, and a single-prefix query from 57.4 s to 1.0 s.
 * **`RouteMonitoring` (BMP) gains `tlvs`**: BMP version 4 puts the UPDATE inside a TLV, so the TLV list
   is part of the parsed message (empty for version 3). Struct literals need the new field;
   `serde(default)` keeps payloads serialized before it deserializable.
