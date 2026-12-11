@@ -150,4 +150,82 @@ fn length_mismatch_is_logged_against_the_declared_length() {
         .count();
     assert_eq!(routes, 1);
     assert_eq!(take_mismatches().len(), 1, "route iterator");
+
+    // The borrowed element view frames the message itself instead of going through
+    // `bgp_body_length`, so it clamps the same declared length. It used to do that in silence and
+    // return the prefixes it could reach, which is the loss this warning exists to make visible.
+    let mut view = BgpkitParser::from_reader(Cursor::new(truncated_record()));
+    let mut view_prefixes: Vec<String> = Vec::new();
+    while let Some(record) = view.next_record_elems() {
+        view_prefixes.extend(record.iter().map(|elem| elem.prefix().to_string()));
+    }
+    assert_eq!(view_prefixes, vec!["203.0.113.0/24".to_string()]);
+    assert_eq!(
+        take_mismatches(),
+        vec![format!(
+            "BGP message length {declared_body} does not match the actual length {} (parsing BGP message)",
+            declared_body - 4
+        )],
+        "record element view reports the same numbers as the owned path"
+    );
+
+    // `count_elems` runs the same walk, so it reports the same record the same way.
+    let counted = BgpkitParser::from_reader(Cursor::new(truncated_record())).count_elems();
+    assert_eq!(counted, Some(1));
+    assert_eq!(
+        take_mismatches(),
+        vec![format!(
+            "BGP message length {declared_body} does not match the actual length {} (parsing BGP message)",
+            declared_body - 4
+        )],
+        "count_elems reports the same numbers"
+    );
+
+    // The declared length can also fall short of the octets present. Both directions are the same
+    // loss on this path: the walk keeps the pair and `bgp_body_length` reports either.
+    let mut trailing = bgp4mp_record(update()).encode().unwrap().to_vec();
+    trailing.extend_from_slice(&[0, 0]);
+    let body_len = (trailing.len() - 12) as u32;
+    trailing[8..12].copy_from_slice(&body_len.to_be_bytes());
+    let mut trailing_view = BgpkitParser::from_reader(Cursor::new(trailing));
+    let mut trailing_prefixes = 0usize;
+    while let Some(record) = trailing_view.next_record_elems() {
+        trailing_prefixes += record.len();
+    }
+    assert_eq!(trailing_prefixes, 2);
+    assert_eq!(take_mismatches().len(), 1, "trailing octets in the view");
+
+    // A record the walk cannot finish is not served at all, so the report has to come from the
+    // owned parser it falls back to. Logging inside the walk would report this one twice.
+    let mut abandoned = bgp4mp_record(update()).encode().unwrap().to_vec();
+    abandoned.truncate(abandoned.len() - 12);
+    let body_len = (abandoned.len() - 12) as u32;
+    abandoned[8..12].copy_from_slice(&body_len.to_be_bytes());
+    let mut abandoned_view = BgpkitParser::from_reader(Cursor::new(abandoned));
+    let mut abandoned_records = 0usize;
+    while let Some(record) = abandoned_view.next_record_elems() {
+        abandoned_records += record.len();
+    }
+    assert_eq!(abandoned_records, 0);
+    assert_eq!(
+        take_mismatches().len(),
+        1,
+        "abandoned record, reported once"
+    );
+
+    // A truncated record must not colour the next one: the pair describes one record and is taken
+    // when that record is served.
+    let mut stream = truncated_record();
+    stream.extend_from_slice(bgp4mp_record(update()).encode().unwrap().as_ref());
+    let mut stream_view = BgpkitParser::from_reader(Cursor::new(stream));
+    let mut stream_prefixes = 0usize;
+    while let Some(record) = stream_view.next_record_elems() {
+        stream_prefixes += record.len();
+    }
+    assert_eq!(stream_prefixes, 3);
+    assert_eq!(
+        take_mismatches().len(),
+        1,
+        "only the truncated record is reported"
+    );
 }
