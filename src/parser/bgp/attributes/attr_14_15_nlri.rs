@@ -609,6 +609,9 @@ pub fn encode_nlri(
         let next_hop_bytes = encode_mp_next_hop(next_hop);
         // all next-hop encodings are fixed-size (4..=48 bytes), so this cannot fail
         put_u8_len_slice(bytes, "MP NLRI next hop length", &next_hop_bytes)?;
+    } else if reachable {
+        // MP_REACH still carries the length octet before the reserved octet.
+        bytes.put_u8(0);
     }
 
     // EVPN NLRI - RFC 7432 §7: a sequence of route type, length, route
@@ -933,6 +936,20 @@ mod tests {
             );
         } else {
             panic!("Unexpected result: {res:?}");
+        }
+    }
+
+    #[test]
+    fn test_encode_reachable_without_next_hop() {
+        for prefix in ["192.0.2.0/24", "2001:db8::/32"] {
+            let nlri = Nlri::new_reachable(NetworkPrefix::from_str(prefix).unwrap(), None);
+            let mut buf = BytesMut::new();
+            encode_nlri(&nlri, true, false, &mut buf).unwrap();
+
+            // The zero next-hop length and reserved octet are distinct fields.
+            assert_eq!(&buf[3..5], &[0, 0]);
+            let parsed = parse_nlri(buf.freeze(), &None, &None, &None, true, false).unwrap();
+            assert_eq!(parsed, AttributeValue::MpReachNlri(nlri));
         }
     }
 

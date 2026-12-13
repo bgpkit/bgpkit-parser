@@ -123,6 +123,33 @@ mod tests {
     }
 
     #[test]
+    fn test_update_without_next_hop_preserves_prefix() {
+        use crate::models::{AsPath, Origin};
+        use crate::BgpkitParser;
+
+        for prefix in ["192.0.2.0/24", "2001:db8::/32"] {
+            let elem = BgpElem {
+                peer_ip: "192.0.2.1".parse().unwrap(),
+                peer_asn: Asn::from(65000),
+                prefix: NetworkPrefix::from_str(prefix).unwrap(),
+                next_hop: None,
+                as_path: Some(AsPath::from_sequence([65000u32])),
+                origin: Some(Origin::IGP),
+                ..Default::default()
+            };
+            let mut encoder = MrtUpdatesEncoder::new();
+            encoder.process_elem(&elem);
+            let bytes = encoder.export_bytes().unwrap();
+            let elems: Vec<_> = BgpkitParser::from_reader(Cursor::new(bytes))
+                .into_elem_iter()
+                .collect();
+            assert_eq!(elems.len(), 1);
+            assert_eq!(elems[0].prefix, elem.prefix);
+            assert_eq!(elems[0].next_hop, None);
+        }
+    }
+
+    #[test]
     fn test_encoded_v6_update_keeps_v6_next_hop() {
         use crate::models::{AsPath, Origin};
         use crate::BgpkitParser;
