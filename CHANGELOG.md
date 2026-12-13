@@ -26,6 +26,17 @@ element-to-attribute round trip no longer emits a NEXT_HOP a conforming reader m
   parsed as far as it goes, but the length-mismatch warning compared the already clamped length and
   so stayed silent while an UPDATE lost its last prefixes. The element and route iterators share
   the check.
+* The borrowed element view (`next_record_elems`, `count_elems`, and the CLI element count) now
+  reports the same truncation. It frames the BGP message itself, so it clamped the declared length
+  in silence while `into_elem_iter` warned, and an UPDATE cut short in its trailing NLRI lost
+  prefixes with no trace. The warning is emitted once, when the record is served, so a record that
+  falls back to the owned parser is not reported twice.
+* The RIS Live JSON projection now applies the same RFC 4271 §4.3 rule as the wire path: an IPv4
+  `withdrawals` entry whose network is in `announcements` with an IPv4 next hop yields only its
+  announcement, matching `parse_ris_live_message_raw`. The match is on the network, since the JSON
+  carries no path identifier, and it is limited to what the rule is written for: an IPv6 prefix, or
+  an IPv4 prefix with an IPv6 next hop, exists only in `MP_REACH_NLRI` / `MP_UNREACH_NLRI` and keeps
+  both elements, as it does on every wire path.
 * **BGP-LS NLRI wire format (RFC 9552)**: Node, Link, IPv4 Topology Prefix, and IPv6 Topology
   Prefix NLRIs now parse and encode the mandatory Local/Remote Node Descriptors TLV containers
   (types 256/257) and the Link/Prefix Descriptor TLV sequences. Previously the Local Node

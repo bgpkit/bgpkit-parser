@@ -66,13 +66,22 @@ pub(crate) fn read_and_validate_bgp_marker(data: &mut Bytes) -> Result<(), Parse
 /// The caller has already rejected a `length` below 19.
 pub(crate) fn bgp_body_length(length: u16, available: usize) -> usize {
     let declared = (length as usize).saturating_sub(19);
+    warn_on_body_length_mismatch(declared, available);
+    declared.min(available)
+}
+
+/// Report a BGP message whose declared body length disagrees with the octets present.
+///
+/// The borrowed element walk frames the message itself instead of going through
+/// [`bgp_body_length`], so it reports a truncation through this function to use the same words: the
+/// last prefixes a cut-short UPDATE loses are otherwise invisible on that path.
+pub(crate) fn warn_on_body_length_mismatch(declared: usize, available: usize) {
     if declared != available {
         warn!(
             "BGP message length {} does not match the actual length {} (parsing BGP message)",
             declared, available
         );
     }
-    declared.min(available)
 }
 
 /// BGP message
