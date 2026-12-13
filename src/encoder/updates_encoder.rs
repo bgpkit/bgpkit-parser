@@ -84,6 +84,33 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn test_update_preserves_atomic_aggregate() {
+        use crate::models::{AsPath, Origin};
+        use crate::BgpkitParser;
+
+        for atomic in [false, true] {
+            let elem = BgpElem {
+                peer_ip: "192.0.2.1".parse().unwrap(),
+                peer_asn: Asn::from(65000),
+                prefix: NetworkPrefix::from_str("192.0.2.0/24").unwrap(),
+                next_hop: Some("192.0.2.2".parse().unwrap()),
+                as_path: Some(AsPath::from_sequence([65000u32])),
+                origin: Some(Origin::IGP),
+                atomic,
+                ..Default::default()
+            };
+            let mut encoder = MrtUpdatesEncoder::new();
+            encoder.process_elem(&elem);
+            let bytes = encoder.export_bytes().unwrap();
+            let elems: Vec<_> = BgpkitParser::from_reader(Cursor::new(bytes))
+                .into_elem_iter()
+                .collect();
+            assert_eq!(elems.len(), 1);
+            assert_eq!(elems[0].atomic, atomic);
+        }
+    }
+
+    #[test]
     fn test_encoding_updates() {
         let mut encoder = MrtUpdatesEncoder::new();
         let mut elem = BgpElem {
