@@ -882,6 +882,10 @@ impl From<&BgpElem> for Attributes {
             values.push(AttributeValue::MultiExitDiscriminator(v));
         }
 
+        if value.atomic {
+            values.push(AttributeValue::AtomicAggregate);
+        }
+
         if let Some(v) = value.communities.as_ref() {
             let mut communites = vec![];
             let mut extended_communities = vec![];
