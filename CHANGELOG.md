@@ -17,6 +17,25 @@ All notable changes to this project will be documented in this file.
   carries no path identifier, and it is limited to what the rule is written for: an IPv6 prefix, or
   an IPv4 prefix with an IPv6 next hop, exists only in `MP_REACH_NLRI` / `MP_UNREACH_NLRI` and keeps
   both elements, as it does on every wire path.
+* **Element-to-MRT encoding keeps prefixes when the next hop is absent**: a reachable
+  `MP_REACH_NLRI` wrote the reserved octet without the Next Hop Length octet that precedes it when
+  the element had no next hop, so the decoder read the reserved byte as the length and dropped every
+  prefix in the record ([#393](https://github.com/bgpkit/bgpkit-parser/pull/393)).
+* **`ATOMIC_AGGREGATE` survives element-to-MRT conversion**: `BgpElem.atomic` was parsed but never
+  encoded, so re-encoding an UPDATE silently dropped the flag
+  ([#394](https://github.com/bgpkit/bgpkit-parser/pull/394)).
+* **Attributes longer than 255 octets use the extended-length form**: `Attribute::from` derived the
+  flags from the attribute type alone, so 64 or more communities, 13 or more IPv6 address-specific
+  extended communities, or 64 or more ASNs failed to encode instead of setting the EXTENDED flag.
+  The encoder now sizes the body and sets the flag when it exceeds one octet
+  ([#395](https://github.com/bgpkit/bgpkit-parser/pull/395)).
+* **`NEXT_HOP` is written only for an IPv4 prefix and an IPv4 next hop**: a hand-built IPv6 element
+  carrying the default IPv4 next hop emitted a NEXT_HOP that an IPv6 reader must treat as malformed
+  ([#395](https://github.com/bgpkit/bgpkit-parser/pull/395)).
+
+### Contributors
+
+* @mhmtkcn
 
 ## v0.25.1 - 2026-12-10
 
