@@ -131,6 +131,91 @@ mod tests {
     }
 
     #[test]
+    fn test_community_length_boundary() {
+        use crate::models::{AsPath, AttrType, Attributes, Community, MetaCommunity, Origin};
+        use crate::BgpkitParser;
+
+        for count in [63u16, 64] {
+            let elem = BgpElem {
+                peer_ip: "192.0.2.1".parse().unwrap(),
+                peer_asn: Asn::from(65000),
+                prefix: "192.0.2.0/24".parse().unwrap(),
+                next_hop: Some("192.0.2.2".parse().unwrap()),
+                as_path: Some(AsPath::from_sequence([65000u32])),
+                origin: Some(Origin::IGP),
+                communities: Some(
+                    (0..count)
+                        .map(|n| MetaCommunity::Plain(Community::Custom(Asn::from(65000), n)))
+                        .collect(),
+                ),
+                ..Default::default()
+            };
+            let mut encoder = MrtUpdatesEncoder::new();
+            encoder.process_elem(&elem);
+            let bytes = encoder.export_bytes().unwrap();
+            let attr = Attributes::from(&elem)
+                .get_attr(AttrType::COMMUNITIES)
+                .unwrap();
+            assert_eq!(attr.is_extended(), count == 64);
+            let elems: Vec<_> = BgpkitParser::from_reader(Cursor::new(bytes))
+                .into_elem_iter()
+                .collect();
+            assert_eq!(elems.len(), 1);
+            assert_eq!(elems[0].communities, elem.communities);
+        }
+    }
+
+    #[test]
+    fn test_extended_length_for_ipv6_communities_and_as_path() {
+        use crate::models::{
+            AsPath, AttrType, Attributes, ExtendedCommunityType, Ipv6AddrExtCommunity,
+            MetaCommunity,
+        };
+
+        let community = MetaCommunity::Ipv6Extended(Ipv6AddrExtCommunity {
+            community_type: ExtendedCommunityType::TransitiveTwoOctetAs,
+            subtype: 0,
+            global_admin: "2001:db8::1".parse().unwrap(),
+            local_admin: [0, 1],
+        });
+        for (count, path_len, extended) in [(12, 63, false), (13, 64, true)] {
+            let elem = BgpElem {
+                communities: Some(vec![community; count]),
+                as_path: Some(AsPath::from_sequence(vec![65000; path_len])),
+                ..Default::default()
+            };
+            let attrs = Attributes::from(&elem);
+            for kind in [
+                AttrType::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES,
+                AttrType::AS_PATH,
+            ] {
+                assert_eq!(attrs.get_attr(kind).unwrap().is_extended(), extended);
+            }
+        }
+    }
+
+    #[test]
+    fn test_legacy_next_hop_requires_ipv4_prefix_and_address() {
+        use crate::models::{AttrType, Attributes};
+
+        for (prefix, hop, expected) in [
+            ("192.0.2.0/24", "192.0.2.1", true),
+            ("192.0.2.0/24", "2001:db8::1", false),
+            ("2001:db8::/32", "192.0.2.1", false),
+            ("2001:db8::/32", "2001:db8::1", false),
+        ] {
+            let elem = BgpElem {
+                prefix: prefix.parse().unwrap(),
+                next_hop: Some(hop.parse().unwrap()),
+                ..Default::default()
+            };
+            let attrs = Attributes::from(&elem);
+            assert_eq!(attrs.has_attr(AttrType::NEXT_HOP), expected);
+            assert!(attrs.has_attr(AttrType::MP_REACHABLE_NLRI));
+        }
+    }
+
+    #[test]
     fn test_encoding_updates_v6() {
         let mut encoder = MrtUpdatesEncoder::new();
 

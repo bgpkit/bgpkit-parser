@@ -859,7 +859,7 @@ impl From<&BgpElem> for Attributes {
         // MP_REACH_NLRI only: writing it here produces a 16-octet NEXT_HOP
         // that a reader must reject under RFC 7606 and may reinterpret as a
         // truncated IPv4 address.
-        if let Some(IpAddr::V4(v4)) = value.next_hop {
+        if let (true, Some(IpAddr::V4(v4))) = (prefix.prefix.addr().is_ipv4(), value.next_hop) {
             values.push(AttributeValue::NextHop(IpAddr::V4(v4)));
         }
 
@@ -942,7 +942,24 @@ impl From<&BgpElem> for Attributes {
             }
         }
 
-        attributes.extend(values);
+        attributes.extend(values.into_iter().map(|value| {
+            // Elements carry values without the original wire flags. Use the
+            // four-octet ASN width of MRT exports when sizing AS_PATH.
+            let len = match &value {
+                AttributeValue::Communities(v) => v.len() * 4,
+                AttributeValue::ExtendedCommunities(v) => v.len() * 8,
+                AttributeValue::LargeCommunities(v) => v.len() * 12,
+                AttributeValue::Ipv6AddressSpecificExtendedCommunities(v) => v.len() * 20,
+                AttributeValue::AsPath(path) => path.segments.iter().map(|s| 2 + 4 * s.len()).sum(),
+                AttributeValue::Unknown(raw) | AttributeValue::Deprecated(raw) => raw.bytes.len(),
+                _ => 0,
+            };
+            let mut attr = Attribute::from(value);
+            if len > u8::MAX as usize {
+                attr.flag.insert(AttrFlags::EXTENDED);
+            }
+            attr
+        }));
         attributes
     }
 }
