@@ -140,7 +140,7 @@ Before pushing a new feature, run the script on your PR to identify lines that n
 
 When documenting changes in `CHANGELOG.md`:
 
-- **Contributor attribution**: Credit external contributors in a `### Contributors` subsection at the end of the release section, linking each contributor's handle to their PRs — do not append per-entry thanks to individual bullets.
+- **Contributor attribution**: every changelog update that includes a merged PR adds that PR's author to a `### Contributors` subsection at the end of the section. Write the handle as plain text (`@handle`, never a markdown link) so GitHub renders it as a mention, and keep PR references in the entries themselves. Do not append per-entry thanks to individual bullets.
   - Example: `* @ties — route-level parser ([#310](https://github.com/bgpkit/bgpkit-parser/pull/310))`
   - Use plain `@handle` text (not markdown links like `[@ties](https://github.com/ties)`) — the automated release tool copies CHANGELOG verbatim, and the Contributors section flows into the GitHub release notes.
 
