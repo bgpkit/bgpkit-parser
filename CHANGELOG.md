@@ -45,6 +45,9 @@ All notable changes to this project will be documented in this file.
 * **RIB element `size_hint` no longer promises an element that will be skipped**: an entry whose
   peer index is missing from the peer table is skipped, so the iterator now reports a minimum of 0
   while keeping the remaining entry count as the upper bound.
+* **Fast element scan reports an invalid BGP marker**: `next_record_elems` and `count_elems` did
+  not check the marker, so a message the regular paths report as malformed passed silently. Both
+  now report the same warning once per served record.
 
 ### Contributors
 
