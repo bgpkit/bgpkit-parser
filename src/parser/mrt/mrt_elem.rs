@@ -1022,7 +1022,7 @@ mod tests {
                 Asn::from(65001u32),
             ))
             .unwrap();
-        let mut iter = RecordElemIter::RibAfi {
+        let iter = RecordElemIter::RibAfi {
             peer_table: &peer_table,
             prefix: NetworkPrefix::from_str("203.0.113.0/24").unwrap(),
             entries: vec![
