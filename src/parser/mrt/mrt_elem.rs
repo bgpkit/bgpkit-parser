@@ -1006,6 +1006,49 @@ mod tests {
         };
         assert_eq!(iter.size_hint(), (0, Some(1)));
         assert!(iter.next().is_none(), "the missing peer is skipped");
+
+        let mut peer_table = PeerIndexTable::default();
+        let first = peer_table
+            .add_peer(Peer::new(
+                BgpIdentifier::from_str("10.0.0.1").unwrap(),
+                IpAddr::from(Ipv4Addr::new(10, 0, 0, 1)),
+                Asn::from(65000u32),
+            ))
+            .unwrap();
+        let second = peer_table
+            .add_peer(Peer::new(
+                BgpIdentifier::from_str("10.0.0.2").unwrap(),
+                IpAddr::from(Ipv4Addr::new(10, 0, 0, 2)),
+                Asn::from(65001u32),
+            ))
+            .unwrap();
+        let mut iter = RecordElemIter::RibAfi {
+            peer_table: &peer_table,
+            prefix: NetworkPrefix::from_str("203.0.113.0/24").unwrap(),
+            entries: vec![
+                RibEntry {
+                    peer_index: first,
+                    path_id: None,
+                    originated_time: 0,
+                    attributes: Attributes::default(),
+                },
+                RibEntry {
+                    peer_index: 999,
+                    path_id: None,
+                    originated_time: 0,
+                    attributes: Attributes::default(),
+                },
+                RibEntry {
+                    peer_index: second,
+                    path_id: None,
+                    originated_time: 0,
+                    attributes: Attributes::default(),
+                },
+            ]
+            .into_iter(),
+        };
+        assert_eq!(iter.size_hint(), (2, Some(3)));
+        assert_eq!(iter.count(), 2, "the missing peer is skipped");
     }
 
     fn attributes_of(values: Vec<AttributeValue>) -> Attributes {

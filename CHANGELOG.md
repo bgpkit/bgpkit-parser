@@ -43,8 +43,9 @@ All notable changes to this project will be documented in this file.
   ID from the peer IP and ignored `BgpElem.peer_bgp_id`. It now uses the supplied ID when present,
   and keeps the old fallback when it is absent.
 * **RIB element `size_hint` no longer promises an element that will be skipped**: an entry whose
-  peer index is missing from the peer table is skipped, so the iterator now reports a minimum of 0
-  while keeping the remaining entry count as the upper bound.
+  peer index is missing from the peer table is skipped, so the iterator now reports the number of
+  remaining entries whose peer exists as the minimum, and keeps the raw entry count as the upper
+  bound.
 * **Fast element scan reports an invalid BGP marker**: `next_record_elems` and `count_elems` did
   not check the marker, so a message the regular paths report as malformed passed silently. Both
   now report the same warning once per served record.
