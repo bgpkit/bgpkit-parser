@@ -522,6 +522,10 @@ pub fn parse_attributes(
                 "{:?} attribute encodes a length ({}) that is longer than the remaining attribute data ({}). Skipping remaining attribute data for BGP message",
                 attr_type, attr_length, bytes_left
             );
+            let error = ParserError::ParseError(format!(
+                "{attr_type:?} attribute length {attr_length} exceeds remaining {bytes_left} bytes"
+            ));
+            validation.observe_parse_error(attr_type, partial, &error);
             // break and return already parsed attributes
             break;
         }
