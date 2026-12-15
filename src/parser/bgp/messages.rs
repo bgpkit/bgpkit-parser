@@ -48,10 +48,17 @@ pub(crate) fn read_and_validate_bgp_marker(data: &mut Bytes) -> Result<(), Parse
     let mut marker = [0u8; 16];
     data.copy_to_slice(&mut marker);
     if marker != [0xFF; 16] {
-        warn!("BGP message marker is not all 0xFF bytes (invalid per RFC 4271)");
+        warn_on_bad_bgp_marker();
     }
 
     Ok(())
+}
+
+/// Report a BGP marker that is not 16 bytes of `0xFF` (RFC 4271 section 4.1).
+///
+/// Shared by the owned parser and the fast element scan so both paths log the same message.
+pub(crate) fn warn_on_bad_bgp_marker() {
+    warn!("BGP message marker is not all 0xFF bytes (invalid per RFC 4271)");
 }
 
 /// How many body octets to read for a BGP message whose header declares `length` octets in all.

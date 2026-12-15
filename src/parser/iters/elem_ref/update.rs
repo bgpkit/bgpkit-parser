@@ -119,6 +119,10 @@ pub(super) fn update_record_elems<'a>(
     if let Some((declared, available)) = state.update_truncated.take() {
         crate::parser::bgp::messages::warn_on_body_length_mismatch(declared, available);
     }
+    if state.update_bad_marker {
+        state.update_bad_marker = false;
+        crate::parser::bgp::messages::warn_on_bad_bgp_marker();
+    }
     Some(RecordElems::update(
         header, entries, attrs, peer_ip, peer_asn, timestamp, next_hop,
     ))
@@ -152,6 +156,11 @@ pub(crate) struct FilledUpdate<'a> {
     /// back to the owned parser, which reports the same mismatch itself, so logging here would
     /// report one truncated message twice. The caller logs it once the record is served.
     pub(super) truncated_message: Option<(usize, usize)>,
+    /// Whether the BGP marker is not 16 bytes of `0xFF`.
+    ///
+    /// Reported by the caller once the record is served, for the same reason as
+    /// [`Self::truncated_message`].
+    pub(super) bad_marker: bool,
 }
 
 pub(crate) fn fill_update_entries<'a>(
@@ -181,6 +190,7 @@ pub(crate) fn fill_update_entries<'a>(
     if rest.len() < 19 || rest[18] != 2 {
         return None;
     }
+    let bad_marker = rest[..16] != [0xFF; 16];
     let message_len = u16::from_be_bytes([rest[16], rest[17]]) as usize;
     if message_len < 19 {
         return None;
@@ -294,6 +304,7 @@ pub(crate) fn fill_update_entries<'a>(
         attrs,
         next_hop,
         truncated_message,
+        bad_marker,
     })
 }
 
