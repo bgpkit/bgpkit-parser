@@ -57,10 +57,10 @@ impl MrtRibEncoder {
         if self.timestamp == 0.0 {
             self.timestamp = elem.timestamp;
         }
-        let bgp_identifier = match elem.peer_ip {
+        let bgp_identifier = elem.peer_bgp_id.unwrap_or_else(|| match elem.peer_ip {
             IpAddr::V4(ip) => ip,
             IpAddr::V6(_ip) => Ipv4Addr::from(0),
-        };
+        });
         let peer = Peer::new(bgp_identifier, elem.peer_ip, elem.peer_asn);
         let peer_index = self.index_table.add_peer(peer)?;
         let path_id = elem.prefix.path_id;
@@ -214,6 +214,36 @@ mod tests {
                 assert_eq!(rib.rib_entries[0].path_id, Some(42));
             }
             other => panic!("unexpected MRT message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_rib_encoder_uses_peer_bgp_id() {
+        for peer_ip in ["192.0.2.1", "2001:db8::1"] {
+            let mut encoder = MrtRibEncoder::new();
+            let mut elem = BgpElem {
+                peer_ip: peer_ip.parse().unwrap(),
+                peer_asn: Asn::from(65000),
+                peer_bgp_id: Some("198.51.100.7".parse().unwrap()),
+                ..Default::default()
+            };
+            elem.prefix = NetworkPrefix::new("10.250.0.0/24".parse().unwrap(), None);
+            encoder.process_elem(&elem).unwrap();
+
+            let bytes = encoder.export_bytes().unwrap();
+            let mut cursor = Cursor::new(bytes);
+            let record = parse_mrt_record(&mut cursor).unwrap();
+            match record.message {
+                MrtMessage::TableDumpV2Message(TableDumpV2Message::PeerIndexTable(table)) => {
+                    let peer = table.id_peer_map.values().next().unwrap();
+                    assert_eq!(
+                        peer.peer_bgp_id,
+                        "198.51.100.7".parse::<std::net::Ipv4Addr>().unwrap(),
+                        "{peer_ip}"
+                    );
+                }
+                other => panic!("unexpected MRT message: {other:?}"),
+            }
         }
     }
 }
