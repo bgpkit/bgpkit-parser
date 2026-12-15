@@ -39,7 +39,14 @@ impl MrtUpdatesEncoder {
                 IpAddr::V4(_) => IpAddr::from_str("0.0.0.0").unwrap(),
                 IpAddr::V6(_) => IpAddr::from_str("::").unwrap(),
             };
-            let msg_type = Bgp4MpType::MessageAs4;
+            // An element's path identifier is part of the route identity, and
+            // the BGP4MP subtype must agree with the NLRI encoding. Without
+            // this, an ADD-PATH element fails the consistency check instead of
+            // exporting.
+            let msg_type = match elem.prefix.path_id {
+                Some(_) => Bgp4MpType::MessageAs4Addpath,
+                None => Bgp4MpType::MessageAs4,
+            };
 
             let bgp4mp_msg = Bgp4MpMessage {
                 msg_type,
@@ -55,7 +62,7 @@ impl MrtUpdatesEncoder {
 
             let (seconds, microseconds) = convert_timestamp(elem.timestamp);
 
-            let subtype = Bgp4MpType::MessageAs4 as u16;
+            let subtype = msg_type as u16;
             let data_bytes = mrt_message.encode(subtype)?;
             let header_bytes = CommonHeader {
                 timestamp: seconds,
@@ -306,5 +313,50 @@ mod tests {
             .collect();
         assert_eq!(elems.len(), 1);
         assert_eq!(elems[0].next_hop, Some(next_hop));
+    }
+
+    #[test]
+    fn test_encoded_add_path_update_round_trips() {
+        use crate::models::{AsPath, Bgp4MpType, ElemType, Origin};
+        use crate::BgpkitParser;
+
+        for elem_type in [ElemType::ANNOUNCE, ElemType::WITHDRAW] {
+            for prefix in ["192.0.2.0/24", "2001:db8::/32"] {
+                let next_hop: IpAddr = if prefix.contains(':') {
+                    "2001:db8::1".parse().unwrap()
+                } else {
+                    "192.0.2.2".parse().unwrap()
+                };
+                let mut elem = BgpElem {
+                    peer_ip: IpAddr::V4("192.0.2.1".parse().unwrap()),
+                    peer_asn: Asn::from(65000),
+                    next_hop: Some(next_hop),
+                    as_path: Some(AsPath::from_sequence([65000u32])),
+                    origin: Some(Origin::IGP),
+                    ..Default::default()
+                };
+                elem.elem_type = elem_type;
+                elem.prefix = NetworkPrefix::new(prefix.parse().unwrap(), Some(42));
+
+                let mut encoder = MrtUpdatesEncoder::new();
+                encoder.process_elem(&elem);
+                let bytes = encoder.export_bytes().unwrap();
+
+                let mut cursor = Cursor::new(bytes.clone());
+                let record = parse_mrt_record(&mut cursor).unwrap();
+                assert_eq!(
+                    record.common_header.entry_subtype,
+                    Bgp4MpType::MessageAs4Addpath as u16,
+                    "{elem_type:?} {prefix} must select the ADD-PATH subtype"
+                );
+
+                let elems: Vec<BgpElem> = BgpkitParser::from_reader(Cursor::new(bytes))
+                    .into_elem_iter()
+                    .collect();
+                assert_eq!(elems.len(), 1);
+                assert_eq!(elems[0].prefix, elem.prefix);
+                assert_eq!(elems[0].elem_type, elem_type);
+            }
+        }
     }
 }
