@@ -1368,6 +1368,19 @@ mod wire_parity_tests {
             None,
             "a partially read parser has no total to report"
         );
+
+        // Direct record consumption advances the parser too. Without this, `count_elems` would
+        // return the number of records left, which is not the total its caller asked for.
+        let attributes: Vec<u8> = [origin_igp(), next_hop()].concat();
+        let wire = rib_record(
+            TableDumpV2Type::RibIpv4Unicast as u16,
+            24,
+            &[203, 0, 113],
+            &attributes,
+        );
+        let mut parser = crate::BgpkitParser::from_reader(Cursor::new(wire));
+        assert!(parser.next_record().is_ok(), "one record to consume");
+        assert_eq!(parser.count_elems(), None);
     }
 
     /// A dump's `NEXT_HOP` is encoded with the record's family, so an IPv6 entry carries sixteen

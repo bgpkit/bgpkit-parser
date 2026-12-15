@@ -451,6 +451,12 @@ impl Iterator for MetaCommunitiesIter<'_> {
                     self.index += 1;
                     return Some(MetaCommunity::Large(x[self.index - 1]));
                 }
+                AttributeValue::Ipv6AddressSpecificExtendedCommunities(x)
+                    if self.index < x.len() =>
+                {
+                    self.index += 1;
+                    return Some(MetaCommunity::Ipv6Extended(x[self.index - 1]));
+                }
                 _ => {
                     self.attributes = &self.attributes[1..];
                     self.index = 0;
@@ -978,6 +984,7 @@ impl AttributeValue {
             AttributeValue::Communities(_) => Some(OptionalTransitive),
             AttributeValue::ExtendedCommunities(_) => Some(OptionalTransitive),
             AttributeValue::LargeCommunities(_) => Some(OptionalTransitive),
+            AttributeValue::Ipv6AddressSpecificExtendedCommunities(_) => Some(OptionalTransitive),
             AttributeValue::OriginatorId(_) => Some(OptionalNonTransitive),
             AttributeValue::Clusters(_) => Some(OptionalNonTransitive),
             AttributeValue::MpReachNlri(_) => Some(OptionalNonTransitive),
@@ -1055,6 +1062,36 @@ mod tests {
         let attr_value = AttributeValue::Origin(Origin::IGP);
         let flags = attr_value.default_flags();
         assert_eq!(flags, AttrFlags::TRANSITIVE);
+    }
+
+    #[test]
+    fn test_ipv6_extended_communities_iter_and_category() {
+        let community = Ipv6AddrExtCommunity {
+            community_type: ExtendedCommunityType::TransitiveTwoOctetAs,
+            subtype: 0,
+            global_admin: "2001:db8::1".parse().unwrap(),
+            local_admin: [0, 1],
+        };
+        let attributes = Attributes::from_iter(vec![
+            AttributeValue::Ipv6AddressSpecificExtendedCommunities(vec![community; 13]),
+        ]);
+
+        let collected: Vec<_> = attributes.iter_communities().collect();
+        assert_eq!(collected.len(), 13);
+        assert!(matches!(collected[0], MetaCommunity::Ipv6Extended(_)));
+
+        let attribute = attributes
+            .get_attr(AttrType::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES)
+            .unwrap();
+        assert_eq!(
+            attribute.value.attr_category(),
+            Some(AttributeCategory::OptionalTransitive)
+        );
+        assert_eq!(
+            attribute.flag,
+            AttrFlags::OPTIONAL | AttrFlags::TRANSITIVE,
+            "type 25 is optional transitive (RFC 5701 section 2)"
+        );
     }
 
     #[test]
