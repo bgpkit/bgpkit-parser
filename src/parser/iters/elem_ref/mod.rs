@@ -83,6 +83,8 @@ pub(crate) struct ElemViewState {
     /// Declared and present body lengths when that update's BGP header overstates the record, so
     /// the served batch can report the truncation once.
     pub(crate) update_truncated: Option<(usize, usize)>,
+    /// Whether that update's BGP marker is invalid, so the served batch can report it once.
+    pub(crate) update_bad_marker: bool,
     /// Elements belonging to records this view does not serve, counted by the owned path so a
     /// caller that only counts gets the same total as `into_elem_iter`.
     pub(crate) unserved_elems: usize,
@@ -401,6 +403,7 @@ pub(crate) fn next_record_elems_impl<R: Read>(
                         state.update_attrs = (offset, filled.attrs.len());
                         state.update_next_hop = filled.next_hop;
                         state.update_truncated = filled.truncated_message;
+                        state.update_bad_marker = filled.bad_marker;
                     })
                 } else {
                     None
@@ -1322,6 +1325,27 @@ mod wire_parity_tests {
             .flat_map(|record| elementor.record_to_elems(record))
             .collect();
         assert!(owned.is_empty(), "the owned path drops the record");
+    }
+
+    #[test]
+    fn borrowed_walk_reports_a_bad_bgp_marker() {
+        let attributes = [origin_igp(), next_hop()].concat();
+        let payload = update_payload(&[], &attributes, &[24, 203, 0, 113]);
+        let mut body = bgp4mp_body(AsnLength::Bits32, Afi::Ipv4, 2, &payload);
+        // The BGP message starts after the BGP4MP envelope: 4 + 4 + 2 + 2 + 4 + 4.
+        body[20] = 0x00;
+        let mut out = Vec::new();
+        let filled =
+            super::update::fill_update_entries(&body, Bgp4MpType::MessageAs4 as u16, &mut out)
+                .expect("the walk accepts the rest of the message");
+        assert!(filled.bad_marker);
+
+        let body = bgp4mp_body(AsnLength::Bits32, Afi::Ipv4, 2, &payload);
+        let mut out = Vec::new();
+        let filled =
+            super::update::fill_update_entries(&body, Bgp4MpType::MessageAs4 as u16, &mut out)
+                .expect("a valid marker is accepted");
+        assert!(!filled.bad_marker);
     }
 
     /// `count_elems` consumes the records, so a second call used to return only the accumulated

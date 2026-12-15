@@ -353,10 +353,15 @@ impl TryFrom<&BmpMessage> for MrtRecord {
     type Error = String;
 
     fn try_from(bmp_message: &BmpMessage) -> Result<Self, Self::Error> {
-        let bgp_message = match &bmp_message.message_body {
-            BmpMessageBody::RouteMonitoring(m) => &m.bgp_message,
+        let mut bgp_message = match &bmp_message.message_body {
+            BmpMessageBody::RouteMonitoring(m) => m.bgp_message.clone(),
             _ => return Err("unsupported bmp message type".to_string()),
         };
+        // The MRT output uses 4-octet ASNs. An attribute that fit one length octet at the BMP
+        // session's 2-octet width can grow past 255 octets here; move the flag with the body.
+        if let BgpMessage::Update(update) = &mut bgp_message {
+            update.attributes.promote_extended_flags(AsnLength::Bits32);
+        }
         let bmp_header = match &bmp_message.per_peer_header {
             Some(h) => h,
             None => return Err("missing per peer header".to_string()),
@@ -373,7 +378,7 @@ impl TryFrom<&BmpMessage> for MrtRecord {
 
         // A BMP feed cannot say whether the session negotiated ADD-PATH, but the
         // parsed update can: pick the subtype that matches its identifiers.
-        let msg_type = if crate::parser::mrt::messages::bgp4mp::carries_path_ids(bgp_message) {
+        let msg_type = if crate::parser::mrt::messages::bgp4mp::carries_path_ids(&bgp_message) {
             Bgp4MpType::MessageAs4Addpath
         } else {
             Bgp4MpType::MessageAs4
@@ -386,7 +391,7 @@ impl TryFrom<&BmpMessage> for MrtRecord {
             interface_index: 0,
             peer_ip: bmp_header.peer_ip,
             local_ip,
-            bgp_message: bgp_message.clone(),
+            bgp_message,
         };
 
         let mrt_message = MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(bgp4mp_message));
@@ -652,6 +657,53 @@ mod tests {
             reparsed.common_header.entry_subtype,
             Bgp4MpType::MessageAs4Addpath as u16
         );
+    }
+
+    #[test]
+    fn test_try_from_bmp_message_widens_a_long_as_path() {
+        // A BMP session that uses 2-octet ASNs can carry an AS_PATH that fits one length octet.
+        // The MRT output uses 4-octet ASNs, so the same path can cross 255 octets. The conversion
+        // must carry the EXTENDED length flag with the widened body.
+        for asn_count in [63usize, 64] {
+            let update = BgpUpdateMessage {
+                withdrawn_prefixes: vec![],
+                attributes: Attributes::from_iter(vec![
+                    AttributeValue::Origin(Origin::IGP),
+                    AttributeValue::AsPath(AsPath::from_sequence(vec![64496u32; asn_count])),
+                    AttributeValue::NextHop(IpAddr::from_str("192.0.2.1").unwrap()),
+                ]),
+                announced_prefixes: vec!["203.0.113.0/24".parse().unwrap()],
+            };
+            let bmp_message = BmpMessage {
+                common_header: BmpCommonHeader {
+                    version: 3,
+                    msg_len: 0,
+                    msg_type: BmpMsgType::RouteMonitoring,
+                },
+                per_peer_header: Some(BmpPerPeerHeader {
+                    peer_asn: Asn::new_16bit(65000),
+                    peer_ip: IpAddr::from_str("192.0.2.2").unwrap(),
+                    peer_bgp_id: Ipv4Addr::from_str("192.0.2.2").unwrap(),
+                    timestamp: 0.0,
+                    peer_type: BmpPeerType::Global,
+                    peer_flags: PerPeerFlags::PeerFlags(PeerFlags::empty()),
+                    peer_distinguisher: 0,
+                }),
+                message_body: BmpMessageBody::RouteMonitoring(RouteMonitoring {
+                    bgp_message: BgpMessage::Update(update),
+                    tlvs: Vec::new(),
+                }),
+            };
+
+            let record = MrtRecord::try_from(&bmp_message)
+                .unwrap_or_else(|error| panic!("{asn_count} ASNs: {error}"));
+            let encoded = record
+                .encode()
+                .unwrap_or_else(|error| panic!("{asn_count} ASNs: {error}"));
+            let mut cursor = Cursor::new(encoded);
+            crate::parse_mrt_record(&mut cursor)
+                .unwrap_or_else(|error| panic!("{asn_count} ASNs: {error}"));
+        }
     }
 
     #[test]

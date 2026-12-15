@@ -829,6 +829,27 @@ impl Attributes {
         self.encode_to(asn_len, &mut buf)?;
         Ok(buf.freeze())
     }
+
+    /// Set the EXTENDED length flag on every attribute whose body no longer fits in one octet when
+    /// encoded at `asn_len`.
+    ///
+    /// A BMP message is parsed at the session's AS number width. Converting it to a 4-octet MRT
+    /// BGP4MP message can widen AS_PATH past 255 octets, and the copied attribute flag has to
+    /// follow the new width.
+    pub(crate) fn promote_extended_flags(&mut self, asn_len: AsnLength) {
+        for attr in &mut self.inner {
+            if attr.is_extended() {
+                continue;
+            }
+            match attr.encode(asn_len) {
+                Ok(_) => {}
+                Err(EncodingError::ValueTooLarge { .. }) => {
+                    attr.flag.insert(AttrFlags::EXTENDED);
+                }
+                Err(_) => {}
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -48,10 +48,17 @@ pub(crate) fn read_and_validate_bgp_marker(data: &mut Bytes) -> Result<(), Parse
     let mut marker = [0u8; 16];
     data.copy_to_slice(&mut marker);
     if marker != [0xFF; 16] {
-        warn!("BGP message marker is not all 0xFF bytes (invalid per RFC 4271)");
+        warn_on_bad_bgp_marker();
     }
 
     Ok(())
+}
+
+/// Report a BGP marker that is not 16 bytes of `0xFF` (RFC 4271 section 4.1).
+///
+/// Shared by the owned parser and the fast element scan so both paths log the same message.
+pub(crate) fn warn_on_bad_bgp_marker() {
+    warn!("BGP message marker is not all 0xFF bytes (invalid per RFC 4271)");
 }
 
 /// How many body octets to read for a BGP message whose header declares `length` octets in all.
@@ -690,6 +697,18 @@ impl BgpUpdateMessage {
     /// <https://datatracker.ietf.org/doc/html/rfc4724#section-2>
     /// End-of-rib message is a special update message that contains no NLRI or withdrawal NLRI prefixes.
     pub fn is_end_of_rib(&self) -> bool {
+        // A message whose NLRI did not parse is not an EOR marker, even when the failed section
+        // leaves no prefixes behind. Treating it as one would make a consumer reset its route
+        // table on a broken message.
+        if self
+            .attributes
+            .validation_warnings()
+            .iter()
+            .any(|warning| matches!(warning, BgpValidationWarning::MalformedNlri { .. }))
+        {
+            return false;
+        }
+
         // there are two cases for end-of-rib message:
         // 1. IPv4 unicast address family: no announced, no withdrawn, no attributes
         // 2. Other cases: no announced, no withdrawal, only MP_UNREACH_NRLI with no prefixes
@@ -778,6 +797,20 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use std::str::FromStr;
+
+    #[test]
+    fn test_malformed_nlri_is_not_end_of_rib() {
+        // A single withdrawn NLRI with a non-zero host-byte encoding is malformed. The parser keeps
+        // the message and reports a warning; with no prefixes left, it must not read as an EOR.
+        let msg = parse_bgp_update_message(
+            Bytes::from_static(&[0x00, 0x01, 0x18, 0x00, 0x00]),
+            false,
+            &AsnLength::Bits32,
+        )
+        .unwrap();
+        assert!(msg.attributes.has_validation_warnings());
+        assert!(!msg.is_end_of_rib());
+    }
 
     #[test]
     fn test_end_of_rib() {

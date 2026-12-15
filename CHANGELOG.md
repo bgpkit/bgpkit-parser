@@ -32,6 +32,23 @@ All notable changes to this project will be documented in this file.
 * **`NEXT_HOP` is written only for an IPv4 prefix and an IPv4 next hop**: a hand-built IPv6 element
   carrying the default IPv4 next hop emitted a NEXT_HOP that an IPv6 reader must treat as malformed
   ([#395](https://github.com/bgpkit/bgpkit-parser/pull/395)).
+* **A malformed NLRI is not an End-of-RIB marker**: an UPDATE whose withdrawn or announced NLRI
+  failed to parse could leave both prefix lists empty and report `is_end_of_rib() == true`. The
+  check now returns false when the message carries a `MalformedNlri` warning.
+* **BMP to MRT conversion widens a long AS_PATH**: a two-octet-ASN BMP session can carry an AS_PATH
+  that fits the one-octet attribute length. Converting to the four-octet MRT form can grow it past
+  255 octets, so the conversion now sets the EXTENDED length flag on the widened attribute before
+  encoding.
+* **RIB export uses the peer BGP ID from the element**: `MrtRibEncoder` derived the peer table's BGP
+  ID from the peer IP and ignored `BgpElem.peer_bgp_id`. It now uses the supplied ID when present,
+  and keeps the old fallback when it is absent.
+* **RIB element `size_hint` no longer promises an element that will be skipped**: an entry whose
+  peer index is missing from the peer table is skipped, so the iterator now reports the number of
+  remaining entries whose peer exists as the minimum, and keeps the raw entry count as the upper
+  bound.
+* **Fast element scan reports an invalid BGP marker**: `next_record_elems` and `count_elems` did
+  not check the marker, so a message the regular paths report as malformed passed silently. Both
+  now report the same warning once per served record.
 * **TABLE_DUMP_V2 RIB export keeps ADD-PATH routes distinct**: `MrtRibEncoder` keyed entries by peer
   index alone, so two path identifiers for the same peer and prefix overwrote each other; a prefix
   mixing entries with and without identifiers also produced a record the reader could not parse.
