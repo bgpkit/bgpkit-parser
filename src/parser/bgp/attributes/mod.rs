@@ -278,6 +278,21 @@ impl AttributeValidationState {
         }
     }
 
+    /// Record an attribute-section fragment too short to contain an attribute header.
+    ///
+    /// The loop leaves fewer than three bytes behind when the section ends mid-header. Those
+    /// bytes are a malformed attribute list, not an empty attribute section, and must not let
+    /// the UPDATE read as a clean End-of-RIB marker.
+    pub(crate) fn observe_trailing_header_fragment(&mut self, remaining: usize) {
+        self.warnings
+            .push(BgpValidationWarning::MalformedAttributeList {
+                reason: format!(
+                    "{remaining} trailing byte(s) in attribute section are shorter than an attribute header"
+                ),
+            });
+        debug!("{remaining} trailing attribute-section byte(s)");
+    }
+
     pub(crate) fn check_mandatory_attributes(
         &mut self,
         is_announcement: bool,
@@ -494,6 +509,9 @@ pub fn parse_attributes(
     // raw by re-slicing it, without cloning every attribute's bytes up front.
     let section = data.clone();
 
+    // Set when an attribute header claims more bytes than the section has left; the trailing
+    // fragment check below must not warn a second time for the same truncation.
+    let mut header_overrun = false;
     while data.remaining() >= 3 {
         // each attribute is at least 3 bytes: flag(1) + type(1) + length(1)
         // thus the while loop condition is set to be at least 3 bytes to read.
@@ -526,6 +544,7 @@ pub fn parse_attributes(
                 "{attr_type:?} attribute length {attr_length} exceeds remaining {bytes_left} bytes"
             ));
             validation.observe_parse_error(attr_type, partial, &error);
+            header_overrun = true;
             // break and return already parsed attributes
             break;
         }
@@ -672,6 +691,13 @@ pub fn parse_attributes(
                 continue;
             }
         };
+    }
+
+    // A fragment shorter than an attribute header is dropped by the loop condition. It is a
+    // malformed attribute list, not an empty attribute section, so the UPDATE must not read as
+    // a clean End-of-RIB marker.
+    if !header_overrun && !data.is_empty() {
+        validation.observe_trailing_header_fragment(data.remaining());
     }
 
     let (mut validation_warnings, attr_mask) = validation.finish();
@@ -902,6 +928,33 @@ mod tests {
             "a truncated ORIGIN must be reported missing, got {:?}",
             attributes.validation_warnings()
         );
+    }
+
+    #[test]
+    fn test_trailing_short_attribute_header_records_warning() {
+        // One or two bytes cannot form an attribute header (flags + type + length).
+        for data in [vec![0x80u8], vec![0x80, 0x0f]] {
+            let attributes = parse_attributes(
+                Bytes::from(data),
+                &AsnLength::Bits16,
+                false,
+                None,
+                None,
+                None,
+            )
+            .expect("a short trailing fragment is reported, not an error");
+            assert!(
+                attributes
+                    .validation_warnings()
+                    .iter()
+                    .any(|warning| matches!(
+                        warning,
+                        BgpValidationWarning::MalformedAttributeList { .. }
+                    )),
+                "expected MalformedAttributeList, got {:?}",
+                attributes.validation_warnings()
+            );
+        }
     }
 
     #[test]

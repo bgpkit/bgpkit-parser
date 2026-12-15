@@ -808,6 +808,19 @@ mod tests {
     }
 
     #[test]
+    fn test_truncated_attribute_header_is_not_end_of_rib() {
+        // A one- or two-byte attribute section ends before a complete attribute header.
+        for section in [vec![0x80u8], vec![0x80, 0x0f]] {
+            let mut raw = vec![0x00, 0x00, 0x00, section.len() as u8];
+            raw.extend_from_slice(&section);
+            let msg =
+                parse_bgp_update_message(Bytes::from(raw), false, &AsnLength::Bits32).unwrap();
+            assert!(msg.attributes.has_validation_warnings());
+            assert!(!msg.is_end_of_rib());
+        }
+    }
+
+    #[test]
     fn test_malformed_nlri_is_not_end_of_rib() {
         // A single withdrawn NLRI with a non-zero host-byte encoding is malformed. The parser keeps
         // the message and reports a warning; with no prefixes left, it must not read as an EOR.
