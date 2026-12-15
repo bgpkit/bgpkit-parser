@@ -140,9 +140,9 @@ Before pushing a new feature, run the script on your PR to identify lines that n
 
 When documenting changes in `CHANGELOG.md`:
 
-- **Contributor attribution**: every changelog update that includes a merged PR adds that PR's author to a `### Contributors` subsection at the end of the section. Write the handle as plain text (`@handle`, never a markdown link) so GitHub renders it as a mention, and keep PR references in the entries themselves. Do not append per-entry thanks to individual bullets.
-  - Example: `* @ties — route-level parser ([#310](https://github.com/bgpkit/bgpkit-parser/pull/310))`
-  - Use plain `@handle` text (not markdown links like `[@ties](https://github.com/ties)`) — the automated release tool copies CHANGELOG verbatim, and the Contributors section flows into the GitHub release notes.
+- **Contributor attribution**: every PR reference in a changelog entry names the PR author inline in the same parenthetical, for example `([#394](https://github.com/bgpkit/bgpkit-parser/pull/394) by @mhmtkcn)`. Write the handle as plain text (`@handle`, never a markdown link) so GitHub renders it as a mention. Do not add a `### Contributors` subsection; the inline byline is the attribution.
+  - Example: `* ATOMIC_AGGREGATE survives element-to-MRT conversion: ... ([#394](https://github.com/bgpkit/bgpkit-parser/pull/394) by @mhmtkcn).`
+  - Use plain `@handle` text (not markdown links like `[@mhmtkcn](https://github.com/mhmtkcn)`) — the automated release tool copies CHANGELOG verbatim, and the inline mention flows into the GitHub release notes.
 
 ## Finding Missing Implementations
 

@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Fixed
+
+* **A truncated attribute section is not an End-of-RIB marker**: an UPDATE whose first attribute
+  declared a length longer than the remaining attribute data left no attributes and no validation
+  warning, so `is_end_of_rib()` matched the empty-attributes IPv4 branch. The parser now records
+  the attribute parse error and `is_end_of_rib()` requires a warning-free UPDATE
+  ([#406](https://github.com/bgpkit/bgpkit-parser/pull/406) by @varunswaika).
+* **A truncated attribute header is not an End-of-RIB marker**: an attribute section of one or two
+  bytes ends before a complete attribute header; the parser dropped those bytes without a warning
+  and still classified the UPDATE as End-of-RIB. A short trailing fragment now records a
+  `MalformedAttributeList` warning
+  ([#407](https://github.com/bgpkit/bgpkit-parser/pull/407) by @digizeph).
+
 ## v0.25.2 - 2026-12-15
 
 ### Fixed
