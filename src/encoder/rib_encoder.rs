@@ -56,9 +56,6 @@ impl MrtRibEncoder {
     ///
     /// * `elem` - A reference to a BgpElem that contains the information to be processed.
     pub fn process_elem(&mut self, elem: &BgpElem) -> Result<(), EncodingError> {
-        if self.timestamp == 0.0 {
-            self.timestamp = elem.timestamp;
-        }
         let path_id = elem.prefix.path_id;
         let prefix = elem.prefix.prefix;
 
@@ -66,14 +63,15 @@ impl MrtRibEncoder {
         // its entries, so a prefix cannot contain both kinds. Reject before
         // adding the peer, leaving the encoder unchanged.
         if let Some(entries_map) = self.per_prefix_entries_map.get(&prefix) {
-            if entries_map
-                .values()
-                .any(|entry| entry.path_id.is_some() != path_id.is_some())
-            {
-                return Err(EncodingError::unencodable(
-                    "TABLE_DUMP_V2 RIB entry",
-                    "a prefix mixes entries with and without ADD-PATH path identifiers",
-                ));
+            // Every accepted entry for a prefix has the same path-id presence, so the first one
+            // answers for the map.
+            if let Some(entry) = entries_map.values().next() {
+                if entry.path_id.is_some() != path_id.is_some() {
+                    return Err(EncodingError::unencodable(
+                        "TABLE_DUMP_V2 RIB entry",
+                        "a prefix mixes entries with and without ADD-PATH path identifiers",
+                    ));
+                }
             }
         }
 
@@ -83,6 +81,12 @@ impl MrtRibEncoder {
         };
         let peer = Peer::new(bgp_identifier, elem.peer_ip, elem.peer_asn);
         let peer_index = self.index_table.add_peer(peer)?;
+
+        // Only a successfully accepted element sets the export timestamp, so a rejected element
+        // leaves the encoder unchanged as the doc comment promises.
+        if self.timestamp == 0.0 {
+            self.timestamp = elem.timestamp;
+        }
 
         let entries_map = self.per_prefix_entries_map.entry(prefix).or_default();
         let entry = RibEntry {
@@ -246,6 +250,16 @@ mod tests {
         }
     }
 
+    fn rib_peer_count(bytes: Bytes) -> usize {
+        let mut cursor = Cursor::new(bytes);
+        match parse_mrt_record(&mut cursor).unwrap().message {
+            MrtMessage::TableDumpV2Message(TableDumpV2Message::PeerIndexTable(table)) => {
+                table.id_peer_map.len()
+            }
+            other => panic!("unexpected MRT message: {other:?}"),
+        }
+    }
+
     #[test]
     fn test_rib_encoder_keeps_distinct_path_ids_for_same_peer() {
         let mut encoder = MrtRibEncoder::new();
@@ -267,6 +281,49 @@ mod tests {
     }
 
     #[test]
+    fn test_rib_encoder_keeps_ipv6_add_path_ids() {
+        let mut encoder = MrtRibEncoder::new();
+        let mut elem = BgpElem {
+            peer_ip: IpAddr::V6("2001:db8::1".parse().unwrap()),
+            peer_asn: Asn::from(65000),
+            ..Default::default()
+        };
+        elem.prefix = NetworkPrefix::new("2001:db8:1::/48".parse().unwrap(), Some(7));
+        encoder.process_elem(&elem).unwrap();
+        elem.prefix.path_id = Some(8);
+        encoder.process_elem(&elem).unwrap();
+
+        let rib = rib_entries(encoder.export_bytes().unwrap());
+        assert_eq!(rib.rib_type, TableDumpV2Type::RibIpv6UnicastAddPath);
+        let mut ids: Vec<_> = rib.rib_entries.iter().map(|entry| entry.path_id).collect();
+        ids.sort();
+        assert_eq!(ids, vec![Some(7), Some(8)]);
+    }
+
+    #[test]
+    fn test_rib_encoder_replaces_same_peer_and_path_id() {
+        let mut encoder = MrtRibEncoder::new();
+        let mut elem = BgpElem {
+            peer_ip: IpAddr::V4("10.0.0.1".parse().unwrap()),
+            peer_asn: Asn::from(65000),
+            ..Default::default()
+        };
+        elem.prefix = NetworkPrefix::new("10.250.0.0/24".parse().unwrap(), Some(7));
+        encoder.process_elem(&elem).unwrap();
+        elem.timestamp = 1.0;
+        encoder.process_elem(&elem).unwrap();
+
+        let rib = rib_entries(encoder.export_bytes().unwrap());
+        assert_eq!(
+            rib.rib_entries.len(),
+            1,
+            "the same key replaces, not appends"
+        );
+        assert_eq!(rib.rib_entries[0].path_id, Some(7));
+        assert_eq!(rib.rib_entries[0].originated_time, 1);
+    }
+
+    #[test]
     fn test_rib_encoder_rejects_mixed_path_id_presence() {
         for path_id_first in [true, false] {
             let mut encoder = MrtRibEncoder::new();
@@ -280,11 +337,15 @@ mod tests {
             encoder.process_elem(&elem).unwrap();
 
             elem.prefix.path_id = (!path_id_first).then_some(7);
+            elem.peer_ip = IpAddr::V4("10.0.0.2".parse().unwrap());
             let error = encoder.process_elem(&elem).unwrap_err();
             assert!(matches!(error, EncodingError::Unencodable { .. }));
 
-            // The rejected element must not have changed the encoder state.
-            let rib = rib_entries(encoder.export_bytes().unwrap());
+            // The rejected element must not have changed the encoder state, including the peer
+            // table: 10.0.0.2 was never accepted.
+            let bytes = encoder.export_bytes().unwrap();
+            assert_eq!(rib_peer_count(bytes.clone()), 1);
+            let rib = rib_entries(bytes);
             assert_eq!(rib.rib_entries.len(), 1);
             assert_eq!(rib.rib_entries[0].path_id, path_id_first.then_some(7));
         }
