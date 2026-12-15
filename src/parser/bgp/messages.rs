@@ -697,15 +697,11 @@ impl BgpUpdateMessage {
     /// <https://datatracker.ietf.org/doc/html/rfc4724#section-2>
     /// End-of-rib message is a special update message that contains no NLRI or withdrawal NLRI prefixes.
     pub fn is_end_of_rib(&self) -> bool {
-        // A message whose NLRI did not parse is not an EOR marker, even when the failed section
-        // leaves no prefixes behind. Treating it as one would make a consumer reset its route
-        // table on a broken message.
-        if self
-            .attributes
-            .validation_warnings()
-            .iter()
-            .any(|warning| matches!(warning, BgpValidationWarning::MalformedNlri { .. }))
-        {
+        // Any validation warning means the UPDATE is not a clean empty update or empty
+        // MP_UNREACH_NLRI: e.g. a malformed NLRI or truncated attribute section leaves no
+        // prefixes or attributes behind, but treating it as EOR would make a consumer reset its
+        // route table on a broken message.
+        if self.attributes.has_validation_warnings() {
             return false;
         }
 
@@ -797,6 +793,19 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use std::str::FromStr;
+
+    #[test]
+    fn test_truncated_attribute_section_is_not_end_of_rib() {
+        // Attribute section length is 3, but its first attribute header claims 6 bytes.
+        let msg = parse_bgp_update_message(
+            Bytes::from_static(&[0x00, 0x00, 0x00, 0x03, 0x80, 0x0f, 0x06]),
+            false,
+            &AsnLength::Bits32,
+        )
+        .unwrap();
+        assert!(msg.attributes.has_validation_warnings());
+        assert!(!msg.is_end_of_rib());
+    }
 
     #[test]
     fn test_malformed_nlri_is_not_end_of_rib() {
