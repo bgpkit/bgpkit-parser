@@ -286,11 +286,22 @@ impl<R: Read> BgpkitParser<R> {
             )
             .into());
         }
-        let (record, used_zebra_compat) =
-            mrt::mrt_record::parse_mrt_record_with_zebra_compat(&mut self.reader)?;
+        let parsed = mrt::mrt_record::parse_mrt_record_with_zebra_compat(&mut self.reader);
+        if let Err(error) = &parsed {
+            // A framing or body error can consume bytes before it fails; a later count would start
+            // from the shifted position. EOF is the one case where nothing was consumed.
+            if !matches!(error.error, ParserError::EofExpected) {
+                self.elem_view_state.advanced = true;
+            }
+        }
+        let (record, used_zebra_compat) = parsed?;
         if used_zebra_compat {
             self.warn_zebra_compat_once();
         }
+        // A caller that consumes records directly has already moved past the point where a total
+        // element count describes "this parser"; `count_elems` must refuse rather than report the
+        // remainder.
+        self.elem_view_state.advanced = true;
         Ok(record)
     }
 
@@ -314,13 +325,17 @@ impl<R: Read> BgpkitParser<R> {
                     })
                 }
             };
+            // Framing consumed a record, including one the filters skip below. A later count
+            // starts from the shifted position, so the parser has advanced either way.
+            self.elem_view_state.advanced = true;
             // Record-level predicates: a dump record covers one prefix; an update names one peer
             // and one time in its header. A record whose predicate is not decidable here falls
             // through to the general parser unchanged.
             if iters::elem_ref::record_excluded_by_filters(self, &header, body_len) {
                 continue;
             }
-            return self.parse_framed_record(header, raw_header.as_slice(), body_len);
+            let record = self.parse_framed_record(header, raw_header.as_slice(), body_len)?;
+            return Ok(record);
         }
     }
 

@@ -49,6 +49,21 @@ All notable changes to this project will be documented in this file.
 * **Fast element scan reports an invalid BGP marker**: `next_record_elems` and `count_elems` did
   not check the marker, so a message the regular paths report as malformed passed silently. Both
   now report the same warning once per served record.
+* **TABLE_DUMP_V2 RIB export keeps ADD-PATH routes distinct**: `MrtRibEncoder` keyed entries by peer
+  index alone, so two path identifiers for the same peer and prefix overwrote each other; a prefix
+  mixing entries with and without identifiers also produced a record the reader could not parse.
+  Entries are now keyed by peer index and path identifier, and a mixed prefix is rejected before
+  the peer table changes.
+* **Element-to-MRT UPDATE export supports ADD-PATH**: `MrtUpdatesEncoder` always wrote the
+  `MessageAs4` subtype, so an element carrying a path identifier failed the subtype consistency
+  check instead of exporting. The encoder now selects `MessageAs4Addpath` for those elements.
+* **Type 25 communities are visible through `Attributes::iter_communities`**: IPv6 address-specific
+  extended communities reached the element paths but were skipped by the attribute iterator, and
+  the attribute type had no category, so a synthesized attribute carried PARTIAL. The iterator now
+  yields `MetaCommunity::Ipv6Extended` and the type is optional transitive (RFC 5701 §2).
+* **`count_elems` refuses after direct record consumption**: `BgpkitParser::next_record` and the
+  record iterator did not mark the element view advanced, so a later `count_elems` returned only
+  the remaining records. Both paths now set the flag.
 
 ### Contributors
 

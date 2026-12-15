@@ -127,7 +127,7 @@
       }
     },
     {
-      "flag": "OPTIONAL | TRANSITIVE | PARTIAL",
+      "flag": "OPTIONAL | TRANSITIVE",
       "value": {
         "Ipv6AddressSpecificExtendedCommunities": [
           {
