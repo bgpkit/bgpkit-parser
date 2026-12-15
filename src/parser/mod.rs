@@ -286,8 +286,15 @@ impl<R: Read> BgpkitParser<R> {
             )
             .into());
         }
-        let (record, used_zebra_compat) =
-            mrt::mrt_record::parse_mrt_record_with_zebra_compat(&mut self.reader)?;
+        let parsed = mrt::mrt_record::parse_mrt_record_with_zebra_compat(&mut self.reader);
+        if let Err(error) = &parsed {
+            // A framing or body error can consume bytes before it fails; a later count would start
+            // from the shifted position. EOF is the one case where nothing was consumed.
+            if !matches!(error.error, ParserError::EofExpected) {
+                self.elem_view_state.advanced = true;
+            }
+        }
+        let (record, used_zebra_compat) = parsed?;
         if used_zebra_compat {
             self.warn_zebra_compat_once();
         }
@@ -318,6 +325,9 @@ impl<R: Read> BgpkitParser<R> {
                     })
                 }
             };
+            // Framing consumed a record, including one the filters skip below. A later count
+            // starts from the shifted position, so the parser has advanced either way.
+            self.elem_view_state.advanced = true;
             // Record-level predicates: a dump record covers one prefix; an update names one peer
             // and one time in its header. A record whose predicate is not decidable here falls
             // through to the general parser unchanged.
@@ -325,9 +335,6 @@ impl<R: Read> BgpkitParser<R> {
                 continue;
             }
             let record = self.parse_framed_record(header, raw_header.as_slice(), body_len)?;
-            // The record iterator has yielded a record, so a later `count_elems` can only see the
-            // remainder; mark the parser advanced for the same reason as `next_record`.
-            self.elem_view_state.advanced = true;
             return Ok(record);
         }
     }
