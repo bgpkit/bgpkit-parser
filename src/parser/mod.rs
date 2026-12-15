@@ -291,6 +291,10 @@ impl<R: Read> BgpkitParser<R> {
         if used_zebra_compat {
             self.warn_zebra_compat_once();
         }
+        // A caller that consumes records directly has already moved past the point where a total
+        // element count describes "this parser"; `count_elems` must refuse rather than report the
+        // remainder.
+        self.elem_view_state.advanced = true;
         Ok(record)
     }
 
@@ -320,7 +324,11 @@ impl<R: Read> BgpkitParser<R> {
             if iters::elem_ref::record_excluded_by_filters(self, &header, body_len) {
                 continue;
             }
-            return self.parse_framed_record(header, raw_header.as_slice(), body_len);
+            let record = self.parse_framed_record(header, raw_header.as_slice(), body_len)?;
+            // The record iterator has yielded a record, so a later `count_elems` can only see the
+            // remainder; mark the parser advanced for the same reason as `next_record`.
+            self.elem_view_state.advanced = true;
+            return Ok(record);
         }
     }
 
