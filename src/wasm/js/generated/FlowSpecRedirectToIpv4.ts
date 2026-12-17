@@ -6,7 +6,8 @@
  * Transitive IPv4-address-specific extended community, subtype 0x0c. The
  * 4-octet Global Administrator sub-field is the redirection target IPv4
  * address and the least significant bit of the 2-octet Local Administrator
- * sub-field is the C (copy) bit.
+ * sub-field is the C (copy) bit. The reserved Local Administrator bits are
+ * ignored on receipt and written as zero on encode.
  */
 export type FlowSpecRedirectToIpv4 = { 
 /**
