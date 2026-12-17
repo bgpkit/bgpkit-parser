@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 * **BGP Next Hop-Dependent Characteristics (NHC) attribute support** ([RFC 10093](https://datatracker.ietf.org/doc/html/rfc10093)): path attribute type 39 now parses into `AttributeValue::Nhc(NhcAttribute)` and re-encodes byte-identically instead of falling into the `Unknown` catch-all. The header keeps `afi`, `safi` and `next_hop` as carried; characteristic code 3 (BGPID) decodes to `NhcCharacteristic::BgpId { bgp_identifier, asn }`, all other codes stay `NhcCharacteristic::Unknown { code, value }`. Malformed values fall back to raw retention with an `OptionalAttributeError` finding (RFC 7606 attribute discard, per RFC 10093 §2.4), and the encoder refuses values it cannot represent. A decoded NHC is no longer listed in `BgpElem::unknown`; downstream exhaustive matches on `AttributeValue` and `AttrType` need a new arm.
+* **Send Hold Timer Expired NOTIFICATION error**: BGP NOTIFICATION error code 8 ([RFC 9687](https://datatracker.ietf.org/doc/html/rfc9687)) now decodes to `BgpError::SendHoldTimerExpired(u8)` instead of `BgpError::Unknown(8, subcode)`. Downstream exhaustive matches on `BgpError` need a new arm.
 
 ### Fixed
 

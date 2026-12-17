@@ -16,6 +16,8 @@ pub enum BgpErrorCode {
     FiniteStateMachineError = 5,
     CeaseNotification = 6,
     RouteFreshError = 7,
+    /// Send Hold Timer Expired - RFC 9687
+    SendHoldTimerExpired = 8,
     #[num_enum(catch_all)]
     Unknown(u8),
 }
@@ -37,6 +39,8 @@ pub enum BgpError {
     FiniteStateMachineError(FiniteStateMachineError),
     CeaseNotification(CeaseNotification),
     RouteFreshError(RouteRefreshError),
+    /// Send Hold Timer Expired - RFC 9687. No subcodes are assigned.
+    SendHoldTimerExpired(u8),
     Unknown(u8, u8),
 }
 
@@ -59,6 +63,7 @@ impl BgpError {
             BgpErrorCode::RouteFreshError => {
                 BgpError::RouteFreshError(RouteRefreshError::from(subcode))
             }
+            BgpErrorCode::SendHoldTimerExpired => BgpError::SendHoldTimerExpired(subcode),
             BgpErrorCode::Unknown(_) => {
                 warn!(
                     "error parsing BGP notification error code: {}, subcode: {}",
@@ -79,6 +84,7 @@ impl BgpError {
             BgpError::FiniteStateMachineError(v) => (5, (*v).into()),
             BgpError::CeaseNotification(v) => (6, (*v).into()),
             BgpError::RouteFreshError(v) => (7, (*v).into()),
+            BgpError::SendHoldTimerExpired(v) => (8, *v),
             BgpError::Unknown(code, subcode) => (*code, *subcode),
         }
     }
@@ -454,6 +460,10 @@ mod tests {
             BgpError::RouteFreshError(RouteRefreshError::Unknown(2))
         );
 
-        assert_eq!(BgpError::new(8, 2), BgpError::Unknown(8, 2));
+        assert_eq!(BgpError::new(8, 0), BgpError::SendHoldTimerExpired(0));
+        // subcode should not matter here
+        assert_eq!(BgpError::new(8, 1), BgpError::SendHoldTimerExpired(1));
+
+        assert_eq!(BgpError::new(9, 2), BgpError::Unknown(9, 2));
     }
 }
