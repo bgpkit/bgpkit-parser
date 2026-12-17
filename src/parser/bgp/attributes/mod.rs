@@ -18,6 +18,7 @@ mod attr_35_otc;
 mod attr_36_domain_path;
 mod attr_37_sfp;
 mod attr_38_bfd_discriminator;
+mod attr_39_nhc;
 mod attr_40_bgp_prefix_sid;
 mod attr_41_bier;
 
@@ -82,6 +83,7 @@ use crate::parser::bgp::attributes::attr_37_sfp::{encode_sfp, parse_sfp};
 use crate::parser::bgp::attributes::attr_38_bfd_discriminator::{
     encode_bfd_discriminator, parse_bfd_discriminator,
 };
+use crate::parser::bgp::attributes::attr_39_nhc::{encode_nhc, parse_nhc};
 use crate::parser::bgp::attributes::attr_40_bgp_prefix_sid::{
     encode_bgp_prefix_sid, parse_bgp_prefix_sid,
 };
@@ -115,7 +117,10 @@ fn validate_attribute_flags(
         | AttrType::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES
         | AttrType::LARGE_COMMUNITIES
         | AttrType::ONLY_TO_CUSTOMER
-        | AttrType::BGP_DOMAIN_PATH => AttrFlags::OPTIONAL | AttrFlags::TRANSITIVE,
+        | AttrType::BGP_DOMAIN_PATH
+        | AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC => {
+            AttrFlags::OPTIONAL | AttrFlags::TRANSITIVE
+        }
         // LOCAL_PREFERENCE is well-known mandatory for IBGP
         AttrType::LOCAL_PREFERENCE => AttrFlags::TRANSITIVE,
         // Unknown or development attributes
@@ -355,7 +360,8 @@ fn validate_attribute_length(
         | AttrType::LARGE_COMMUNITIES
         | AttrType::CLUSTER_LIST
         | AttrType::MP_REACHABLE_NLRI
-        | AttrType::MP_UNREACHABLE_NLRI => None,
+        | AttrType::MP_UNREACHABLE_NLRI
+        | AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC => None,
         _ => None, // Unknown attributes
     };
 
@@ -664,6 +670,7 @@ pub fn parse_attributes(
                 AttrType::TRAFFIC_ENGINEERING => parse_traffic_engineering(attr_data),
                 AttrType::BGP_LS_ATTRIBUTE => parse_link_state_attribute(attr_data),
                 AttrType::BGP_DOMAIN_PATH => parse_domain_path(attr_data),
+                AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC => parse_nhc(attr_data),
                 AttrType::SFP_ATTRIBUTE => parse_sfp(attr_data),
                 AttrType::BFD_DISCRIMINATOR => parse_bfd_discriminator(attr_data),
                 AttrType::BGP_PREFIX_SID => parse_bgp_prefix_sid(attr_data),
@@ -807,6 +814,7 @@ impl Attribute {
                 }
                 AttributeValue::TrafficEngineering(v) => encode_traffic_engineering(v, b)?,
                 AttributeValue::DomainPath(v) => encode_domain_path(v, b)?,
+                AttributeValue::Nhc(v) => encode_nhc(v, b)?,
                 AttributeValue::BfdDiscriminator(v) => encode_bfd_discriminator(v, b)?,
                 AttributeValue::BgpPrefixSid(v) => encode_bgp_prefix_sid(v, b)?,
                 AttributeValue::Bier(v) => encode_bier(v, b)?,
@@ -1335,6 +1343,18 @@ mod tests {
                 ],
                 "BGP Domain Path",
             ),
+            (
+                vec![
+                    0xc0, 0x27, 0x14, // Next Hop-Dependent Characteristics, 20-octet value
+                    0x00, 0x01, // AFI: IPv4
+                    0x01, // SAFI: unicast
+                    0x04, // Next Hop Len: 4
+                    0xc0, 0x00, 0x02, 0x01, // Next Hop: 192.0.2.1
+                    0x00, 0x03, 0x00, 0x08, // Characteristic Code 3 (BGPID), Length 8
+                    0xc0, 0x00, 0x02, 0x09, 0x00, 0x00, 0xfd, 0xe8,
+                ],
+                "NHC",
+            ),
         ];
 
         for (wire, name) in cases {
@@ -1347,7 +1367,8 @@ mod tests {
                 | ("BGP Prefix-SID", AttributeValue::BgpPrefixSid(_))
                 | ("BIER", AttributeValue::Bier(_))
                 | ("SFP", AttributeValue::Sfp(_))
-                | ("BGP Domain Path", AttributeValue::DomainPath(_)) => {}
+                | ("BGP Domain Path", AttributeValue::DomainPath(_))
+                | ("NHC", AttributeValue::Nhc(_)) => {}
                 (_, value) => panic!("unexpected value for {name}: {value:?}"),
             }
             assert_eq!(

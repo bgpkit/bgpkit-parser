@@ -168,6 +168,24 @@ mod tests {
         );
     }
 
+    /// A zero-length String TLV is a complete 4-octet TLV and stays in the list.
+    #[test]
+    fn empty_string_tlv_is_kept() {
+        let mut data = Bytes::copy_from_slice(&[
+            0, 0, // info_type: String
+            0, 0, // info_len: 0
+        ]);
+
+        let result = parse_termination_message(&mut data).unwrap();
+        assert_eq!(result.tlvs.len(), 1);
+        assert_eq!(result.tlvs[0].info_type, TerminationTlvType::String);
+        assert_eq!(result.tlvs[0].info_len, 0);
+        assert_eq!(
+            result.tlvs[0].info_value,
+            TerminationTlvValue::String(String::new())
+        );
+    }
+
     /// A TLV's declared length is its frame. A Reason TLV that declares four octets while its value
     /// has two used to be accepted and leave the parser two octets out of step.
     #[test]

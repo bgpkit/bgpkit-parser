@@ -46,17 +46,17 @@ pub enum InitiationTlvType {
 pub fn parse_initiation_message(data: &mut Bytes) -> Result<InitiationMessage, ParserBmpError> {
     let mut tlvs = vec![];
 
-    while data.remaining() > 4 {
+    while data.remaining() >= 4 {
         let info_type = InitiationTlvType::from(data.read_u16()?);
-        let info_len = data.read_u16()?;
-        if data.remaining() < info_len as usize {
-            // not enough bytes to read
-            break;
-        }
-        let info = data.read_n_bytes_to_string(info_len as usize)?;
+        let info_len = data.read_u16()? as usize;
+        data.has_n_remaining(info_len)?;
+        // The declared length is the frame: a value that runs past it leaves the next TLV out of
+        // step, and a short frame is an error rather than TLVs returned with the trailer dropped.
+        let mut value_data = data.split_to(info_len);
+        let info = value_data.read_n_bytes_to_string(info_len)?;
         tlvs.push(InitiationTlv {
             info_type,
-            info_len,
+            info_len: info_len as u16,
             info,
         });
     }
@@ -111,6 +111,39 @@ mod tests {
         assert_eq!(result.tlvs[1].info_type, InitiationTlvType::Unknown(255));
         assert_eq!(result.tlvs[1].info_len, 3);
         assert_eq!(result.tlvs[1].info, "Foo");
+    }
+
+    /// A zero-length String TLV is a complete 4-octet TLV. The old loop bound (`remaining() > 4`)
+    /// stopped before it, so a message ending with one lost the TLV.
+    #[test]
+    fn empty_tlv_at_end_is_kept() {
+        let mut buffer = BytesMut::new();
+        buffer.put_u16(1); // SysDescr
+        buffer.put_u16(4);
+        buffer.put_slice(b"Test");
+        buffer.put_u16(0); // String TLV
+        buffer.put_u16(0); // zero-length value
+
+        let mut bytes = buffer.freeze();
+        let result = parse_initiation_message(&mut bytes).unwrap();
+
+        assert_eq!(result.tlvs.len(), 2);
+        assert_eq!(result.tlvs[1].info_type, InitiationTlvType::String);
+        assert_eq!(result.tlvs[1].info_len, 0);
+        assert_eq!(result.tlvs[1].info, "");
+    }
+
+    /// A value that runs past the end of the message used to stop the loop and return the TLVs
+    /// read so far with the trailer dropped in silence.
+    #[test]
+    fn tlv_value_past_end_is_an_error() {
+        let mut buffer = BytesMut::new();
+        buffer.put_u16(1); // SysDescr
+        buffer.put_u16(5); // declared length
+        buffer.put_slice(b"Tes"); // only 3 octets present
+
+        let mut bytes = buffer.freeze();
+        assert!(parse_initiation_message(&mut bytes).is_err());
     }
 
     #[test]

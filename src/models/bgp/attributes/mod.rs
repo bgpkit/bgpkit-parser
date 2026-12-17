@@ -96,6 +96,8 @@ pub enum AttrType {
     BGP_DOMAIN_PATH = 36,
     SFP_ATTRIBUTE = 37,
     BFD_DISCRIMINATOR = 38,
+    /// Next Hop-Dependent Characteristics - RFC 10093
+    NEXT_HOP_DEPENDENT_CHARACTERISTIC = 39,
     BGP_PREFIX_SID = 40,
     BIER = 41,
     ATTR_SET = 128,
@@ -708,6 +710,72 @@ pub struct SfpAttribute {
     pub tlvs: Vec<RawTlv8Ext>,
 }
 
+/// Next Hop-Dependent Characteristics (NHC) Attribute - RFC 10093
+///
+/// Optional transitive attribute (type code 39) carrying characteristics of
+/// the next hop that apply to the routes advertised in the same UPDATE. The
+/// header's AFI, SAFI and next hop bytes are kept as carried: RFC 4760 §3
+/// defines those fields and the next hop length varies with the family.
+///
+/// Characteristics this crate does not decode stay in
+/// [`NhcCharacteristic::Unknown`] with their bytes. Malformed values are
+/// retained raw through the shared RFC 7606 path, with the attribute-discard
+/// disposition of RFC 10093 §2.4. A decoded NHC is no longer reported in
+/// `BgpElem::unknown`; read it from the record attributes.
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NhcAttribute {
+    /// Address Family Identifier from the NHC header.
+    pub afi: u16,
+    /// Subsequent Address Family Identifier from the NHC header.
+    pub safi: u8,
+    /// Network address of the next hop, exactly as carried (length is implied by `len()`).
+    pub next_hop: Vec<u8>,
+    /// Characteristic TLVs in wire order.
+    pub characteristics: Vec<NhcCharacteristic>,
+}
+
+/// One Characteristic TLV of a Next Hop-Dependent Characteristics attribute - RFC 10093
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum NhcCharacteristic {
+    /// BGP Identifier characteristic (code 3, RFC 10093 §3).
+    ///
+    /// A TLV whose length is not 8 octets, or whose BGP Identifier is zero, stays
+    /// in [`NhcCharacteristic::Unknown`]: §3.4 disregards such a TLV only.
+    BgpId {
+        /// 4-octet BGP Identifier.
+        bgp_identifier: BgpIdentifier,
+        /// 4-octet AS Number of the speaker that owns the BGP Identifier.
+        asn: Asn,
+    },
+    /// Any characteristic this crate does not decode, with code and value bytes kept.
+    Unknown {
+        /// Characteristic Code from the TLV header.
+        code: u16,
+        /// Characteristic Value bytes, exactly as carried.
+        value: Vec<u8>,
+    },
+}
+
+impl NhcAttribute {
+    /// The first BGP Identifier characteristic (code 3), if any.
+    ///
+    /// RFC 10093 §3.4 says receivers disregard any BGPID TLV after the first,
+    /// and a BGPID whose identifier is zero is malformed and disregarded too.
+    pub fn bgp_id(&self) -> Option<(BgpIdentifier, Asn)> {
+        self.characteristics
+            .iter()
+            .find_map(|characteristic| match characteristic {
+                NhcCharacteristic::BgpId {
+                    bgp_identifier,
+                    asn,
+                } if !bgp_identifier.is_unspecified() => Some((*bgp_identifier, *asn)),
+                NhcCharacteristic::BgpId { .. } | NhcCharacteristic::Unknown { .. } => None,
+            })
+    }
+}
+
 /// BGP Domain Path (D-PATH) Attribute - RFC 10039
 ///
 /// Optional transitive attribute listing the sequence of domains through
@@ -879,6 +947,9 @@ pub enum AttributeValue {
     /// BGP Domain Path (D-PATH) attribute - RFC 10039
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>"))]
     DomainPath(DomainPathAttribute),
+    /// Next Hop-Dependent Characteristics (NHC) attribute - RFC 10093
+    #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>"))]
+    Nhc(NhcAttribute),
     Development(Vec<u8>),
     Raw(AttrRaw),
     Deprecated(AttrRaw),
@@ -948,6 +1019,7 @@ impl AttributeValue {
             AttributeValue::Bier(_) => AttrType::BIER,
             AttributeValue::Sfp(_) => AttrType::SFP_ATTRIBUTE,
             AttributeValue::DomainPath(_) => AttrType::BGP_DOMAIN_PATH,
+            AttributeValue::Nhc(_) => AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC,
             AttributeValue::Development(_) => AttrType::DEVELOPMENT,
             AttributeValue::Raw(x) | AttributeValue::Deprecated(x) | AttributeValue::Unknown(x) => {
                 x.attr_type()
@@ -997,6 +1069,7 @@ impl AttributeValue {
             AttributeValue::Bier(_) => Some(OptionalTransitive),
             AttributeValue::Sfp(_) => Some(OptionalTransitive),
             AttributeValue::DomainPath(_) => Some(OptionalTransitive),
+            AttributeValue::Nhc(_) => Some(OptionalTransitive),
             AttributeValue::AttrSet(_) => Some(OptionalTransitive),
             _ => None,
         }
@@ -1349,6 +1422,27 @@ mod tests {
         assert_eq!(
             AttributeValue::DomainPath(DomainPathAttribute { segments: vec![] }).attr_category(),
             Some(AttributeCategory::OptionalTransitive)
+        );
+        // Next Hop-Dependent Characteristics (RFC 10093): Optional Transitive
+        assert_eq!(
+            AttributeValue::Nhc(NhcAttribute {
+                afi: 1,
+                safi: 1,
+                next_hop: vec![],
+                characteristics: vec![],
+            })
+            .attr_category(),
+            Some(AttributeCategory::OptionalTransitive)
+        );
+        assert_eq!(
+            AttributeValue::Nhc(NhcAttribute {
+                afi: 1,
+                safi: 1,
+                next_hop: vec![],
+                characteristics: vec![],
+            })
+            .attr_type(),
+            AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC
         );
     }
 

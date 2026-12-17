@@ -60,6 +60,11 @@ pub fn parse_route_mirroring(
         if !value_data.is_empty() {
             return Err(ParserBmpError::CorruptedBmpMessage);
         }
+        let is_bgp_message = matches!(value, RouteMirroringValue::BgpMessage(_));
+        if is_bgp_message && data.has_remaining() {
+            // RFC 7854 section 4.7: a BGP Message TLV MUST occur last in the TLV list.
+            return Err(ParserBmpError::CorruptedBmpMessage);
+        }
         tlvs.push(RouteMirroringTlv {
             info_len: info_len as u16,
             value,
@@ -122,6 +127,46 @@ mod tests {
             }
             _ => panic!("Expected RouteMirroringValue::Information"),
         }
+    }
+
+    /// RFC 7854 section 4.7: the BGP Message TLV MUST occur last in the TLV list.
+    #[test]
+    fn bgp_message_must_be_last() {
+        let bgp_message = BgpMessage::Open(BgpOpenMessage {
+            version: 4,
+            asn: Asn::new_32bit(1),
+            hold_time: 180,
+            bgp_identifier: Ipv4Addr::new(192, 0, 2, 1),
+            extended_length: false,
+            opt_params: vec![],
+        });
+        let bgp_message_bytes = bgp_message.encode(AsnLength::Bits32).unwrap();
+
+        // A BGP Message TLV followed by another TLV is rejected.
+        let mut message = BytesMut::new();
+        message.put_u16(0); // BGP Message
+        message.put_u16(bgp_message_bytes.len() as u16);
+        message.put_slice(&bgp_message_bytes);
+        message.put_u16(1); // Information
+        message.put_u16(2);
+        message.put_u16(1); // MessageLost
+        let mut data = message.freeze();
+        assert!(matches!(
+            parse_route_mirroring(&mut data, &AsnLength::Bits32, None),
+            Err(ParserBmpError::CorruptedBmpMessage)
+        ));
+
+        // The same TLV after an Information TLV is valid: only the BGP Message TLV is constrained.
+        let mut message = BytesMut::new();
+        message.put_u16(1); // Information
+        message.put_u16(2);
+        message.put_u16(1); // MessageLost
+        message.put_u16(0); // BGP Message
+        message.put_u16(bgp_message_bytes.len() as u16);
+        message.put_slice(&bgp_message_bytes);
+        let mut data = message.freeze();
+        let result = parse_route_mirroring(&mut data, &AsnLength::Bits32, None).unwrap();
+        assert_eq!(result.tlvs.len(), 2);
     }
 
     /// A TLV's declared length is its frame. An Information TLV that declares four octets while its

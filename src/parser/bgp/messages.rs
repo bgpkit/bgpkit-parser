@@ -1282,6 +1282,16 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_bgp_notification_send_hold_timer_expired() {
+        // RFC 9687 registers error code 8, Send Hold Timer Expired, with no subcodes.
+        let bytes = Bytes::from_static(&[0x08, 0x00]);
+        let msg = parse_bgp_notification_message(bytes).unwrap();
+        assert_eq!(msg.error, BgpError::SendHoldTimerExpired(0));
+        assert!(msg.data.is_empty());
+        assert_eq!(msg.encode(), Bytes::from_static(&[0x08, 0x00]));
+    }
+
+    #[test]
     fn test_encode_bgp_notification_messsage() {
         let msg = BgpNotificationMessage {
             error: BgpError::MessageHeaderError(MessageHeaderError::BAD_MESSAGE_LENGTH),
