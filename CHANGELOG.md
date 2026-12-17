@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+* **BGP Next Hop-Dependent Characteristics (NHC) attribute support** ([RFC 10093](https://datatracker.ietf.org/doc/html/rfc10093)): path attribute type 39 now parses into `AttributeValue::Nhc(NhcAttribute)` and re-encodes byte-identically instead of falling into the `Unknown` catch-all. The header keeps `afi`, `safi` and `next_hop` as carried; characteristic code 3 (BGPID) decodes to `NhcCharacteristic::BgpId { bgp_identifier, asn }`, all other codes stay `NhcCharacteristic::Unknown { code, value }`. Malformed values fall back to raw retention with an `OptionalAttributeError` finding (RFC 7606 attribute discard, per RFC 10093 §2.4), and the encoder refuses values it cannot represent. A decoded NHC is no longer listed in `BgpElem::unknown`; downstream exhaustive matches on `AttributeValue` and `AttrType` need a new arm.
 * **Send Hold Timer Expired NOTIFICATION error**: BGP NOTIFICATION error code 8 ([RFC 9687](https://datatracker.ietf.org/doc/html/rfc9687)) now decodes to `BgpError::SendHoldTimerExpired(u8)` instead of `BgpError::Unknown(8, subcode)`. Downstream exhaustive matches on `BgpError` need a new arm.
 
 ### Fixed
@@ -20,6 +21,18 @@ All notable changes to this project will be documented in this file.
   and still classified the UPDATE as End-of-RIB. A short trailing fragment now records a
   `MalformedAttributeList` warning
   ([#407](https://github.com/bgpkit/bgpkit-parser/pull/407) by @digizeph).
+* **BMPv3 TLV framing drops a trailing zero-length TLV**: the Initiation loop stopped while four
+  octets remained, so a final empty TLV was lost, and a declared value that ran past the message
+  returned the TLVs read so far with the trailer dropped. The loop now parses while at least four
+  octets remain, keeps empty TLVs, and rejects a value that overruns the message
+  ([#410](https://github.com/bgpkit/bgpkit-parser/pull/410) by @digizeph).
+* **Route Mirroring accepts a BGP Message TLV that is not last**: RFC 7854 section 4.7 requires
+  the BGP Message TLV to occur last in the TLV list. A TLV following it is now a framing error
+  ([#410](https://github.com/bgpkit/bgpkit-parser/pull/410) by @digizeph).
+* **Peer Up and Peer Down RFC 7854 checks**: Peer Up consumes the full 16-octet Local Address for
+  Link-State and L2VPN, warns on non-zero IPv4 padding or a non-OPEN message in either OPEN field,
+  and Peer Down rejects the reserved reason 0 and trailing octets after reasons 4 and 5
+  ([#410](https://github.com/bgpkit/bgpkit-parser/pull/410) by @digizeph).
 
 ## v0.25.2 - 2026-12-15
 

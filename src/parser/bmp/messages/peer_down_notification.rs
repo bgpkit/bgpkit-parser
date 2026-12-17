@@ -29,10 +29,9 @@ pub fn parse_peer_down_notification(
     let reason = PeerDownReason::try_from(data.read_u8()?)?;
     let bytes_left = data.remaining();
     let data: Option<Vec<u8>> = match reason {
-        PeerDownReason::Reserved => match bytes_left {
-            0 => None,
-            _ => Some(data.read_n_bytes(bytes_left)?),
-        },
+        // RFC 7854 section 4.9 defines reasons 1 through 5 (RFC 9069 adds 6); 0 is reserved and
+        // has no defined data field, so a message carrying it is malformed.
+        PeerDownReason::Reserved => return Err(ParserBmpError::UnknownTlvValue),
         PeerDownReason::LocalSystemClosedNotificationPduFollows => {
             /*
             The local system closed the session.  Following the
@@ -67,6 +66,9 @@ pub fn parse_peer_down_notification(
             the transport session, so in some cases both the local and remote
             systems might consider this to apply.
              */
+            if bytes_left > 0 {
+                return Err(ParserBmpError::CorruptedBmpMessage);
+            }
             None
         }
         PeerDownReason::PeerDeConfigured => {
@@ -77,6 +79,9 @@ pub fn parse_peer_down_notification(
             does indicate that the monitoring station will not receive updates
             for the peer.
              */
+            if bytes_left > 0 {
+                return Err(ParserBmpError::CorruptedBmpMessage);
+            }
             None
         }
         PeerDownReason::LocalSystemClosedTlvDataFollows => {
@@ -186,5 +191,41 @@ mod tests {
         let mut data = data.freeze();
         let result = parse_peer_down_notification(&mut data);
         assert!(result.is_err());
+    }
+
+    /// Reason 0 is reserved by RFC 7854 section 4.9 and is not a valid Peer Down reason.
+    #[test]
+    fn test_parse_peer_down_reserved_reason_is_an_error() {
+        let mut data = bytes::BytesMut::new();
+        data.put_u8(0);
+        let mut data = data.freeze();
+        assert!(matches!(
+            parse_peer_down_notification(&mut data),
+            Err(ParserBmpError::UnknownTlvValue)
+        ));
+
+        let mut data = bytes::BytesMut::new();
+        data.put_u8(0);
+        data.put_slice(&[0u8; 4]);
+        let mut data = data.freeze();
+        assert!(parse_peer_down_notification(&mut data).is_err());
+    }
+
+    /// Reasons 4 and 5 carry no Data field; trailing octets are a framing error, not a payload.
+    #[test]
+    fn test_parse_peer_down_no_data_reasons_reject_trailing_bytes() {
+        for reason in [4u8, 5u8] {
+            let mut data = bytes::BytesMut::new();
+            data.put_u8(reason);
+            data.put_u8(0);
+            let mut data = data.freeze();
+            assert!(
+                matches!(
+                    parse_peer_down_notification(&mut data),
+                    Err(ParserBmpError::CorruptedBmpMessage)
+                ),
+                "reason {reason} with trailing bytes should be rejected"
+            );
+        }
     }
 }

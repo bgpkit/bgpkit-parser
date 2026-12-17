@@ -805,6 +805,11 @@ fn attribute_edge_cases_match_the_owned_path() {
     let valid_path = as_path(&[(2, &[64501, 15169])]);
     let mut bad_segment = vec![9u8, 1];
     bad_segment.extend_from_slice(&64501u32.to_be_bytes());
+    // A valid NHC value: AFI 1, SAFI 1, IPv4 next hop 192.0.2.1, one BGPID TLV.
+    let nhc = vec![
+        0x00, 0x01, 0x01, 0x04, 0xc0, 0x00, 0x02, 0x01, 0x00, 0x03, 0x00, 0x08, 0xc0, 0x00, 0x02,
+        0x09, 0x00, 0x00, 0xfd, 0xe8,
+    ];
 
     let cases: Vec<(&str, Vec<u8>, u16, usize)> = vec![
         (
@@ -822,6 +827,18 @@ fn attribute_edge_cases_match_the_owned_path() {
         (
             "valid AS_PATH followed by an invalid segment type",
             block(&[(1, &[0]), (2, &valid_path), (2, &bad_segment)]),
+            1,
+            1,
+        ),
+        (
+            "typed NHC is not kept in unknown",
+            block(&[(1, &[0]), (2, &valid_path), (39, &nhc)]),
+            1,
+            1,
+        ),
+        (
+            "malformed NHC stays in unknown",
+            block(&[(1, &[0]), (2, &valid_path), (39, &[0x00, 0x01])]),
             1,
             1,
         ),

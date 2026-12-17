@@ -42,6 +42,7 @@ fn attr_name(code: u8) -> &'static str {
         36 => "BGP_DOMAIN_PATH",
         37 => "SFP",
         38 => "BFD_DISCRIMINATOR",
+        39 => "NEXT_HOP_DEPENDENT_CHARACTERISTIC",
         40 => "BGP_PREFIX_SID",
         41 => "BIER",
         _ => "ATTRIBUTE",
