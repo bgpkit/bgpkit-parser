@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+* **Flow Specification Redirect-to-IP extended communities** ([RFC 10085](https://datatracker.ietf.org/doc/html/rfc10085)): transitive IPv4-address-specific extended communities with subtype 0x0c now parse into `ExtendedCommunity::FlowSpecRedirectToIpv4(FlowSpecRedirectToIpv4 { target, copy })` and re-encode byte-identically; `community_type()` stays `TransitiveIpv4Addr`. The IPv6 form (attribute 25, type 0x000c) is decoded by the new `Ipv6AddrExtCommunity::flowspec_redirect_to_ipv6()` accessor, returning the target address and the C bit. Display and serde of the IPv4 subtype change; downstream exhaustive matches on `ExtendedCommunity` need a new arm.
+
 ### Fixed
 
 * **A truncated attribute section is not an End-of-RIB marker**: an UPDATE whose first attribute
