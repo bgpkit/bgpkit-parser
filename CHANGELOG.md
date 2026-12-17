@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+* **Send Hold Timer Expired NOTIFICATION error**: BGP NOTIFICATION error code 8 ([RFC 9687](https://datatracker.ietf.org/doc/html/rfc9687)) now decodes to `BgpError::SendHoldTimerExpired(u8)` instead of `BgpError::Unknown(8, subcode)`. Downstream exhaustive matches on `BgpError` need a new arm.
+
 ### Fixed
 
 * **A truncated attribute section is not an End-of-RIB marker**: an UPDATE whose first attribute
