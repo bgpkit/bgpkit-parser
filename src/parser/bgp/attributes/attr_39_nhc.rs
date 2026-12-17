@@ -57,7 +57,7 @@ pub fn parse_nhc(mut input: Bytes) -> Result<AttributeValue, ParserError> {
                 input.remaining()
             )));
         }
-        let value = input.split_to(length).to_vec();
+        let value = input.split_to(length);
         characteristics.push(decode_characteristic(code, value));
     }
 
@@ -80,12 +80,12 @@ pub fn parse_nhc(mut input: Bytes) -> Result<AttributeValue, ParserError> {
 
 /// Decode one Characteristic TLV value; anything outside RFC 10093's BGPID
 /// shape stays opaque. A malformed BGPID TLV is disregarded (§3.4), not an error.
-fn decode_characteristic(code: u16, value: Vec<u8>) -> NhcCharacteristic {
-    if code == BGPID_CODE && value.len() == BGPID_LENGTH {
+fn decode_characteristic(code: u16, raw: Bytes) -> NhcCharacteristic {
+    if code == BGPID_CODE && raw.len() == BGPID_LENGTH {
         let mut id = [0u8; 4];
         let mut asn = [0u8; 4];
-        id.copy_from_slice(&value[..4]);
-        asn.copy_from_slice(&value[4..]);
+        id.copy_from_slice(&raw[..4]);
+        asn.copy_from_slice(&raw[4..]);
         let bgp_identifier = BgpIdentifier::from(id);
         if !bgp_identifier.is_unspecified() {
             return NhcCharacteristic::BgpId {
@@ -94,7 +94,10 @@ fn decode_characteristic(code: u16, value: Vec<u8>) -> NhcCharacteristic {
             };
         }
     }
-    NhcCharacteristic::Unknown { code, value }
+    NhcCharacteristic::Unknown {
+        code,
+        value: raw.to_vec(),
+    }
 }
 
 /// Encode an NHC attribute value.
@@ -133,6 +136,12 @@ pub fn encode_nhc(attr: &NhcAttribute, buf: &mut BytesMut) -> Result<(), Encodin
                 bgp_identifier,
                 asn,
             } => {
+                if bgp_identifier.is_unspecified() {
+                    return Err(EncodingError::unencodable(
+                        "BGP Next Hop-Dependent Characteristics BGPID characteristic",
+                        "the BGP Identifier must not be zero (RFC 10093 §3.4)",
+                    ));
+                }
                 buf.put_u16(BGPID_CODE);
                 buf.put_u16(BGPID_LENGTH as u16);
                 buf.put_slice(&bgp_identifier.octets());
@@ -307,6 +316,52 @@ mod tests {
             }
             value => panic!("expected NHC, got {value:?}"),
         }
+    }
+
+    #[test]
+    fn test_nhc_bgp_id_returns_first_instance() {
+        // RFC 10093 §3.4: instances beyond the first valid BGPID are disregarded.
+        let mut wire = vec![0x00, 0x01, 0x01, 0x04, 0xc0, 0x00, 0x02, 0x01];
+        wire.extend_from_slice(&[
+            0x00, 0x03, 0x00, 0x08, 0xc0, 0x00, 0x02, 0x09, 0x00, 0x00, 0xfd, 0xe8,
+        ]);
+        wire.extend_from_slice(&[
+            0x00, 0x03, 0x00, 0x08, 0xc0, 0x00, 0x02, 0x0a, 0x00, 0x00, 0xfd, 0xe9,
+        ]);
+        let input = Bytes::from(wire);
+
+        match parse_nhc(input.clone()).unwrap() {
+            AttributeValue::Nhc(attr) => {
+                assert_eq!(attr.characteristics.len(), 2);
+                assert_eq!(
+                    attr.bgp_id(),
+                    Some((BgpIdentifier::from([192, 0, 2, 9]), Asn::new_32bit(65000)))
+                );
+                let mut buf = BytesMut::new();
+                encode_nhc(&attr, &mut buf).unwrap();
+                assert_eq!(buf.freeze(), input);
+            }
+            value => panic!("expected NHC, got {value:?}"),
+        }
+    }
+
+    #[test]
+    fn test_nhc_zero_bgp_identifier_is_rejected_on_encode() {
+        let attr = NhcAttribute {
+            afi: 1,
+            safi: 1,
+            next_hop: vec![192, 0, 2, 1],
+            characteristics: vec![NhcCharacteristic::BgpId {
+                bgp_identifier: BgpIdentifier::from([0, 0, 0, 0]),
+                asn: Asn::new_32bit(65000),
+            }],
+        };
+        assert_eq!(attr.bgp_id(), None);
+        let mut buf = BytesMut::new();
+        assert!(matches!(
+            encode_nhc(&attr, &mut buf),
+            Err(EncodingError::Unencodable { .. })
+        ));
     }
 
     #[test]

@@ -761,7 +761,8 @@ pub enum NhcCharacteristic {
 impl NhcAttribute {
     /// The first BGP Identifier characteristic (code 3), if any.
     ///
-    /// RFC 10093 §3.4 says receivers disregard any BGPID TLV after the first.
+    /// RFC 10093 §3.4 says receivers disregard any BGPID TLV after the first,
+    /// and a BGPID whose identifier is zero is malformed and disregarded too.
     pub fn bgp_id(&self) -> Option<(BgpIdentifier, Asn)> {
         self.characteristics
             .iter()
@@ -769,8 +770,8 @@ impl NhcAttribute {
                 NhcCharacteristic::BgpId {
                     bgp_identifier,
                     asn,
-                } => Some((*bgp_identifier, *asn)),
-                NhcCharacteristic::Unknown { .. } => None,
+                } if !bgp_identifier.is_unspecified() => Some((*bgp_identifier, *asn)),
+                NhcCharacteristic::BgpId { .. } | NhcCharacteristic::Unknown { .. } => None,
             })
     }
 }
