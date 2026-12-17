@@ -116,11 +116,20 @@ pub(crate) fn parse_extended_community_one<R: crate::parser::ReadUtils>(
             let global = Ipv4Addr::from(input.read_u32()?);
             let mut local: [u8; 2] = [0; 2];
             input.read_exact(&mut local)?;
-            ExtendedCommunity::TransitiveIpv4Addr(Ipv4AddrExtCommunity {
-                subtype: sub_type,
-                global_admin: global,
-                local_admin: local,
-            })
+            match sub_type {
+                0x0c => {
+                    // Flow Specification Redirect-to-IPv4 - RFC 10085
+                    ExtendedCommunity::FlowSpecRedirectToIpv4(FlowSpecRedirectToIpv4 {
+                        target: global,
+                        copy: local[1] & 0x01 != 0,
+                    })
+                }
+                _ => ExtendedCommunity::TransitiveIpv4Addr(Ipv4AddrExtCommunity {
+                    subtype: sub_type,
+                    global_admin: global,
+                    local_admin: local,
+                }),
+            }
         }
         ExtendedCommunityType::NonTransitiveIpv4Addr => {
             let sub_type = input.read_u8()?;
@@ -328,6 +337,14 @@ pub fn encode_extended_communities(communities: &Vec<ExtendedCommunity>) -> Byte
                 bytes.put_u8(marking.dscp);
                 bytes.put_u8(0); // reserved
                 bytes.put_u16(0); // reserved
+            }
+            ExtendedCommunity::FlowSpecRedirectToIpv4(redirect) => {
+                // RFC 10085: subtype 0x0c; the Local Administrator is reserved bits
+                // plus the C bit in the least significant bit.
+                bytes.put_u8(ec_type);
+                bytes.put_u8(0x0c);
+                bytes.put_u32(redirect.target.into());
+                bytes.put_u16(if redirect.copy { 1 } else { 0 });
             }
             ExtendedCommunity::LinkBandwidth(link_bandwidth) => {
                 bytes.put_u8(ec_type);
@@ -551,6 +568,120 @@ mod tests {
         } else {
             panic!("Unexpected attribute type");
         }
+    }
+
+    #[test]
+    fn test_parse_flowspec_redirect_to_ipv4() {
+        // RFC 10085 §2: IPv4-address-specific type 0x01, subtype 0x0c. The target is
+        // the Global Administrator and the C bit is the LSB of the Local Administrator.
+        for (flags, copy) in [([0x00, 0x00], false), ([0x00, 0x01], true)] {
+            let mut data = vec![
+                0x01, // Transitive IPv4 Address Specific
+                0x0c, // Flow Specification Redirect-to-IPv4
+                0xc0, 0x00, 0x02, 0x01, // target: 192.0.2.1
+            ];
+            data.extend_from_slice(&flags);
+
+            let communities = match parse_extended_community(Bytes::from(data.clone())).unwrap() {
+                AttributeValue::ExtendedCommunities(communities) => communities,
+                other => panic!("expected ExtendedCommunities, got {other:?}"),
+            };
+            assert_eq!(
+                communities,
+                vec![ExtendedCommunity::FlowSpecRedirectToIpv4(
+                    FlowSpecRedirectToIpv4 {
+                        target: Ipv4Addr::new(192, 0, 2, 1),
+                        copy,
+                    }
+                )]
+            );
+            assert_eq!(
+                communities[0].community_type(),
+                ExtendedCommunityType::TransitiveIpv4Addr
+            );
+            assert_eq!(encode_extended_communities(&communities), Bytes::from(data));
+        }
+
+        // RFC 10085 §2: the reserved Local Administrator bits are ignored on
+        // receipt and written as zero on encode.
+        let data = vec![0x01, 0x0c, 0xc0, 0x00, 0x02, 0x01, 0xff, 0xfe];
+        let communities = match parse_extended_community(Bytes::from(data)).unwrap() {
+            AttributeValue::ExtendedCommunities(communities) => communities,
+            other => panic!("expected ExtendedCommunities, got {other:?}"),
+        };
+        assert_eq!(
+            communities,
+            vec![ExtendedCommunity::FlowSpecRedirectToIpv4(
+                FlowSpecRedirectToIpv4 {
+                    target: Ipv4Addr::new(192, 0, 2, 1),
+                    copy: false,
+                }
+            )]
+        );
+        assert_eq!(
+            encode_extended_communities(&communities),
+            Bytes::from_static(&[0x01, 0x0c, 0xc0, 0x00, 0x02, 0x01, 0x00, 0x00])
+        );
+    }
+
+    #[test]
+    fn test_encode_flowspec_redirect_to_ipv4() {
+        let community = ExtendedCommunity::FlowSpecRedirectToIpv4(FlowSpecRedirectToIpv4 {
+            target: Ipv4Addr::new(192, 0, 2, 1),
+            copy: true,
+        });
+        let bytes = encode_extended_communities(&vec![community]);
+        assert_eq!(
+            bytes,
+            Bytes::from_static(&[0x01, 0x0c, 0xc0, 0x00, 0x02, 0x01, 0x00, 0x01])
+        );
+    }
+
+    #[test]
+    fn test_parse_flowspec_redirect_to_ipv6() {
+        // RFC 10085 §2: IPv6-address-specific type 0x000c, which on the wire is
+        // type octet 0x00 and subtype 0x0c in the IPv6 Address Specific attribute.
+        let target = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1);
+        for (flags, copy) in [([0x00, 0x01], true), ([0x00, 0x00], false)] {
+            let mut data: Vec<u8> = vec![
+                0x00, // transitive IPv6 address-specific type octet (0x000c high byte)
+                0x0c, // Flow Specification Redirect-to-IPv6 subtype
+                0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x01, // target: 2001:db8::1
+            ];
+            data.extend_from_slice(&flags);
+            let communities = match parse_ipv6_extended_community(Bytes::from(data)).unwrap() {
+                AttributeValue::Ipv6AddressSpecificExtendedCommunities(communities) => communities,
+                other => panic!("expected Ipv6AddressSpecificExtendedCommunities, got {other:?}"),
+            };
+            assert_eq!(
+                communities[0].flowspec_redirect_to_ipv6(),
+                Some((target, copy))
+            );
+        }
+
+        // Reserved Local Administrator bits are ignored on receipt (RFC 10085 §2).
+        let base = Ipv6AddrExtCommunity {
+            community_type: ExtendedCommunityType::TransitiveTwoOctetAs,
+            subtype: 0x0c,
+            global_admin: target,
+            local_admin: [0xff, 0xfe],
+        };
+        assert_eq!(base.flowspec_redirect_to_ipv6(), Some((target, false)));
+
+        // A community with another subtype is not the redirect action.
+        let other_subtype = Ipv6AddrExtCommunity {
+            subtype: 0x02,
+            ..base
+        };
+        assert_eq!(other_subtype.flowspec_redirect_to_ipv6(), None);
+
+        // The non-transitive type octet is a different registry entry.
+        let non_transitive = Ipv6AddrExtCommunity {
+            community_type: ExtendedCommunityType::NonTransitiveTwoOctetAs,
+            ..base
+        };
+        assert_eq!(non_transitive.flowspec_redirect_to_ipv6(), None);
     }
 
     #[test]

@@ -139,6 +139,8 @@ pub enum ExtendedCommunity {
     FlowSpecRedirect(TwoOctetAsExtCommunity),
     /// Flow-Spec Traffic Marking - RFC 8955
     FlowSpecTrafficMarking(FlowSpecTrafficMarking),
+    /// Flow-Spec Redirect-to-IPv4 - RFC 10085
+    FlowSpecRedirectToIpv4(FlowSpecRedirectToIpv4),
     /// BGP Link Bandwidth - RFC 10005
     LinkBandwidth(LinkBandwidth),
     /// MAC Mobility - RFC 7432 §7.7
@@ -162,6 +164,7 @@ impl ExtendedCommunity {
             ExtendedCommunity::FlowSpecTrafficAction(_) => NonTransitiveTwoOctetAs,
             ExtendedCommunity::FlowSpecRedirect(_) => NonTransitiveTwoOctetAs,
             ExtendedCommunity::FlowSpecTrafficMarking(_) => NonTransitiveTwoOctetAs,
+            ExtendedCommunity::FlowSpecRedirectToIpv4(_) => TransitiveIpv4Addr,
             ExtendedCommunity::LinkBandwidth(link_bandwidth) => {
                 if link_bandwidth.transitive {
                     TransitiveTwoOctetAs
@@ -343,6 +346,41 @@ pub struct FlowSpecTrafficMarking {
     pub dscp: u8,
 }
 
+/// Flow-Spec Redirect-to-IPv4 Extended Community - RFC 10085
+///
+/// Transitive IPv4-address-specific extended community, subtype 0x0c. The
+/// 4-octet Global Administrator sub-field is the redirection target IPv4
+/// address and the least significant bit of the 2-octet Local Administrator
+/// sub-field is the C (copy) bit. The reserved Local Administrator bits are
+/// ignored on receipt and written as zero on encode.
+#[derive(Debug, PartialEq, Clone, Copy, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS), ts(export))]
+pub struct FlowSpecRedirectToIpv4 {
+    /// IPv4 address that is the redirection target address.
+    pub target: Ipv4Addr,
+    /// C (copy) bit: redirect applies to copies of matching packets, not to the original stream.
+    pub copy: bool,
+}
+
+impl Ipv6AddrExtCommunity {
+    /// The Flow Specification redirect-to-IPv6 action, when this community is one.
+    ///
+    /// RFC 10085 registers the action as transitive IPv6-address-specific
+    /// extended community type 0x000c, which is type octet 0x00 and subtype
+    /// 0x0c. The Global Administrator sub-field is the redirection target
+    /// address and the least significant bit of the Local Administrator
+    /// sub-field is the C (copy) bit; returns that bit with the address.
+    /// Reserved Local Administrator bits are ignored on receipt.
+    pub fn flowspec_redirect_to_ipv6(&self) -> Option<(Ipv6Addr, bool)> {
+        if u8::from(self.community_type) == 0x00 && self.subtype == 0x0c {
+            Some((self.global_admin, self.local_admin[1] & 0x01 != 0))
+        } else {
+            None
+        }
+    }
+}
+
 impl FlowSpecTrafficRate {
     /// Create a new traffic rate community
     pub fn new(as_number: u16, rate_bytes_per_sec: f32) -> Self {
@@ -486,6 +524,13 @@ impl Display for ExtendedCommunity {
             }
             ExtendedCommunity::FlowSpecTrafficMarking(marking) => {
                 write!(f, "mark:DSCP{} (AS {})", marking.dscp, marking.as_number)
+            }
+            ExtendedCommunity::FlowSpecRedirectToIpv4(redirect) => {
+                write!(f, "redirect-to-ip:{}", redirect.target)?;
+                if redirect.copy {
+                    write!(f, " (copy)")?;
+                }
+                Ok(())
             }
             ExtendedCommunity::LinkBandwidth(link_bandwidth) => {
                 write!(
@@ -787,5 +832,20 @@ mod tests {
         let marking =
             ExtendedCommunity::FlowSpecTrafficMarking(FlowSpecTrafficMarking::new(64512, 46));
         assert_eq!(format!("{}", marking), "mark:DSCP46 (AS 64512)");
+    }
+
+    #[test]
+    fn test_flowspec_redirect_to_ipv4_display() {
+        let redirect = ExtendedCommunity::FlowSpecRedirectToIpv4(FlowSpecRedirectToIpv4 {
+            target: Ipv4Addr::new(192, 0, 2, 1),
+            copy: false,
+        });
+        assert_eq!(format!("{redirect}"), "redirect-to-ip:192.0.2.1");
+
+        let copy = ExtendedCommunity::FlowSpecRedirectToIpv4(FlowSpecRedirectToIpv4 {
+            target: Ipv4Addr::new(192, 0, 2, 1),
+            copy: true,
+        });
+        assert_eq!(format!("{copy}"), "redirect-to-ip:192.0.2.1 (copy)");
     }
 }

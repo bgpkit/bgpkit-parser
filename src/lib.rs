@@ -834,6 +834,7 @@ Full support for standard, extended, and large communities:
 - [RFC 7153](https://datatracker.ietf.org/doc/html/rfc7153): IANA Registries for BGP Extended Communities
 - [RFC 8097](https://datatracker.ietf.org/doc/html/rfc8097): BGP Prefix Origin Validation State Extended Community
 - [RFC 8092](https://datatracker.ietf.org/doc/html/rfc8092): BGP Large Communities
+- [RFC 10085](https://datatracker.ietf.org/doc/html/rfc10085): BGP Flow Specification Redirect-to-IP Action
 
 ## RPKI-to-Router (RTR) Protocol
 
