@@ -351,7 +351,8 @@ pub struct FlowSpecTrafficMarking {
 /// Transitive IPv4-address-specific extended community, subtype 0x0c. The
 /// 4-octet Global Administrator sub-field is the redirection target IPv4
 /// address and the least significant bit of the 2-octet Local Administrator
-/// sub-field is the C (copy) bit.
+/// sub-field is the C (copy) bit. The reserved Local Administrator bits are
+/// ignored on receipt and written as zero on encode.
 #[derive(Debug, PartialEq, Clone, Copy, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS), ts(export))]
@@ -370,6 +371,7 @@ impl Ipv6AddrExtCommunity {
     /// 0x0c. The Global Administrator sub-field is the redirection target
     /// address and the least significant bit of the Local Administrator
     /// sub-field is the C (copy) bit; returns that bit with the address.
+    /// Reserved Local Administrator bits are ignored on receipt.
     pub fn flowspec_redirect_to_ipv6(&self) -> Option<(Ipv6Addr, bool)> {
         if u8::from(self.community_type) == 0x00 && self.subtype == 0x0c {
             Some((self.global_admin, self.local_admin[1] & 0x01 != 0))
