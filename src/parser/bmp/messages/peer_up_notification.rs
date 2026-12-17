@@ -92,21 +92,30 @@ fn parse_peer_up_notification_inner(
     peer_type: Option<&BmpPeerType>,
     tlv_style: TlvStyle,
 ) -> Result<PeerUpNotification, ParserBmpError> {
+    // RFC 7854 section 4.10: Local Address is a fixed 16-octet field. An IPv4 address sits in the
+    // four least significant octets with the leading 12 zero-filled, as determined by the V flag.
+    data.has_n_remaining(16)?;
+    let mut local_addr_bytes = [0u8; 16];
+    data.copy_to_slice(&mut local_addr_bytes);
     let local_addr: IpAddr = match afi {
         Afi::Ipv4 => {
-            data.has_n_remaining(12)?;
-            data.advance(12);
-            let ip = data.read_ipv4_address()?;
-            ip.into()
+            if local_addr_bytes[..12].iter().any(|&b| b != 0) {
+                warn!(
+                    "RFC 7854: IPv4 local address must have its 12 most significant bytes zero-filled (parsing Peer Up Notification)"
+                );
+            }
+            std::net::Ipv4Addr::new(
+                local_addr_bytes[12],
+                local_addr_bytes[13],
+                local_addr_bytes[14],
+                local_addr_bytes[15],
+            )
+            .into()
         }
-        Afi::Ipv6 => data.read_ipv6_address()?.into(),
-        // Only IPv4 and IPv6 sessions have an address of their own here; for
-        // Link-State and EVPN consume the field and use the zero placeholder.
-        Afi::LinkState | Afi::L2vpn => {
-            data.has_n_remaining(12)?;
-            data.advance(12);
-            std::net::Ipv4Addr::new(0, 0, 0, 0).into()
-        }
+        Afi::Ipv6 => std::net::Ipv6Addr::from(local_addr_bytes).into(),
+        // Only IPv4 and IPv6 sessions have an address of their own here; for Link-State and EVPN
+        // the fixed 16-octet field is still consumed and the zero placeholder is used.
+        Afi::LinkState | Afi::L2vpn => std::net::Ipv4Addr::new(0, 0, 0, 0).into(),
     };
 
     let local_port = data.read_u16()?;
@@ -125,6 +134,15 @@ fn parse_peer_up_notification_inner(
     data.has_n_remaining(bgp2_length)?;
     let mut bgp2_data = data.split_to(bgp2_length);
     let received_open = parse_bgp_message(&mut bgp2_data, false, asn_len)?;
+
+    // RFC 7854 section 4.10 names both fields as OPEN messages. Keep the parsed message in the
+    // public `BgpMessage` fields, but call out a sender that put another type there.
+    if !matches!(sent_open, BgpMessage::Open(_)) {
+        warn!("RFC 7854: Peer Up sent OPEN message is not an OPEN message (parsing Peer Up Notification)");
+    }
+    if !matches!(received_open, BgpMessage::Open(_)) {
+        warn!("RFC 7854: Peer Up received OPEN message is not an OPEN message (parsing Peer Up Notification)");
+    }
 
     // RFC 9069: For Local RIB, the BGP OPEN messages MUST be fabricated
     if let Some(BmpPeerType::LocalRib) = peer_type {
@@ -941,6 +959,104 @@ mod tests {
             PeerUpTlvType::Unknown(255)
         );
         assert_eq!(peer_notification.tlvs[1].info_value, "Foo");
+    }
+
+    /// The Local Address field is a fixed 16 octets for every address family. For Link-State and
+    /// L2VPN the old arm consumed 12 and read the last four as the ports, shifting both OPENs.
+    #[test]
+    fn test_peer_up_link_state_local_address_consumes_sixteen_octets() {
+        let mut data = BytesMut::new();
+        data.extend_from_slice(&[0u8; 16]);
+        data.extend_from_slice(&179u16.to_be_bytes());
+        data.extend_from_slice(&50_000u16.to_be_bytes());
+
+        let bgp_open = BgpMessage::Open(BgpOpenMessage {
+            version: 4,
+            asn: crate::models::Asn::new_32bit(65001),
+            hold_time: 180,
+            bgp_identifier: Ipv4Addr::new(192, 0, 2, 1),
+            extended_length: false,
+            opt_params: vec![],
+        });
+        let bgp_bytes = bgp_open.encode(AsnLength::Bits32).unwrap();
+        data.extend_from_slice(&bgp_bytes);
+        data.extend_from_slice(&bgp_bytes);
+
+        let result = parse_peer_up_notification(
+            &mut data.freeze(),
+            &Afi::LinkState,
+            &AsnLength::Bits32,
+            None,
+        )
+        .expect("a Link-State peer up parses");
+        assert_eq!(result.local_addr, IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)));
+        assert_eq!(result.local_port, 179);
+        assert_eq!(result.remote_port, 50_000);
+        assert!(matches!(result.sent_open, BgpMessage::Open(_)));
+        assert!(matches!(result.received_open, BgpMessage::Open(_)));
+    }
+
+    /// RFC 7854 section 4.10: for an IPv4 local address the 12 most significant octets are
+    /// zero-filled. A non-zero prefix is reported, while the address is still read from the last
+    /// four octets.
+    #[test]
+    fn test_peer_up_non_zero_ipv4_local_address_padding_warns() {
+        let warnings = setup_warning_logger();
+        let mut data = BytesMut::new();
+        data.extend_from_slice(&[0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // non-zero padding
+        data.extend_from_slice(&[192, 0, 2, 1]);
+        data.extend_from_slice(&179u16.to_be_bytes());
+        data.extend_from_slice(&50_000u16.to_be_bytes());
+
+        let bgp_open = BgpMessage::Open(BgpOpenMessage {
+            version: 4,
+            asn: crate::models::Asn::new_32bit(65001),
+            hold_time: 180,
+            bgp_identifier: Ipv4Addr::new(192, 0, 2, 1),
+            extended_length: false,
+            opt_params: vec![],
+        });
+        let bgp_bytes = bgp_open.encode(AsnLength::Bits32).unwrap();
+        data.extend_from_slice(&bgp_bytes);
+        data.extend_from_slice(&bgp_bytes);
+
+        let result =
+            parse_peer_up_notification(&mut data.freeze(), &Afi::Ipv4, &AsnLength::Bits32, None)
+                .unwrap();
+        assert_eq!(result.local_addr, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        let captured = warnings.warnings().lock().unwrap();
+        assert!(
+            captured.iter().any(|w| w.contains("zero-filled")),
+            "expected a padding warning, got {captured:?}"
+        );
+    }
+
+    /// A Peer Up carries two OPEN messages (RFC 7854 section 4.10). Another BGP message type is a
+    /// conformance violation; the parser keeps the message and warns about it.
+    #[test]
+    fn test_peer_up_non_open_messages_warn() {
+        let warnings = setup_warning_logger();
+        let mut data = BytesMut::new();
+        data.extend_from_slice(&[0u8; 12]);
+        data.extend_from_slice(&[192, 0, 2, 1]);
+        data.extend_from_slice(&179u16.to_be_bytes());
+        data.extend_from_slice(&50_000u16.to_be_bytes());
+
+        let keepalive = BgpMessage::KeepAlive.encode(AsnLength::Bits32).unwrap();
+        data.extend_from_slice(&keepalive);
+        data.extend_from_slice(&keepalive);
+
+        let result =
+            parse_peer_up_notification(&mut data.freeze(), &Afi::Ipv4, &AsnLength::Bits32, None)
+                .expect("the parser stays permissive about the message type");
+        assert!(matches!(result.sent_open, BgpMessage::KeepAlive));
+        assert!(matches!(result.received_open, BgpMessage::KeepAlive));
+        let captured = warnings.warnings().lock().unwrap();
+        assert_eq!(
+            captured.iter().filter(|w| w.contains("OPEN")).count(),
+            2,
+            "expected one warning per non-OPEN message, got {captured:?}"
+        );
     }
 
     #[test]
