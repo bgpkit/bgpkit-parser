@@ -160,10 +160,10 @@ impl ExtendedCommunity {
             ExtendedCommunity::NonTransitiveIpv4Addr(_) => NonTransitiveIpv4Addr,
             ExtendedCommunity::NonTransitiveFourOctetAs(_) => NonTransitiveFourOctetAs,
             ExtendedCommunity::NonTransitiveOpaque(_) => NonTransitiveOpaque,
-            ExtendedCommunity::FlowSpecTrafficRate(_) => NonTransitiveTwoOctetAs,
-            ExtendedCommunity::FlowSpecTrafficAction(_) => NonTransitiveTwoOctetAs,
-            ExtendedCommunity::FlowSpecRedirect(_) => NonTransitiveTwoOctetAs,
-            ExtendedCommunity::FlowSpecTrafficMarking(_) => NonTransitiveTwoOctetAs,
+            ExtendedCommunity::FlowSpecTrafficRate(_) => Unknown(0x80),
+            ExtendedCommunity::FlowSpecTrafficAction(_) => Unknown(0x80),
+            ExtendedCommunity::FlowSpecRedirect(_) => Unknown(0x80),
+            ExtendedCommunity::FlowSpecTrafficMarking(_) => Unknown(0x80),
             ExtendedCommunity::FlowSpecRedirectToIpv4(_) => TransitiveIpv4Addr,
             ExtendedCommunity::LinkBandwidth(link_bandwidth) => {
                 if link_bandwidth.transitive {
