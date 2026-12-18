@@ -46,6 +46,18 @@ All notable changes to this project will be documented in this file.
   0x40, which decodes as `NonTransitiveTwoOctetAs`; traffic-marking reads and writes its 6-bit
   DSCP from the last octet (byte 7) rather than byte 4 and masks it to 6 bits
   ([#414](https://github.com/bgpkit/bgpkit-parser/pull/414) by @jd9091).
+* **An element takes the MP_REACH_NLRI next hop when the record carries one**: RFC 4760 section 3
+  defines the MP_REACH_NLRI next hop for the destinations in that attribute and ignores a NEXT_HOP
+  attribute carried alongside. Element conversion preferred NEXT_HOP for the whole record, so an
+  IPv6 route carrying both reported the IPv4 NEXT_HOP address and lost the MP_REACH next hop on
+  round trip. Classic IPv4 NLRI keeps NEXT_HOP and MP_REACH_NLRI prefixes use the attribute's own
+  next hop, each falling back to the other when absent, on both the owned and borrowed paths
+  ([#418](https://github.com/bgpkit/bgpkit-parser/pull/418) by @digizeph).
+* **SAFI 4 withdrawals reject a non-empty `labeled_prefixes`**: `encode_nlri()` encoded withdrawals
+  from `prefixes` only and ignored `labeled_prefixes`, so a manually constructed `Nlri` carrying
+  only labeled prefixes encoded as the 3-byte End-of-RIB header and dropped them. Encoding now
+  returns `EncodingError::unencodable` for that value
+  ([#419](https://github.com/bgpkit/bgpkit-parser/pull/419) by @digizeph).
 
 ## v0.25.2 - 2026-12-15
 
