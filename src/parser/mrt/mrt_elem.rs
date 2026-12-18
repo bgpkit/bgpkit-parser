@@ -54,7 +54,10 @@ struct RelevantAttributes {
     as_path: Option<AsPath>,
     as4_path: Option<AsPath>,
     origin: Option<Origin>,
+    /// The effective next hop for MP_REACH_NLRI: its own next hop when present, else NEXT_HOP.
     next_hop: Option<IpAddr>,
+    /// The NEXT_HOP attribute alone; classic NLRI prefers it and falls back to `next_hop` when absent.
+    next_hop_attribute: Option<IpAddr>,
     local_pref: Option<u32>,
     med: Option<u32>,
     communities: Option<Vec<MetaCommunity>>,
@@ -211,8 +214,10 @@ fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
         as_path,
         as4_path,
         origin,
-        // If the next_hop is not set, we try to get it from the announced NLRI.
-        next_hop: next_hop.or(announced_next_hop),
+        // RFC 4760 §3: an UPDATE whose reachability is carried in MP_REACH_NLRI ignores a
+        // NEXT_HOP attribute for those destinations, so its next hop wins when present.
+        next_hop: announced_next_hop.or(next_hop),
+        next_hop_attribute: next_hop,
         // Elements keep the historical default of 0 when the attribute is absent.
         local_pref: local_pref.or(Some(0)),
         med: med.or(Some(0)),
@@ -403,6 +408,8 @@ pub struct BgpUpdateElemIter {
     origin_asns: Option<Vec<Asn>>,
     origin: Option<Origin>,
     next_hop: Option<IpAddr>,
+    classic_next_hop: Option<IpAddr>,
+    classic_announced_left: usize,
     local_pref: Option<u32>,
     med: Option<u32>,
     communities: Option<Vec<MetaCommunity>>,
@@ -425,6 +432,14 @@ impl Iterator for BgpUpdateElemIter {
     fn next(&mut self) -> Option<BgpElem> {
         if !self.in_withdrawn_phase {
             if let Some(prefix) = self.announced.next() {
+                // The chain yields the classic NLRI first and the MP_REACH_NLRI prefixes after;
+                // each source keeps its own next hop (RFC 4760 §3).
+                let next_hop = if self.classic_announced_left > 0 {
+                    self.classic_announced_left -= 1;
+                    self.classic_next_hop
+                } else {
+                    self.next_hop
+                };
                 // The shared attributes are only used for announcements, so the last one can
                 // take them instead of cloning, which saves every clone for a single-prefix UPDATE.
                 let last = self.announced.size_hint().1 == Some(0);
@@ -452,7 +467,7 @@ impl Iterator for BgpUpdateElemIter {
                     peer_asn: self.peer_asn,
                     peer_bgp_id: self.peer_bgp_id,
                     prefix,
-                    next_hop: self.next_hop,
+                    next_hop,
                     as_path,
                     origin: self.origin,
                     origin_asns,
@@ -745,6 +760,12 @@ impl Elementor {
             .as_ref()
             .map(|as_path| as_path.iter_origins().collect());
 
+        // `announced` yields the classic IPv4 NLRI before the MP_REACH_NLRI prefixes. Classic
+        // prefixes keep the NEXT_HOP attribute when it is present; MP_REACH prefixes use the
+        // attribute's own next hop; each falls back to the other when its own is absent.
+        let classic_announced_left = msg.announced_prefixes.len();
+        let classic_next_hop = attrs.next_hop_attribute.or(attrs.next_hop);
+
         BgpUpdateElemIter {
             timestamp,
             peer_ip: *peer_ip,
@@ -755,6 +776,8 @@ impl Elementor {
             origin_asns,
             origin: attrs.origin,
             next_hop: attrs.next_hop,
+            classic_next_hop,
+            classic_announced_left,
             local_pref: attrs.local_pref,
             med: attrs.med,
             communities: attrs.communities,
@@ -1794,8 +1817,14 @@ mod tests {
             assert_eq!(relevant.origin, Some(Origin::IGP));
             assert_eq!(relevant.med, Some(100));
             assert_eq!(relevant.local_pref, Some(300));
+            // RFC 4760 §3: the MP_REACH_NLRI next hop wins for its prefixes; the NEXT_HOP
+            // attribute stays available for classic NLRI on the same update.
             assert_eq!(
                 relevant.next_hop,
+                Some(IpAddr::from(Ipv4Addr::new(192, 0, 2, 200)))
+            );
+            assert_eq!(
+                relevant.next_hop_attribute,
                 Some(IpAddr::from(Ipv4Addr::new(192, 0, 2, 254)))
             );
             assert_eq!(relevant.only_to_customer, Some(Asn::from(65001u32)));
