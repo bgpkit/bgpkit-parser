@@ -731,9 +731,11 @@ pub fn parse_attributes(
 /// The wire format has no flag for it: the encoder has to infer the state from
 /// the routes themselves, exactly as a decoder is told the state out of band.
 fn has_path_id(nlri: &Nlri) -> bool {
-    nlri.labeled_prefixes
-        .as_ref()
-        .is_some_and(|prefixes| prefixes.iter().any(|p| p.path_id.is_some()))
+    nlri.prefixes.iter().any(|p| p.path_id.is_some())
+        || nlri
+            .labeled_prefixes
+            .as_ref()
+            .is_some_and(|prefixes| prefixes.iter().any(|p| p.path_id.is_some()))
         || nlri
             .evpn_nlris
             .as_ref()
@@ -803,9 +805,8 @@ impl Attribute {
                     encode_nlri(v, true, has_path_id(v), b)?;
                 }
                 AttributeValue::MpUnreachNlri(v) => {
-                    // Labeled withdrawals carry plain prefixes (RFC 8277 §2.4),
-                    // but an EVPN withdrawal still carries its ADD-PATH
-                    // identifier, so the state follows the NLRI either way.
+                    // Labeled and EVPN withdrawals can carry ADD-PATH identifiers
+                    // (RFC 7911), so the state follows the NLRI either way.
                     encode_nlri(v, false, has_path_id(v), b)?;
                 }
                 AttributeValue::LinkState(v) => encode_link_state_attribute(v, b)?,

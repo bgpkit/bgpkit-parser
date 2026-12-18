@@ -660,24 +660,48 @@ pub fn encode_nlri(
             "L2VPN NLRI require the EVPN subsequent address family",
         ));
     } else if nlri.safi == Safi::MplsLabel {
-        // RFC 8277: Write reserved byte for reachable NLRI
         if reachable {
+            // RFC 8277: Write reserved byte for reachable NLRI
             bytes.put_u8(0);
-        }
-        if let Some(labeled_prefixes) = &nlri.labeled_prefixes {
-            // Choose mode based on label count: SingleLabel for 1 label, MultiLabel for multiple
-            for labeled in labeled_prefixes {
-                let mode = if labeled.labels.len() <= 1 {
-                    crate::models::LabeledNlriMode::SingleLabel
-                } else {
-                    crate::models::LabeledNlriMode::MultiLabel
-                };
+            if let Some(labeled_prefixes) = &nlri.labeled_prefixes {
+                // Choose mode based on label count: SingleLabel for 1 label, MultiLabel for multiple
+                for labeled in labeled_prefixes {
+                    let mode = if labeled.labels.len() <= 1 {
+                        crate::models::LabeledNlriMode::SingleLabel
+                    } else {
+                        crate::models::LabeledNlriMode::MultiLabel
+                    };
 
-                let encoded = crate::models::encode_labeled_prefix(
-                    labeled, mode, add_path, None, // peer_max_labels
-                )
-                .map_err(|e| {
-                    EncodingError::unencodable("MP NLRI labeled prefix", format!("{e:?}"))
+                    let encoded = crate::models::encode_labeled_prefix(
+                        labeled, mode, add_path, None, // peer_max_labels
+                    )
+                    .map_err(|e| {
+                        EncodingError::unencodable("MP NLRI labeled prefix", format!("{e:?}"))
+                    })?;
+                    bytes.extend_from_slice(&encoded);
+                }
+            }
+        } else {
+            // RFC 8277 §2.4: Labeled withdrawals carry plain prefixes with the 0x800000
+            // compatibility field and no label stack.
+            for prefix in &nlri.prefixes {
+                match (add_path, prefix.path_id) {
+                    (true, None) => {
+                        return Err(EncodingError::unencodable(
+                            "MP NLRI labeled withdrawal path id",
+                            "ADD-PATH is requested but the prefix carries no path identifier",
+                        ))
+                    }
+                    (false, Some(_)) => {
+                        return Err(EncodingError::unencodable(
+                            "MP NLRI labeled withdrawal path id",
+                            "the prefix carries a path identifier but ADD-PATH is not enabled",
+                        ))
+                    }
+                    (true, Some(_)) | (false, None) => {}
+                }
+                let encoded = crate::models::encode_labeled_withdrawal(prefix).map_err(|e| {
+                    EncodingError::unencodable("MP NLRI labeled withdrawal", format!("{e:?}"))
                 })?;
                 bytes.extend_from_slice(&encoded);
             }
@@ -1022,6 +1046,92 @@ mod tests {
                 0xC0, 0x00, 0x01, // 192.0.1
             ])
         );
+    }
+
+    #[test]
+    fn test_safi4_mpls_label_withdrawal_round_trip() {
+        // RFC 8277 §2.4 IPv4 SAFI 4 withdrawal: 198.51.100.0/24
+        let wire = Bytes::from_static(&[
+            0x00, 0x01, // AFI = IPv4
+            0x04, // SAFI = MplsLabel
+            0x30, // 24 compat bits + 24 prefix bits = 48
+            0x80, 0x00, 0x00, // RFC 8277 §2.4 compatibility field
+            198, 51, 100, // 198.51.100.0/24
+        ]);
+
+        let parsed = parse_nlri(wire.clone(), &None, &None, &None, false, false).unwrap();
+        let AttributeValue::MpUnreachNlri(nlri) = parsed else {
+            panic!("expected MpUnreachNlri");
+        };
+        assert_eq!(nlri.afi, Afi::Ipv4);
+        assert_eq!(nlri.safi, Safi::MplsLabel);
+        assert_eq!(
+            nlri.prefixes,
+            vec![NetworkPrefix::from_str("198.51.100.0/24").unwrap()]
+        );
+        assert!(nlri.labeled_prefixes.is_none());
+
+        let mut buf = BytesMut::new();
+        encode_nlri(&nlri, false, false, &mut buf).unwrap();
+        assert_eq!(buf.as_ref(), wire.as_ref());
+
+        let reparsed = parse_nlri(buf.freeze(), &None, &None, &None, false, false).unwrap();
+        assert_eq!(reparsed, AttributeValue::MpUnreachNlri(nlri));
+    }
+
+    #[test]
+    fn test_safi4_mpls_label_withdrawal_ipv6_and_add_path_round_trip() {
+        // RFC 8277 §2.4 + RFC 7911 ADD-PATH IPv6 SAFI 4 withdrawal: 2001:db8::/32, path_id=42
+        let wire = Bytes::from_static(&[
+            0x00, 0x02, // AFI = IPv6
+            0x04, // SAFI = MplsLabel
+            0x00, 0x00, 0x00, 0x2a, // path_id = 42
+            0x38, // 24 compat bits + 32 prefix bits = 56
+            0x80, 0x00, 0x00, // RFC 8277 §2.4 compatibility field
+            0x20, 0x01, 0x0d, 0xb8, // 2001:db8::/32
+        ]);
+
+        let parsed = parse_nlri(wire.clone(), &None, &None, &None, false, true).unwrap();
+        let AttributeValue::MpUnreachNlri(nlri) = parsed else {
+            panic!("expected MpUnreachNlri");
+        };
+        assert_eq!(
+            nlri.prefixes,
+            vec![NetworkPrefix::new(
+                IpNet::from_str("2001:db8::/32").unwrap(),
+                Some(42),
+            )]
+        );
+
+        // Encoding through Attribute must infer ADD-PATH from nlri.prefixes
+        let attr = Attribute {
+            value: AttributeValue::MpUnreachNlri(nlri.clone()),
+            flag: AttrFlags::OPTIONAL,
+        };
+        let encoded_attr = attr.encode(AsnLength::Bits32).unwrap();
+        assert_eq!(&encoded_attr[3..], wire.as_ref());
+
+        // Mismatched add_path flag must fail rather than emit corrupt wire bytes
+        let mut buf = BytesMut::new();
+        assert!(encode_nlri(&nlri, false, false, &mut buf).is_err());
+
+        let no_path_id = Nlri::new_labeled_unreachable(
+            Afi::Ipv4,
+            vec![NetworkPrefix::from_str("198.51.100.0/24").unwrap()],
+        );
+        let mut buf = BytesMut::new();
+        assert!(encode_nlri(&no_path_id, false, true, &mut buf).is_err());
+    }
+
+    #[test]
+    fn test_safi4_mpls_label_end_of_rib_round_trip() {
+        let eor = Nlri::new_labeled_unreachable(Afi::Ipv4, vec![]);
+        let mut buf = BytesMut::new();
+        encode_nlri(&eor, false, false, &mut buf).unwrap();
+        assert_eq!(buf.as_ref(), &[0x00, 0x01, 0x04]);
+
+        let reparsed = parse_nlri(buf.freeze(), &None, &None, &None, false, false).unwrap();
+        assert_eq!(reparsed, AttributeValue::MpUnreachNlri(eor));
     }
 }
 
