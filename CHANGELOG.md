@@ -34,6 +34,18 @@ All notable changes to this project will be documented in this file.
   Link-State and L2VPN, warns on non-zero IPv4 padding or a non-OPEN message in either OPEN field,
   and Peer Down rejects the reserved reason 0 and trailing octets after reasons 4 and 5
   ([#410](https://github.com/bgpkit/bgpkit-parser/pull/410) by @digizeph).
+* **SAFI 4 withdrawals encode as labeled withdrawals instead of End-of-RIB**: `encode_nlri()`
+  emitted only the 3-byte AFI/SAFI header for `MP_UNREACH_NLRI` with SAFI 4 because the withdrawal
+  branch iterated `nlri.labeled_prefixes`, which is `None` for withdrawals. It now encodes
+  `nlri.prefixes` through `encode_labeled_withdrawal()` with the same ADD-PATH consistency check
+  as unicast withdrawals, and `has_path_id()` also checks `nlri.prefixes`
+  ([#413](https://github.com/bgpkit/bgpkit-parser/pull/413) by @jd9091).
+* **FlowSpec extended communities use RFC 8955 type 0x80 and the right DSCP offset**:
+  traffic-rate (0x8006), traffic-action (0x8007), 2-octet AS redirect (0x8008) and
+  traffic-marking (0x8009) now parse and encode with extended community type 0x80 instead of
+  0x40, which decodes as `NonTransitiveTwoOctetAs`; traffic-marking reads and writes its 6-bit
+  DSCP from the last octet (byte 7) rather than byte 4 and masks it to 6 bits
+  ([#414](https://github.com/bgpkit/bgpkit-parser/pull/414) by @jd9091).
 
 ## v0.25.2 - 2026-12-15
 
