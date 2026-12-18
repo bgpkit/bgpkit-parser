@@ -684,6 +684,16 @@ pub fn encode_nlri(
         } else {
             // RFC 8277 §2.4: Labeled withdrawals carry plain prefixes with the 0x800000
             // compatibility field and no label stack.
+            if nlri
+                .labeled_prefixes
+                .as_ref()
+                .is_some_and(|prefixes| !prefixes.is_empty())
+            {
+                return Err(EncodingError::unencodable(
+                    "MP NLRI labeled withdrawal",
+                    "SAFI 4 withdrawals carry plain prefixes in `prefixes`; `labeled_prefixes` cannot be encoded as a withdrawal",
+                ));
+            }
             for prefix in &nlri.prefixes {
                 match (add_path, prefix.path_id) {
                     (true, None) => {
@@ -1132,6 +1142,37 @@ mod tests {
 
         let reparsed = parse_nlri(buf.freeze(), &None, &None, &None, false, false).unwrap();
         assert_eq!(reparsed, AttributeValue::MpUnreachNlri(eor));
+
+        // An empty labeled_prefixes list is still an empty withdrawal.
+        let mut empty_labels = Nlri::new_labeled_unreachable(Afi::Ipv4, vec![]);
+        empty_labels.labeled_prefixes = Some(Vec::new());
+        let mut buf = BytesMut::new();
+        encode_nlri(&empty_labels, false, false, &mut buf).unwrap();
+        assert_eq!(buf.as_ref(), &[0x00, 0x01, 0x04]);
+    }
+
+    #[test]
+    fn test_safi4_mpls_label_withdrawal_rejects_labeled_prefixes() {
+        let mut nlri = Nlri::new_labeled_unreachable(Afi::Ipv4, vec![]);
+        nlri.labeled_prefixes = Some(vec![LabeledNetworkPrefix {
+            prefix: "198.51.100.0/24".parse().unwrap(),
+            labels: smallvec::SmallVec::from_vec(vec![MplsLabel::try_new(100).unwrap()]),
+            path_id: None,
+        }]);
+
+        let mut buf = BytesMut::new();
+        let err = encode_nlri(&nlri, false, false, &mut buf).unwrap_err();
+        assert!(
+            err.to_string().contains("labeled_prefixes"),
+            "unexpected error: {err}"
+        );
+
+        // The public encoder path rejects the same value.
+        let attr = Attribute {
+            value: AttributeValue::MpUnreachNlri(nlri),
+            flag: AttrFlags::OPTIONAL,
+        };
+        assert!(attr.encode(AsnLength::Bits32).is_err());
     }
 }
 
