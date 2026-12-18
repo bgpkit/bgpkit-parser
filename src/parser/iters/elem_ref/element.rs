@@ -23,7 +23,8 @@ pub struct ElemRef<'a> {
     path_id: Option<u32>,
     flags: u8,
     elem_type: ElemType,
-    /// The next hop an update's elements share, decoded once for the record.
+    /// The next hop for this update element, decoded once for the record and chosen by the
+    /// element's source: NEXT_HOP for classic NLRI, MP_REACH for MP_REACH_NLRI prefixes.
     update_next_hop: Option<IpAddr>,
     /// The attribute the block ended at, when its value ran past the end: reported once, the first
     /// time this element needs its attributes.
@@ -417,7 +418,8 @@ impl<'a> ElemRef<'a> {
             }
         }
 
-        next_hop.or(mp_next_hop)
+        // RFC 4760 §3: the MP_REACH_NLRI next hop wins when present; NEXT_HOP is the fallback.
+        mp_next_hop.or(next_hop)
     }
 
     /// Returns the Multi-Exit Discriminator (`MULTI_EXIT_DISCRIMINATOR`), matching
@@ -470,7 +472,7 @@ impl<'a> ElemRef<'a> {
         let mut local_pref: Option<u32> = None;
         // An update's next hop was decoded once for the whole record.
         let from_update = (self.flags & FLAG_UPDATE) != 0;
-        let mut next_hop: Option<IpAddr> = self.update_next_hop;
+        let mut next_hop: Option<IpAddr> = None;
         let mut mp_next_hop: Option<IpAddr> = None;
         let mut seen_mp_reach = false;
         let mut as_path_wire: Option<&[u8]> = None;
@@ -822,8 +824,10 @@ impl<'a> ElemRef<'a> {
             // A withdrawal carries no attributes, so it has no next hop on either path.
             next_hop: if is_withdrawal {
                 None
+            } else if from_update {
+                self.update_next_hop
             } else {
-                next_hop.or(mp_next_hop)
+                mp_next_hop.or(next_hop)
             },
             as_path,
             origin,

@@ -107,7 +107,8 @@ pub(super) fn update_record_elems<'a>(
     timestamp: f64,
 ) -> Option<RecordElems<'a>> {
     let (offset, len) = state.update_attrs;
-    let (entries, next_hop) = (&state.update_entries, state.update_next_hop);
+    let next_hops = state.update_next_hops;
+    let entries = &state.update_entries;
     let attrs = state.body_buf.get(offset..offset.checked_add(len)?)?;
     // `body_len` bounds the active record; a range outside it means the walk and this read disagree.
     if offset + len > body_len {
@@ -124,7 +125,7 @@ pub(super) fn update_record_elems<'a>(
         crate::parser::bgp::messages::warn_on_bad_bgp_marker();
     }
     Some(RecordElems::update(
-        header, entries, attrs, peer_ip, peer_asn, timestamp, next_hop,
+        header, entries, attrs, peer_ip, peer_asn, timestamp, next_hops,
     ))
 }
 
@@ -148,8 +149,10 @@ fn warn_on_truncated_attribute(attrs: &[u8]) {
 pub(crate) struct FilledUpdate<'a> {
     /// The attribute block, as a slice of the record body.
     pub(super) attrs: &'a [u8],
-    /// The next hop every element of this update shares.
+    /// The next hop for the update's classic NLRI elements: NEXT_HOP, else the MP_REACH next hop.
     pub(super) next_hop: Option<IpAddr>,
+    /// The next hop for the update's MP_REACH_NLRI elements: its own next hop, else NEXT_HOP.
+    pub(super) mp_next_hop: Option<IpAddr>,
     /// Declared and present body lengths when the BGP header overstates what the record holds.
     ///
     /// The walk reports the pair instead of logging it: a record this walk cannot finish falls
@@ -284,7 +287,11 @@ pub(crate) fn fill_update_entries<'a>(
         }
         pos = end;
     }
-    let next_hop = plain_next_hop.or(next_hop);
+    // RFC 4760 §3: an UPDATE whose reachability is carried in MP_REACH_NLRI ignores a NEXT_HOP
+    // attribute for those destinations; classic NLRI keeps NEXT_HOP. Each falls back to the
+    // other next hop when its own is absent.
+    let mp_next_hop = next_hop.or(plain_next_hop);
+    let next_hop = plain_next_hop.or(mp_next_hop);
 
     let announced = classic_nlri(announced, add_path);
     let mut withdrawn = classic_nlri(withdrawn, add_path);
@@ -303,6 +310,7 @@ pub(crate) fn fill_update_entries<'a>(
     Some(FilledUpdate {
         attrs,
         next_hop,
+        mp_next_hop,
         truncated_message,
         bad_marker,
     })
@@ -315,7 +323,7 @@ fn push_nlri_entries(
     elem_type: ElemType,
     out: &mut Vec<UpdateEntry>,
 ) {
-    let flags = afi_flags(&nlri.afi, nlri.safi, _add_path);
+    let flags = afi_flags(&nlri.afi, nlri.safi, _add_path) | FLAG_MP_NLRI;
     out.extend(nlri.prefixes.into_iter().map(|prefix| UpdateEntry {
         prefix,
         elem_type,

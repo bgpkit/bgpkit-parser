@@ -50,9 +50,23 @@ use crate::parser::mrt::frame::{FLAG_ADD_PATH, FLAG_AFI_IPV6, FLAG_SAFI_MULTICAS
 /// Set for an element of a `BGP4MP` update. A dump's entry decodes `NEXT_HOP` with the record's
 /// family; an update's `NEXT_HOP` is always the IPv4 address RFC 4271 defines.
 const FLAG_UPDATE: u8 = 1 << 3;
+/// Set for an element whose prefix came from `MP_REACH_NLRI` or `MP_UNREACH_NLRI`.
+const FLAG_MP_NLRI: u8 = 1 << 4;
 
-// One `u8` carries the frame bits and the update bit, so they must not overlap.
-const _: () = assert!(FLAG_UPDATE & (FLAG_AFI_IPV6 | FLAG_SAFI_MULTICAST | FLAG_ADD_PATH) == 0);
+// One `u8` carries the frame bits and the element-kind bits, so they must not overlap.
+const _: () = assert!(
+    FLAG_UPDATE & (FLAG_AFI_IPV6 | FLAG_SAFI_MULTICAST | FLAG_ADD_PATH | FLAG_MP_NLRI) == 0
+);
+const _: () = assert!(FLAG_MP_NLRI & (FLAG_AFI_IPV6 | FLAG_SAFI_MULTICAST | FLAG_ADD_PATH) == 0);
+
+/// The two effective next hops an update's elements can carry.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct UpdateNextHops {
+    /// `NEXT_HOP` for classic IPv4 NLRI, falling back to the MP_REACH next hop.
+    pub(crate) classic: Option<IpAddr>,
+    /// `MP_REACH_NLRI` next hop for its prefixes, falling back to `NEXT_HOP`.
+    pub(crate) mp: Option<IpAddr>,
+}
 
 const SLOT_UNSCANNED: u64 = u64::MAX;
 const SLOT_ABSENT: u64 = u64::MAX - 1;
@@ -78,8 +92,8 @@ pub(crate) struct ElemViewState {
     /// Byte range of that update's attribute block inside `body_buf`, filled by the walk that also
     /// produced `update_entries` so no record is decoded twice.
     pub(crate) update_attrs: (usize, usize),
-    /// The next hop that update's elements share, decoded by the same walk.
-    pub(crate) update_next_hop: Option<IpAddr>,
+    /// The next hops that update's elements use, decoded by the same walk.
+    pub(crate) update_next_hops: UpdateNextHops,
     /// Declared and present body lengths when that update's BGP header overstates the record, so
     /// the served batch can report the truncation once.
     pub(crate) update_truncated: Option<(usize, usize)>,
@@ -401,7 +415,10 @@ pub(crate) fn next_record_elems_impl<R: Read>(
                         let offset =
                             filled.attrs.as_ptr() as usize - state.body_buf.as_ptr() as usize;
                         state.update_attrs = (offset, filled.attrs.len());
-                        state.update_next_hop = filled.next_hop;
+                        state.update_next_hops = UpdateNextHops {
+                            classic: filled.next_hop,
+                            mp: filled.mp_next_hop,
+                        };
                         state.update_truncated = filled.truncated_message;
                         state.update_bad_marker = filled.bad_marker;
                     })
@@ -540,11 +557,11 @@ enum RecordSource<'a> {
         flags: u8,
     },
     /// `BGP4MP` update: one attribute block, the NLRI this record announced or withdrew, and the
-    /// next hop every element of it shares.
+    /// next hop for its classic and MP_REACH_NLRI elements.
     Update {
         entries: &'a [UpdateEntry],
         attrs: &'a [u8],
-        next_hop: Option<IpAddr>,
+        next_hops: UpdateNextHops,
         peer_ip: IpAddr,
         peer_asn: Asn,
         timestamp: f64,
@@ -581,7 +598,7 @@ impl<'a> RecordElems<'a> {
         peer_ip: IpAddr,
         peer_asn: Asn,
         timestamp: f64,
-        next_hop: Option<IpAddr>,
+        next_hops: UpdateNextHops,
     ) -> Self {
         RecordElems {
             header,
@@ -591,7 +608,7 @@ impl<'a> RecordElems<'a> {
                 peer_ip,
                 peer_asn,
                 timestamp,
-                next_hop,
+                next_hops,
             },
         }
     }
@@ -645,7 +662,7 @@ impl<'a> RecordElems<'a> {
                 peer_ip,
                 peer_asn,
                 timestamp,
-                next_hop,
+                next_hops,
             } => IterSource::Update {
                 entries,
                 attrs,
@@ -653,7 +670,7 @@ impl<'a> RecordElems<'a> {
                 peer_asn: *peer_asn,
                 timestamp: *timestamp,
                 next: 0,
-                next_hop: *next_hop,
+                next_hops: *next_hops,
             },
         };
         ElemRefIter { source }
@@ -698,7 +715,7 @@ enum IterSource<'a> {
         peer_asn: Asn,
         timestamp: f64,
         next: usize,
-        next_hop: Option<IpAddr>,
+        next_hops: UpdateNextHops,
     },
 }
 
@@ -787,7 +804,7 @@ impl<'a> Iterator for ElemRefIter<'a> {
                 peer_asn,
                 timestamp,
                 next,
-                next_hop,
+                next_hops,
             } => {
                 let entry = entries.get(*next)?;
                 *next += 1;
@@ -796,8 +813,18 @@ impl<'a> Iterator for ElemRefIter<'a> {
                     ElemType::ANNOUNCE => attrs,
                     ElemType::WITHDRAW => &[],
                 };
+                let chosen_next_hop = if (entry.flags & FLAG_MP_NLRI) != 0 {
+                    next_hops.mp
+                } else {
+                    next_hops.classic
+                };
                 Some(ElemRef::new_update(
-                    entry, *peer_ip, *peer_asn, *timestamp, attr_bytes, *next_hop,
+                    entry,
+                    *peer_ip,
+                    *peer_asn,
+                    *timestamp,
+                    attr_bytes,
+                    chosen_next_hop,
                 ))
             }
         }
@@ -1483,10 +1510,10 @@ mod wire_parity_tests {
         assert!(borrowed_elems(&wire).is_empty());
     }
 
-    /// An IPv6 announcement in a record that also carries an IPv4 NEXT_HOP: the owned path prefers
-    /// the attribute, so the view must read it as IPv4 rather than with the entry's family.
+    /// RFC 4760 §3: a record whose reachability is carried in MP_REACH_NLRI ignores a NEXT_HOP
+    /// attribute carried alongside it, so the element keeps the IPv6 next hop from MP_REACH.
     #[test]
-    fn ipv6_announcement_with_ipv4_next_hop_attribute() {
+    fn ipv6_announcement_ignores_next_hop_attribute_with_mp_reach() {
         let mut mp_reach = Vec::new();
         mp_reach.extend_from_slice(&2u16.to_be_bytes());
         mp_reach.push(1);
@@ -1515,7 +1542,181 @@ mod wire_parity_tests {
         );
         let elems = assert_same(&wire);
         assert_eq!(elems.len(), 1);
+        assert_eq!(elems[0].next_hop, Some("2001:db8::fe".parse().unwrap()));
+    }
+
+    /// An UPDATE can carry classic IPv4 NLRI and MP_REACH_NLRI together. Each prefix keeps the
+    /// next hop of the field it arrived in: NEXT_HOP for the classic NLRI, MP_REACH for the
+    /// MP_REACH prefixes (RFC 4760 §3).
+    #[test]
+    fn mixed_update_keeps_next_hop_per_nlri_source() {
+        let mut mp_reach = Vec::new();
+        mp_reach.extend_from_slice(&2u16.to_be_bytes());
+        mp_reach.push(1);
+        mp_reach.push(16);
+        mp_reach.extend_from_slice(&[
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfe,
+        ]);
+        mp_reach.push(0);
+        mp_reach.push(32);
+        mp_reach.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+        let attributes: Vec<u8> = [
+            origin_igp(),
+            as_path(&[3356, 174], AsnLength::Bits32),
+            next_hop(),
+            attr(14, &mp_reach),
+        ]
+        .concat();
+        let wire = mrt(
+            Bgp4MpType::MessageAs4,
+            bgp4mp_body(
+                AsnLength::Bits32,
+                Afi::Ipv4,
+                2,
+                &update_payload(&[], &attributes, &nlri("198.51.100.0/24")),
+            ),
+        );
+        let elems = assert_same(&wire);
+        assert_eq!(owned_record_elems(&wire), elems);
+        assert_eq!(elems.len(), 2);
+        assert_eq!(elems[0].prefix.prefix.to_string(), "198.51.100.0/24");
         assert_eq!(elems[0].next_hop, Some("192.0.2.254".parse().unwrap()));
+        assert_eq!(elems[1].prefix.prefix.to_string(), "2001:db8::/32");
+        assert_eq!(elems[1].next_hop, Some("2001:db8::fe".parse().unwrap()));
+
+        // The borrowed accessor must agree with the materialised element per source.
+        let expected = ["192.0.2.254", "2001:db8::fe"];
+        let mut parser = crate::BgpkitParser::from_reader(Cursor::new(wire));
+        let mut seen = 0;
+        while let Some(record) = parser.next_record_elems() {
+            for elem in &record {
+                assert_eq!(elem.next_hop(), Some(expected[seen].parse().unwrap()));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2);
+    }
+
+    /// The cross-source fallbacks when one next-hop source is absent, and a withdrawal carrying a
+    /// non-None record next hop: the borrowed accessor must still report None.
+    #[test]
+    fn update_next_hop_cross_source_fallbacks_and_withdrawal() {
+        // MP_REACH with a zero-length next hop falls back to NEXT_HOP; the same record's
+        // withdrawal reports no next hop.
+        let mut mp_reach = Vec::new();
+        mp_reach.extend_from_slice(&2u16.to_be_bytes());
+        mp_reach.push(1);
+        mp_reach.push(0); // empty next hop
+        mp_reach.push(0); // reserved
+        mp_reach.push(32);
+        mp_reach.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+        let attributes: Vec<u8> = [
+            origin_igp(),
+            as_path(&[3356, 174], AsnLength::Bits32),
+            next_hop(),
+            attr(14, &mp_reach),
+        ]
+        .concat();
+        let wire = mrt(
+            Bgp4MpType::MessageAs4,
+            bgp4mp_body(
+                AsnLength::Bits32,
+                Afi::Ipv4,
+                2,
+                &update_payload(&nlri("203.0.113.0/24"), &attributes, &[]),
+            ),
+        );
+        let elems = assert_same(&wire);
+        assert_eq!(elems.len(), 2);
+        assert_eq!(elems[0].prefix.prefix.to_string(), "2001:db8::/32");
+        assert_eq!(elems[0].next_hop, Some("192.0.2.254".parse().unwrap()));
+        assert_eq!(elems[1].elem_type, ElemType::WITHDRAW);
+        assert_eq!(elems[1].next_hop, None);
+
+        let mut parser = crate::BgpkitParser::from_reader(Cursor::new(wire));
+        let mut seen = 0;
+        while let Some(record) = parser.next_record_elems() {
+            for elem in &record {
+                let materialised = elem.to_bgp_elem();
+                assert_eq!(elem.next_hop(), materialised.next_hop);
+                if materialised.elem_type == ElemType::WITHDRAW {
+                    assert_eq!(elem.next_hop(), None);
+                }
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2);
+
+        // A classic IPv4 NLRI with no NEXT_HOP attribute falls back to the MP_REACH next hop.
+        let mut mp_reach = Vec::new();
+        mp_reach.extend_from_slice(&2u16.to_be_bytes());
+        mp_reach.push(1);
+        mp_reach.push(16);
+        mp_reach.extend_from_slice(&[
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfe,
+        ]);
+        mp_reach.push(0);
+        mp_reach.push(32);
+        mp_reach.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+        let attributes: Vec<u8> = [
+            origin_igp(),
+            as_path(&[3356, 174], AsnLength::Bits32),
+            attr(14, &mp_reach),
+        ]
+        .concat();
+        let wire = mrt(
+            Bgp4MpType::MessageAs4,
+            bgp4mp_body(
+                AsnLength::Bits32,
+                Afi::Ipv4,
+                2,
+                &update_payload(&[], &attributes, &nlri("198.51.100.0/24")),
+            ),
+        );
+        let elems = assert_same(&wire);
+        assert_eq!(elems.len(), 2);
+        assert_eq!(elems[0].prefix.prefix.to_string(), "198.51.100.0/24");
+        assert_eq!(elems[0].next_hop, Some("2001:db8::fe".parse().unwrap()));
+        assert_eq!(elems[1].prefix.prefix.to_string(), "2001:db8::/32");
+        assert_eq!(elems[1].next_hop, Some("2001:db8::fe".parse().unwrap()));
+    }
+
+    /// A RIB entry carrying both a NEXT_HOP attribute and MP_REACH_NLRI keeps the MP_REACH next
+    /// hop (RFC 4760 §3), through both the materialised element and the borrowed accessor.
+    #[test]
+    fn ipv6_dump_entry_prefers_mp_reach_next_hop() {
+        let mut mp_reach = Vec::new();
+        mp_reach.extend_from_slice(&2u16.to_be_bytes());
+        mp_reach.push(1);
+        mp_reach.push(16);
+        mp_reach.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        mp_reach.push(0);
+        mp_reach.push(32);
+        mp_reach.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+        let attribute_next_hop = [0x20u8, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let attributes: Vec<u8> = [
+            origin_igp(),
+            as_path(&[3356, 174], AsnLength::Bits32),
+            attr(3, &attribute_next_hop),
+            attr(14, &mp_reach),
+        ]
+        .concat();
+        // RIB_IPV6_UNICAST, 2001:db8::/32
+        let wire = rib_record(4, 32, &[0x20, 0x01, 0x0d, 0xb8], &attributes);
+        let elems = assert_same(&wire);
+        assert_eq!(owned_record_elems(&wire), elems);
+        assert_eq!(elems.len(), 1);
+        assert_eq!(elems[0].next_hop, Some("2001:db8::2".parse().unwrap()));
+
+        let mut parser = crate::BgpkitParser::from_reader(Cursor::new(wire));
+        let mut seen = 0;
+        while let Some(record) = parser.next_record_elems() {
+            for elem in &record {
+                assert_eq!(elem.next_hop(), Some("2001:db8::2".parse().unwrap()));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 1);
     }
 
     /// A one-segment `AS_SEQUENCE` of 4-octet AS numbers, as the given attribute type: 2 for
@@ -1707,7 +1908,8 @@ mod wire_parity_tests {
             assert_eq!(elem.origin, Some(Origin::IGP));
             assert_eq!(elem.med, Some(100));
             assert_eq!(elem.local_pref, Some(300));
-            assert_eq!(elem.next_hop, Some("192.0.2.254".parse().unwrap()));
+            // The announcement comes from MP_REACH_NLRI, so its next hop wins over NEXT_HOP.
+            assert_eq!(elem.next_hop, Some("192.0.2.200".parse().unwrap()));
             assert_eq!(elem.only_to_customer, Some(Asn::from(65001u32)));
             // The first AS_PATH, merged with the first AS4_PATH (RFC 6793 §4.2.3).
             assert_eq!(
