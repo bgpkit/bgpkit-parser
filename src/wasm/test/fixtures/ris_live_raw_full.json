@@ -241,5 +241,11 @@
       "flag": "OPTIONAL"
     }
   ],
-  "validationWarnings": []
+  "validationWarnings": [
+    {
+      "MpAttributeNotFirst": {
+        "attr_type": "MP_REACHABLE_NLRI"
+      }
+    }
+  ]
 }

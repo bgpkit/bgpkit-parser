@@ -1,3 +1,4 @@
+use bgpkit_parser::error::ValidationAction;
 use bgpkit_parser::models::*;
 use bgpkit_parser::parser::bgp::messages::parse_bgp_update_message;
 use bytes::Bytes;
@@ -167,13 +168,21 @@ fn test_validation_combinations() {
         let res = parse_bgp_update_message(msg, false, &asn_len);
         match res {
             Ok(update) => {
-                let warnings = update.attributes.validation_warnings();
+                // Exclude sender-side conformance findings (ValidationAction::None, such as
+                // MpAttributeNotFirst or MultipleNlriCarriers) because this matrix tests
+                // missing-mandatory-attribute checks across mixed UPDATE layouts.
+                let actionable_warnings: Vec<_> = update
+                    .attributes
+                    .validation_warnings()
+                    .iter()
+                    .filter(|w| w.action() != ValidationAction::None)
+                    .collect();
                 assert_eq!(
-                    warnings.len(),
+                    actionable_warnings.len(),
                     expected_warnings,
-                    "Scenario '{}' failed. Warnings: {:?}",
+                    "Scenario '{}' failed. Actionable warnings: {:?}",
                     name,
-                    warnings
+                    actionable_warnings
                 );
             }
             Err(e) => panic!("Scenario '{}' failed to parse: {}", name, e),
