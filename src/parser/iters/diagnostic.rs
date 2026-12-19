@@ -315,7 +315,12 @@ fn locate_warning_span(
         W::AttributeFlagsError { attr_type, .. }
         | W::AttributeLengthError { attr_type, .. }
         | W::OptionalAttributeError { attr_type, .. }
-        | W::PartialAttributeError { attr_type, .. } => current_attr_span(u8::from(*attr_type))
+        | W::PartialAttributeError { attr_type, .. }
+        | W::AggregatorContainsAs0 { attr_type }
+        | W::AsPathContainsAsSet { attr_type }
+        | W::AsPathContainsConfedSet { attr_type }
+        | W::MpAttributeNotFirst { attr_type }
+        | W::ReservedAttributeFlags { attr_type, .. } => current_attr_span(u8::from(*attr_type))
             .or_else(|| section_span("bgp.update.path_attributes")),
         W::DuplicateAttribute { attr_type } => {
             let code = u8::from(*attr_type);
@@ -325,7 +330,8 @@ fn locate_warning_span(
         }
         W::InvalidOriginAttribute { .. } => current_attr_span(1),
         W::InvalidNextHopAttribute { .. } => current_attr_span(3),
-        W::MalformedAsPath { .. } => current_attr_span(2),
+        W::MalformedAsPath { .. } | W::AsPathContainsAs0 => current_attr_span(2),
+        W::As4PathContainsAs0 => current_attr_span(17),
         W::UnrecognizedWellKnownAttribute { attr_type_code } => current_attr_span(*attr_type_code),
         W::MissingWellKnownAttribute { .. } | W::MalformedAttributeList { .. } => {
             section_span("bgp.update.path_attributes")
@@ -333,6 +339,13 @@ fn locate_warning_span(
         W::InvalidNetworkField { .. } => {
             section_span("bgp.update.nlri").or_else(|| section_span("bgp.update.withdrawn_routes"))
         }
+        W::MultipleNlriCarriers { .. } => {
+            section_span("bgp.update").or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::TrailingBitsNonZero { .. } => section_span("bgp.update.nlri")
+            .or_else(|| section_span("bgp.update.withdrawn_routes"))
+            .or_else(|| current_attr_span(14))
+            .or_else(|| current_attr_span(15)),
         W::MalformedNlri { nlri_type, .. } => match *nlri_type {
             "withdrawn" => section_span("bgp.update.withdrawn_routes"),
             "announced" => section_span("bgp.update.nlri"),

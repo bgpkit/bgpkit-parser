@@ -656,7 +656,55 @@ pub fn parse_bgp_update_message(
     // withdrawals carry no such attributes to judge (RFC 10039 §4)
     attributes.check_domain_path_with_classic_nlri(has_standard_nlri);
 
-    // Attach NLRI parse warnings (RFC 7606 §5.3 treat-as-withdrawal evidence)
+    // Sender-side conformance check: an UPDATE should carry at most one NLRI
+    // carrier (WITHDRAWN ROUTES, classic NLRI, MP_REACH_NLRI, or MP_UNREACH_NLRI).
+    let nlri_carrier_count = u8::from(withdrawn_bytes_length > 0)
+        + u8::from(announced_bytes_present)
+        + u8::from(attributes.has_attr(AttrType::MP_REACHABLE_NLRI))
+        + u8::from(attributes.has_attr(AttrType::MP_UNREACHABLE_NLRI));
+    if nlri_carrier_count > 1 {
+        attributes.add_validation_warning(BgpValidationWarning::MultipleNlriCarriers {
+            carrier_count: nlri_carrier_count,
+        });
+    }
+
+    // Sender-side conformance check: trailing bits after the prefix length
+    // MUST be zero on transmission and disregarded on receipt. Emit once per
+    // UPDATE with the affected prefix count.
+    let has_trailing_bits = |prefix: &ipnet::IpNet| *prefix != prefix.trunc();
+    let mut trailing_bits_count = withdrawn_prefixes
+        .iter()
+        .filter(|p| has_trailing_bits(&p.prefix))
+        .count()
+        + announced_prefixes
+            .iter()
+            .filter(|p| has_trailing_bits(&p.prefix))
+            .count();
+    for attr in &attributes.inner {
+        match &attr.value {
+            AttributeValue::MpReachNlri(nlri) | AttributeValue::MpUnreachNlri(nlri) => {
+                trailing_bits_count += nlri
+                    .prefixes
+                    .iter()
+                    .filter(|p| has_trailing_bits(&p.prefix))
+                    .count();
+                if let Some(labeled) = &nlri.labeled_prefixes {
+                    trailing_bits_count += labeled
+                        .iter()
+                        .filter(|p| has_trailing_bits(&p.prefix))
+                        .count();
+                }
+            }
+            _ => {}
+        }
+    }
+    if trailing_bits_count > 0 {
+        attributes.add_validation_warning(BgpValidationWarning::TrailingBitsNonZero {
+            affected_prefixes: trailing_bits_count,
+        });
+    }
+
+    // Attach NLRI parse warnings (RFC 7606 §5.3 / RFC 4271 §6.3)
     if let Some(w) = withdrawn_nlri_error {
         attributes.add_validation_warning(w);
     }

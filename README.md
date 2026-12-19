@@ -805,12 +805,16 @@ BGPKIT Parser implements comprehensive BGP, MRT, BMP, and related protocol stand
 - [RFC 4456](https://datatracker.ietf.org/doc/html/rfc4456): BGP Route Reflection
 - [RFC 5065](https://datatracker.ietf.org/doc/html/rfc5065): Autonomous System Confederations for BGP
 - [RFC 5492](https://datatracker.ietf.org/doc/html/rfc5492): Capabilities Advertisement with BGP-4
-- [RFC 7606](https://datatracker.ietf.org/doc/html/rfc7606): Revised Error Handling for BGP UPDATE Messages
+- [RFC 7606](https://datatracker.ietf.org/doc/html/rfc7606): Revised Error Handling for BGP UPDATE Messages (`BgpValidationWarning` findings plus `ValidationAction` receiver-action classification)
+- [RFC 7607](https://datatracker.ietf.org/doc/html/rfc7607): Codification of AS 0 Processing (validation warnings for AS 0 in AS_PATH, AS4_PATH, AGGREGATOR, and AS4_AGGREGATOR)
 - [RFC 8277](https://datatracker.ietf.org/doc/html/rfc8277): Using BGP to Bind MPLS Labels to Address Prefixes (obsoletes RFC 3107)
 - [RFC 8654](https://datatracker.ietf.org/doc/html/rfc8654): Extended Message Support for BGP
 - [RFC 8950](https://datatracker.ietf.org/doc/html/rfc8950): Advertising IPv4 NLRI with an IPv6 Next Hop
 - [RFC 9072](https://datatracker.ietf.org/doc/html/rfc9072): Extended Optional Parameters Length for BGP OPEN Message
 - [RFC 9234](https://datatracker.ietf.org/doc/html/rfc9234): Route Leak Prevention Using Roles in UPDATE and OPEN Messages
+- [RFC 9774](https://datatracker.ietf.org/doc/html/rfc9774): Deprecation of AS_SET and AS_CONFED_SET in BGP (validation warnings on AS_PATH and AS4_PATH)
+
+Note: `draft-ietf-idr-bgp4-rfc4271bis` consolidates RFC 4271, RFC 7606, RFC 7607, and RFC 9774; the parser tracks those error-handling rules through `BgpValidationWarning` and `ValidationAction` while remaining permissive and lossless.
 
 ### MRT (Multi-Threaded Routing Toolkit)
 
