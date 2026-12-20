@@ -59,6 +59,14 @@ All notable changes to this project will be documented in this file.
   only labeled prefixes encoded as the 3-byte End-of-RIB header and dropped them. Encoding now
   returns `EncodingError::unencodable` for that value
   ([#419](https://github.com/bgpkit/bgpkit-parser/pull/419) by @digizeph).
+* **PE Distinguisher Labels action and MP trailing-bits warning span**:
+  `attribute_error_action()` mapped `AttrType::PE_DISTINGUISHER_LABELS` to attribute discard
+  although RFC 6514 section 8 treats a malformed PE Distinguisher Labels attribute as withdrawn;
+  it now returns `ValidationAction::TreatAsWithdraw`. `BgpValidationWarning::TrailingBitsNonZero`
+  now carries `attr_occurrence` (raw-fallback MP attributes count as an occurrence) and emits one
+  warning per affected MP attribute, so a duplicate `MP_REACH_NLRI` or `MP_UNREACH_NLRI` anchors
+  the warning to the attribute that carried the offending prefixes instead of the last duplicate
+  ([#421](https://github.com/bgpkit/bgpkit-parser/pull/421) by @digizeph).
 
 ## v0.25.2 - 2026-12-15
 
