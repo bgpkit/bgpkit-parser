@@ -3,6 +3,7 @@
 //! RFC4360: <https://datatracker.ietf.org/doc/html/rfc4360#section-4.5>
 //! IANA Codes: <https://www.iana.org/assignments/bgp-extended-communities/bgp-extended-communities.xhtml>
 
+use crate::error::EncodingError;
 use crate::models::*;
 use crate::ParserError;
 
@@ -178,12 +179,15 @@ pub(crate) fn parse_extended_community_one<R: crate::parser::ReadUtils>(
                     let as_number = input.read_u16()?;
                     let rate_bytes = input.read_u32()?;
                     let rate = f32::from_bits(rate_bytes);
+                    // RFC 8955 §7.1: negative traffic-rate values MUST be
+                    // treated as zero; `<=` also normalizes -0.0 to +0.0.
+                    let rate = if rate <= 0.0 { 0.0 } else { rate };
                     ExtendedCommunity::FlowSpecTrafficRate(FlowSpecTrafficRate::new(
                         as_number, rate,
                     ))
                 }
                 0x07 => {
-                    // Flow-Spec Traffic Action (0x8007) - RFC 8955 §7.2
+                    // Flow-Spec Traffic Action (0x8007) - RFC 8955 §7.3
                     let as_number = input.read_u16()?;
                     let flags = input.read_u32()?;
                     let terminal = (flags & 0x01) != 0;
@@ -204,7 +208,7 @@ pub(crate) fn parse_extended_community_one<R: crate::parser::ReadUtils>(
                     })
                 }
                 0x09 => {
-                    // Flow-Spec Traffic Marking (0x8009) - RFC 8955 §7.3
+                    // Flow-Spec Traffic Marking (0x8009) - RFC 8955 §7.5
                     // 6-octet value: 5 reserved octets + 6-bit DSCP in the rightmost bits (byte 7).
                     let as_number = input.read_u16()?;
                     let _reserved1 = input.read_u16()?;
@@ -282,7 +286,9 @@ pub fn parse_ipv6_extended_community(mut input: Bytes) -> Result<AttributeValue,
     ))
 }
 
-pub fn encode_extended_communities(communities: &Vec<ExtendedCommunity>) -> Bytes {
+pub fn encode_extended_communities(
+    communities: &Vec<ExtendedCommunity>,
+) -> Result<Bytes, EncodingError> {
     let expected_len = 8 * communities.len();
     let mut bytes = BytesMut::with_capacity(expected_len);
 
@@ -320,10 +326,21 @@ pub fn encode_extended_communities(communities: &Vec<ExtendedCommunity>) -> Byte
             }
 
             ExtendedCommunity::FlowSpecTrafficRate(rate) => {
+                // RFC 8955 §7.1: the traffic-rate MUST NOT be negative on the wire.
+                let value = if rate.rate_bytes_per_sec == 0.0 {
+                    0.0
+                } else if rate.rate_bytes_per_sec < 0.0 {
+                    return Err(EncodingError::unencodable(
+                        "FlowSpec traffic-rate",
+                        "a negative traffic-rate cannot be encoded (RFC 8955 §7.1)",
+                    ));
+                } else {
+                    rate.rate_bytes_per_sec
+                };
                 bytes.put_u8(ec_type);
                 bytes.put_u8(0x06); // subtype
                 bytes.put_u16(rate.as_number);
-                bytes.put_f32(rate.rate_bytes_per_sec);
+                bytes.put_f32(value);
             }
             ExtendedCommunity::FlowSpecTrafficAction(action) => {
                 bytes.put_u8(ec_type);
@@ -380,7 +397,7 @@ pub fn encode_extended_communities(communities: &Vec<ExtendedCommunity>) -> Byte
     }
 
     debug_assert!(bytes.len() == expected_len);
-    bytes.freeze()
+    Ok(bytes.freeze())
 }
 
 pub fn encode_ipv6_extended_communities(communities: &Vec<Ipv6AddrExtCommunity>) -> Bytes {
@@ -453,7 +470,7 @@ mod tests {
             sticky: true,
             sequence: 42,
         });
-        let encoded = encode_extended_communities(&vec![community]);
+        let encoded = encode_extended_communities(&vec![community]).unwrap();
         assert_eq!(
             &encoded[..],
             &[0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 42]
@@ -613,7 +630,10 @@ mod tests {
                 communities[0].community_type(),
                 ExtendedCommunityType::TransitiveIpv4Addr
             );
-            assert_eq!(encode_extended_communities(&communities), Bytes::from(data));
+            assert_eq!(
+                encode_extended_communities(&communities).unwrap(),
+                Bytes::from(data)
+            );
         }
 
         // RFC 10085 §2: the reserved Local Administrator bits are ignored on
@@ -633,7 +653,7 @@ mod tests {
             )]
         );
         assert_eq!(
-            encode_extended_communities(&communities),
+            encode_extended_communities(&communities).unwrap(),
             Bytes::from_static(&[0x01, 0x0c, 0xc0, 0x00, 0x02, 0x01, 0x00, 0x00])
         );
     }
@@ -644,7 +664,7 @@ mod tests {
             target: Ipv4Addr::new(192, 0, 2, 1),
             copy: true,
         });
-        let bytes = encode_extended_communities(&vec![community]);
+        let bytes = encode_extended_communities(&vec![community]).unwrap();
         assert_eq!(
             bytes,
             Bytes::from_static(&[0x01, 0x0c, 0xc0, 0x00, 0x02, 0x01, 0x00, 0x01])
@@ -779,7 +799,7 @@ mod tests {
     #[test]
     fn test_encode_raw_extended_community() {
         let community = ExtendedCommunity::Raw([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]);
-        let bytes = encode_extended_communities(&vec![community]);
+        let bytes = encode_extended_communities(&vec![community]).unwrap();
         assert_eq!(
             bytes,
             Bytes::from_static(&[0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07])
@@ -793,7 +813,7 @@ mod tests {
             bandwidth: 1000.0,
             transitive: true,
         });
-        let bytes = encode_extended_communities(&vec![community]);
+        let bytes = encode_extended_communities(&vec![community]).unwrap();
         assert_eq!(
             bytes,
             Bytes::from_static(&[
@@ -812,7 +832,7 @@ mod tests {
             bandwidth: 1000.0,
             transitive: false,
         });
-        let bytes = encode_extended_communities(&vec![community]);
+        let bytes = encode_extended_communities(&vec![community]).unwrap();
         assert_eq!(
             bytes,
             Bytes::from_static(&[
@@ -838,7 +858,7 @@ mod tests {
                 transitive: false,
             }),
         ];
-        let encoded = encode_extended_communities(&communities);
+        let encoded = encode_extended_communities(&communities).unwrap();
         let parsed = parse_extended_community(encoded).unwrap();
         let parsed_communities = match parsed {
             AttributeValue::ExtendedCommunities(communities) => communities,
@@ -882,12 +902,15 @@ mod tests {
             } else {
                 panic!("Expected FlowSpecTrafficRate community");
             }
-            assert_eq!(encode_extended_communities(&communities), rate_data);
+            assert_eq!(
+                encode_extended_communities(&communities).unwrap(),
+                rate_data
+            );
         } else {
             panic!("Expected ExtendedCommunities attribute");
         }
 
-        // Test Flow-Spec Traffic Action community (RFC 8955 §7.2, 0x8007)
+        // Test Flow-Spec Traffic Action community (RFC 8955 §7.3, 0x8007)
         let action_data = vec![
             0x80, // Generic Transitive Experimental Use
             0x07, // Traffic Action subtype
@@ -910,7 +933,10 @@ mod tests {
             } else {
                 panic!("Expected FlowSpecTrafficAction community");
             }
-            assert_eq!(encode_extended_communities(&communities), action_data);
+            assert_eq!(
+                encode_extended_communities(&communities).unwrap(),
+                action_data
+            );
         } else {
             panic!("Expected ExtendedCommunities attribute");
         }
@@ -938,12 +964,15 @@ mod tests {
             } else {
                 panic!("Expected FlowSpecRedirect community");
             }
-            assert_eq!(encode_extended_communities(&communities), redirect_data);
+            assert_eq!(
+                encode_extended_communities(&communities).unwrap(),
+                redirect_data
+            );
         } else {
             panic!("Expected ExtendedCommunities attribute");
         }
 
-        // Test Flow-Spec Traffic Marking community (RFC 8955 §7.3, 0x8009)
+        // Test Flow-Spec Traffic Marking community (RFC 8955 §7.5, 0x8009)
         // DSCP occupies the rightmost 6 bits (byte 7); bytes 2..7 are reserved.
         let marking_data = vec![
             0x80, // Generic Transitive Experimental Use
@@ -967,7 +996,10 @@ mod tests {
             } else {
                 panic!("Expected FlowSpecTrafficMarking community");
             }
-            assert_eq!(encode_extended_communities(&communities), marking_data);
+            assert_eq!(
+                encode_extended_communities(&communities).unwrap(),
+                marking_data
+            );
         } else {
             panic!("Expected ExtendedCommunities attribute");
         }
@@ -981,7 +1013,10 @@ mod tests {
                 communities[0],
                 ExtendedCommunity::FlowSpecTrafficMarking(FlowSpecTrafficMarking::new(0, 46))
             );
-            assert_eq!(encode_extended_communities(&communities), marking_data);
+            assert_eq!(
+                encode_extended_communities(&communities).unwrap(),
+                marking_data
+            );
         } else {
             panic!("Expected ExtendedCommunities attribute");
         }
@@ -999,7 +1034,10 @@ mod tests {
                     local_admin: [0x00, 0x00, 0x00, 0x01],
                 })
             );
-            assert_eq!(encode_extended_communities(&communities), non_transitive);
+            assert_eq!(
+                encode_extended_communities(&communities).unwrap(),
+                non_transitive
+            );
         } else {
             panic!("Expected ExtendedCommunities attribute");
         }
@@ -1013,7 +1051,10 @@ mod tests {
                 communities[0],
                 ExtendedCommunity::Raw([0x80, 0x0A, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06])
             );
-            assert_eq!(encode_extended_communities(&communities), unknown_80);
+            assert_eq!(
+                encode_extended_communities(&communities).unwrap(),
+                unknown_80
+            );
         } else {
             panic!("Expected ExtendedCommunities attribute");
         }
@@ -1033,7 +1074,7 @@ mod tests {
             ExtendedCommunity::FlowSpecTrafficMarking(FlowSpecTrafficMarking::new(0, 46)),
         ];
 
-        let encoded = encode_extended_communities(&communities);
+        let encoded = encode_extended_communities(&communities).unwrap();
         let expected_wire: Vec<u8> = vec![
             0x80, 0x06, 0xFC, 0x00, 0x44, 0x7A, 0x00, 0x00, // Traffic Rate
             0x80, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, // Traffic Action
@@ -1050,5 +1091,68 @@ mod tests {
         } else {
             panic!("Expected ExtendedCommunities attribute");
         }
+    }
+
+    #[test]
+    fn test_flowspec_negative_traffic_rate_is_zero() {
+        // RFC 8955 §7.1: a traffic-rate value MUST NOT be negative; on
+        // decoding, negative values are treated as zero. -0.0 becomes +0.0.
+        for rate in [-1000.0_f32, -0.0_f32] {
+            let mut data = vec![0x80, 0x06, 0xFC, 0x00]; // AS 64512
+            data.extend_from_slice(&rate.to_bits().to_be_bytes());
+
+            let communities = match parse_extended_community(Bytes::from(data)).unwrap() {
+                AttributeValue::ExtendedCommunities(communities) => communities,
+                other => panic!("expected ExtendedCommunities, got {other:?}"),
+            };
+            assert_eq!(
+                communities,
+                vec![ExtendedCommunity::FlowSpecTrafficRate(
+                    FlowSpecTrafficRate::new(64512, 0.0)
+                )]
+            );
+            assert_eq!(
+                encode_extended_communities(&communities).unwrap(),
+                vec![0x80, 0x06, 0xFC, 0x00, 0x00, 0x00, 0x00, 0x00]
+            );
+        }
+    }
+
+    #[test]
+    fn test_flowspec_negative_traffic_rate_encode_is_rejected() {
+        // RFC 8955 §7.1: a traffic-rate MUST NOT be negative on encode.
+        let communities = vec![ExtendedCommunity::FlowSpecTrafficRate(
+            FlowSpecTrafficRate::new(64512, -1.0),
+        )];
+        assert!(encode_extended_communities(&communities).is_err());
+        let attr = Attribute::from(AttributeValue::ExtendedCommunities(communities));
+        assert!(attr.encode(AsnLength::Bits32).is_err());
+
+        // -0.0 is normalized to +0.0 on encode.
+        let negative_zero = vec![ExtendedCommunity::FlowSpecTrafficRate(
+            FlowSpecTrafficRate::new(64512, -0.0),
+        )];
+        assert_eq!(
+            encode_extended_communities(&negative_zero).unwrap(),
+            vec![0x80, 0x06, 0xFC, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn test_flowspec_positive_traffic_rate_round_trips() {
+        let mut data = vec![0x80, 0x06, 0x00, 0x64]; // AS 100
+        data.extend_from_slice(&2500.0_f32.to_bits().to_be_bytes());
+
+        let communities = match parse_extended_community(Bytes::from(data.clone())).unwrap() {
+            AttributeValue::ExtendedCommunities(communities) => communities,
+            other => panic!("expected ExtendedCommunities, got {other:?}"),
+        };
+        assert_eq!(
+            communities,
+            vec![ExtendedCommunity::FlowSpecTrafficRate(
+                FlowSpecTrafficRate::new(100, 2500.0)
+            )]
+        );
+        assert_eq!(encode_extended_communities(&communities).unwrap(), data);
     }
 }

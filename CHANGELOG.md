@@ -67,6 +67,13 @@ All notable changes to this project will be documented in this file.
   warning per affected MP attribute, so a duplicate `MP_REACH_NLRI` or `MP_UNREACH_NLRI` anchors
   the warning to the attribute that carried the offending prefixes instead of the last duplicate
   ([#421](https://github.com/bgpkit/bgpkit-parser/pull/421) by @digizeph).
+* **Negative FlowSpec traffic-rate values decode as zero**: RFC 8955 section 7.1 forbids
+  a negative traffic-rate and requires a receiver to treat a negative value as zero; the
+  0x8006 decoder kept the negative `f32` and the encoder wrote caller-supplied negative values
+  verbatim. Decode now clamps to `0.0` (also normalizing `-0.0`), encode rejects a negative
+  rate with `EncodingError::Unencodable`, and the 0x8007 (section 7.3) and 0x8009 (section 7.5)
+  comment references are corrected
+  ([#422](https://github.com/bgpkit/bgpkit-parser/pull/422) by @digizeph).
 
 ## v0.25.2 - 2026-12-15
 

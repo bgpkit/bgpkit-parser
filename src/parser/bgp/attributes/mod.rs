@@ -903,7 +903,7 @@ impl Attribute {
                 )?),
                 AttributeValue::Communities(v) => b.put_slice(&encode_regular_communities(v)),
                 AttributeValue::ExtendedCommunities(v) => {
-                    b.put_slice(&encode_extended_communities(v))
+                    b.put_slice(&encode_extended_communities(v)?)
                 }
                 AttributeValue::LargeCommunities(v) => b.put_slice(&encode_large_communities(v)),
                 AttributeValue::Ipv6AddressSpecificExtendedCommunities(v) => {
