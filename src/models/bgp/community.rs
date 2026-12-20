@@ -131,13 +131,19 @@ pub enum ExtendedCommunity {
     NonTransitiveIpv4Addr(Ipv4AddrExtCommunity),
     NonTransitiveFourOctetAs(FourOctetAsExtCommunity),
     NonTransitiveOpaque(OpaqueExtCommunity),
-    /// Flow-Spec Traffic Rate - RFC 8955
+    /// Flow-Spec Traffic Rate - RFC 8955 §7.1
     FlowSpecTrafficRate(FlowSpecTrafficRate),
-    /// Flow-Spec Traffic Action - RFC 8955  
+    /// Flow-Spec Traffic Rate in Packets - RFC 8955 §7.2
+    FlowSpecTrafficRatePackets(FlowSpecTrafficRatePackets),
+    /// Flow-Spec Traffic Action - RFC 8955 §7.3
     FlowSpecTrafficAction(FlowSpecTrafficAction),
-    /// Flow-Spec Redirect - RFC 8955
+    /// Flow-Spec Redirect (2-octet AS, 0x8008) - RFC 8955 §7.4
     FlowSpecRedirect(TwoOctetAsExtCommunity),
-    /// Flow-Spec Traffic Marking - RFC 8955
+    /// Flow-Spec Redirect (IPv4, 0x8108) - RFC 8955 §7.4
+    FlowSpecRedirectIpv4(Ipv4AddrExtCommunity),
+    /// Flow-Spec Redirect (4-octet AS, 0x8208) - RFC 8955 §7.4
+    FlowSpecRedirectFourOctetAs(FourOctetAsExtCommunity),
+    /// Flow-Spec Traffic Marking - RFC 8955 §7.5
     FlowSpecTrafficMarking(FlowSpecTrafficMarking),
     /// Flow-Spec Redirect-to-IPv4 - RFC 10085
     FlowSpecRedirectToIpv4(FlowSpecRedirectToIpv4),
@@ -161,8 +167,11 @@ impl ExtendedCommunity {
             ExtendedCommunity::NonTransitiveFourOctetAs(_) => NonTransitiveFourOctetAs,
             ExtendedCommunity::NonTransitiveOpaque(_) => NonTransitiveOpaque,
             ExtendedCommunity::FlowSpecTrafficRate(_) => Unknown(0x80),
+            ExtendedCommunity::FlowSpecTrafficRatePackets(_) => Unknown(0x80),
             ExtendedCommunity::FlowSpecTrafficAction(_) => Unknown(0x80),
             ExtendedCommunity::FlowSpecRedirect(_) => Unknown(0x80),
+            ExtendedCommunity::FlowSpecRedirectIpv4(_) => Unknown(0x81),
+            ExtendedCommunity::FlowSpecRedirectFourOctetAs(_) => Unknown(0x82),
             ExtendedCommunity::FlowSpecTrafficMarking(_) => Unknown(0x80),
             ExtendedCommunity::FlowSpecRedirectToIpv4(_) => TransitiveIpv4Addr,
             ExtendedCommunity::LinkBandwidth(link_bandwidth) => {
@@ -318,16 +327,42 @@ impl PartialEq for FlowSpecTrafficRate {
 
 impl Eq for FlowSpecTrafficRate {}
 
+/// Flow-Spec Traffic Rate in Packets Extended Community
+///
+/// RFC 8955 §7.2 - type 0x80, subtype 0x0c
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS), ts(export))]
+pub struct FlowSpecTrafficRatePackets {
+    /// 2-octet identifier (typically assigned from a 2-octet AS number)
+    pub as_number: u16,
+    /// Rate in packets per second (IEEE 754 single precision float)
+    pub rate_packets_per_sec: f32,
+}
+
+impl PartialEq for FlowSpecTrafficRatePackets {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_number == other.as_number
+            && self.rate_packets_per_sec.to_bits() == other.rate_packets_per_sec.to_bits()
+    }
+}
+
+impl Eq for FlowSpecTrafficRatePackets {}
+
 /// Flow-Spec Traffic Action Extended Community
 ///
-/// RFC 8955 - subtype 0x07  
+/// RFC 8955 §7.3 - subtype 0x07
 #[derive(Debug, PartialEq, Clone, Copy, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS), ts(export))]
 pub struct FlowSpecTrafficAction {
-    /// AS Number (2 octets)
+    /// Legacy 2-octet field retained for API compatibility.
+    ///
+    /// RFC 8955 §7.3 defines the leading octets of the 6-octet value field as
+    /// reserved (ignored on decode, written as zero on encode), so decoded
+    /// values always set this to `0` and encoding ignores it.
     pub as_number: u16,
-    /// Terminal action - stop processing additional flow-specs
+    /// Terminal action - apply subsequent filtering rules when set
     pub terminal: bool,
     /// Sample action - enable traffic sampling
     pub sample: bool,
@@ -335,12 +370,16 @@ pub struct FlowSpecTrafficAction {
 
 /// Flow-Spec Traffic Marking Extended Community
 ///
-/// RFC 8955 - subtype 0x09
+/// RFC 8955 §7.5 - subtype 0x09
 #[derive(Debug, PartialEq, Clone, Copy, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS), ts(export))]
 pub struct FlowSpecTrafficMarking {
-    /// AS Number (2 octets)
+    /// Legacy 2-octet field retained for API compatibility.
+    ///
+    /// RFC 8955 §7.5 defines the leading 42 bits of the 6-octet value field as
+    /// reserved (ignored on decode, written as zero on encode), so decoded
+    /// values always set this to `0` and encoding ignores it.
     pub as_number: u16,
     /// DSCP value (6 bits)
     pub dscp: u8,
@@ -395,6 +434,24 @@ impl FlowSpecTrafficRate {
         Self {
             as_number,
             rate_bytes_per_sec: 0.0,
+        }
+    }
+}
+
+impl FlowSpecTrafficRatePackets {
+    /// Create a new traffic-rate-packets community
+    pub fn new(as_number: u16, rate_packets_per_sec: f32) -> Self {
+        Self {
+            as_number,
+            rate_packets_per_sec,
+        }
+    }
+
+    /// Create a "discard all traffic" rate (rate = 0.0)
+    pub fn discard(as_number: u16) -> Self {
+        Self {
+            as_number,
+            rate_packets_per_sec: 0.0,
         }
     }
 }
@@ -504,6 +561,13 @@ impl Display for ExtendedCommunity {
                     rate.rate_bytes_per_sec, rate.as_number
                 )
             }
+            ExtendedCommunity::FlowSpecTrafficRatePackets(rate) => {
+                write!(
+                    f,
+                    "rate:{} packets/sec (AS {})",
+                    rate.rate_packets_per_sec, rate.as_number
+                )
+            }
             ExtendedCommunity::FlowSpecTrafficAction(action) => {
                 let mut flags = Vec::new();
                 if action.terminal {
@@ -515,6 +579,22 @@ impl Display for ExtendedCommunity {
                 write!(f, "action:{} (AS {})", flags.join(","), action.as_number)
             }
             ExtendedCommunity::FlowSpecRedirect(redirect) => {
+                write!(
+                    f,
+                    "redirect:AS{}:{}",
+                    redirect.global_admin,
+                    ToHexString(&redirect.local_admin)
+                )
+            }
+            ExtendedCommunity::FlowSpecRedirectIpv4(redirect) => {
+                write!(
+                    f,
+                    "redirect:{}:{}",
+                    redirect.global_admin,
+                    ToHexString(&redirect.local_admin)
+                )
+            }
+            ExtendedCommunity::FlowSpecRedirectFourOctetAs(redirect) => {
                 write!(
                     f,
                     "redirect:AS{}:{}",
@@ -799,6 +879,13 @@ mod tests {
 
         let discard = FlowSpecTrafficRate::discard(64512);
         assert_eq!(discard.rate_bytes_per_sec, 0.0);
+
+        let pkt_rate = FlowSpecTrafficRatePackets::new(64512, 500.0);
+        assert_eq!(pkt_rate.as_number, 64512);
+        assert_eq!(pkt_rate.rate_packets_per_sec, 500.0);
+
+        let pkt_discard = FlowSpecTrafficRatePackets::discard(64512);
+        assert_eq!(pkt_discard.rate_packets_per_sec, 0.0);
     }
 
     #[test]
@@ -825,9 +912,36 @@ mod tests {
         let rate = ExtendedCommunity::FlowSpecTrafficRate(FlowSpecTrafficRate::new(64512, 1000.0));
         assert_eq!(format!("{}", rate), "rate:1000 bytes/sec (AS 64512)");
 
+        let pkt_rate = ExtendedCommunity::FlowSpecTrafficRatePackets(
+            FlowSpecTrafficRatePackets::new(64512, 1000.0),
+        );
+        assert_eq!(format!("{}", pkt_rate), "rate:1000 packets/sec (AS 64512)");
+
         let action =
             ExtendedCommunity::FlowSpecTrafficAction(FlowSpecTrafficAction::new(64512, true, true));
         assert_eq!(format!("{}", action), "action:terminal,sample (AS 64512)");
+
+        let redirect_as2 = ExtendedCommunity::FlowSpecRedirect(TwoOctetAsExtCommunity {
+            subtype: 0x08,
+            global_admin: Asn::new_16bit(64512),
+            local_admin: [0x00, 0x00, 0x00, 0x64],
+        });
+        assert_eq!(format!("{}", redirect_as2), "redirect:AS64512:00000064");
+
+        let redirect_ipv4 = ExtendedCommunity::FlowSpecRedirectIpv4(Ipv4AddrExtCommunity {
+            subtype: 0x08,
+            global_admin: Ipv4Addr::new(192, 0, 2, 1),
+            local_admin: [0x00, 0x64],
+        });
+        assert_eq!(format!("{}", redirect_ipv4), "redirect:192.0.2.1:0064");
+
+        let redirect_as4 =
+            ExtendedCommunity::FlowSpecRedirectFourOctetAs(FourOctetAsExtCommunity {
+                subtype: 0x08,
+                global_admin: Asn::new_32bit(4_200_000_001),
+                local_admin: [0x00, 0x64],
+            });
+        assert_eq!(format!("{}", redirect_as4), "redirect:AS4200000001:0064");
 
         let marking =
             ExtendedCommunity::FlowSpecTrafficMarking(FlowSpecTrafficMarking::new(64512, 46));
