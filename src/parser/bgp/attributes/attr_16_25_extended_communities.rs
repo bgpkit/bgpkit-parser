@@ -178,12 +178,14 @@ pub(crate) fn parse_extended_community_one<R: crate::parser::ReadUtils>(
                     let as_number = input.read_u16()?;
                     let rate_bytes = input.read_u32()?;
                     let rate = f32::from_bits(rate_bytes);
+                    // RFC 8955 §7.1: negative traffic-rate values MUST be treated as zero.
+                    let rate = if rate < 0.0 { 0.0 } else { rate };
                     ExtendedCommunity::FlowSpecTrafficRate(FlowSpecTrafficRate::new(
                         as_number, rate,
                     ))
                 }
                 0x07 => {
-                    // Flow-Spec Traffic Action (0x8007) - RFC 8955 §7.2
+                    // Flow-Spec Traffic Action (0x8007) - RFC 8955 §7.3
                     let as_number = input.read_u16()?;
                     let flags = input.read_u32()?;
                     let terminal = (flags & 0x01) != 0;
@@ -204,7 +206,7 @@ pub(crate) fn parse_extended_community_one<R: crate::parser::ReadUtils>(
                     })
                 }
                 0x09 => {
-                    // Flow-Spec Traffic Marking (0x8009) - RFC 8955 §7.3
+                    // Flow-Spec Traffic Marking (0x8009) - RFC 8955 §7.5
                     // 6-octet value: 5 reserved octets + 6-bit DSCP in the rightmost bits (byte 7).
                     let as_number = input.read_u16()?;
                     let _reserved1 = input.read_u16()?;
@@ -887,7 +889,7 @@ mod tests {
             panic!("Expected ExtendedCommunities attribute");
         }
 
-        // Test Flow-Spec Traffic Action community (RFC 8955 §7.2, 0x8007)
+        // Test Flow-Spec Traffic Action community (RFC 8955 §7.3, 0x8007)
         let action_data = vec![
             0x80, // Generic Transitive Experimental Use
             0x07, // Traffic Action subtype
@@ -943,7 +945,7 @@ mod tests {
             panic!("Expected ExtendedCommunities attribute");
         }
 
-        // Test Flow-Spec Traffic Marking community (RFC 8955 §7.3, 0x8009)
+        // Test Flow-Spec Traffic Marking community (RFC 8955 §7.5, 0x8009)
         // DSCP occupies the rightmost 6 bits (byte 7); bytes 2..7 are reserved.
         let marking_data = vec![
             0x80, // Generic Transitive Experimental Use
@@ -1050,5 +1052,46 @@ mod tests {
         } else {
             panic!("Expected ExtendedCommunities attribute");
         }
+    }
+
+    #[test]
+    fn test_flowspec_negative_traffic_rate_is_zero() {
+        // RFC 8955 §7.1: a traffic-rate value MUST NOT be negative; on
+        // decoding, negative values are treated as zero.
+        let mut data = vec![0x80, 0x06, 0xFC, 0x00]; // AS 64512
+        data.extend_from_slice(&(-1000.0_f32).to_bits().to_be_bytes());
+
+        let communities = match parse_extended_community(Bytes::from(data)).unwrap() {
+            AttributeValue::ExtendedCommunities(communities) => communities,
+            other => panic!("expected ExtendedCommunities, got {other:?}"),
+        };
+        assert_eq!(
+            communities,
+            vec![ExtendedCommunity::FlowSpecTrafficRate(
+                FlowSpecTrafficRate::new(64512, 0.0)
+            )]
+        );
+        assert_eq!(
+            encode_extended_communities(&communities),
+            vec![0x80, 0x06, 0xFC, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn test_flowspec_positive_traffic_rate_round_trips() {
+        let mut data = vec![0x80, 0x06, 0x00, 0x64]; // AS 100
+        data.extend_from_slice(&2500.0_f32.to_bits().to_be_bytes());
+
+        let communities = match parse_extended_community(Bytes::from(data.clone())).unwrap() {
+            AttributeValue::ExtendedCommunities(communities) => communities,
+            other => panic!("expected ExtendedCommunities, got {other:?}"),
+        };
+        assert_eq!(
+            communities,
+            vec![ExtendedCommunity::FlowSpecTrafficRate(
+                FlowSpecTrafficRate::new(100, 2500.0)
+            )]
+        );
+        assert_eq!(encode_extended_communities(&communities), data);
     }
 }
