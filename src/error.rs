@@ -381,8 +381,9 @@ pub enum BgpValidationWarning {
     ReservedAttributeFlags { attr_type: AttrType, flags: u8 },
     /// One or more prefixes in an NLRI section have non-zero trailing bits after
     /// the prefix length (RFC 4271 §4.3 / draft-ietf-idr-bgp4-rfc4271bis §5.3).
-    /// Emitted once per affected NLRI section with the affected prefix count.
-    /// Sender MUST zero these bits; receiver MUST disregard them.
+    /// Emitted once per affected classic NLRI section, or once per carrying
+    /// attribute occurrence for the MP sections, with that section's affected
+    /// prefix count. Sender MUST zero these bits; receiver MUST disregard them.
     TrailingBitsNonZero {
         /// "withdrawn", "announced", "mp_reach", or "mp_unreach"
         nlri_type: &'static str,

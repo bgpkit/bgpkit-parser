@@ -732,6 +732,14 @@ pub fn parse_bgp_update_message(
                 }
                 mp_unreach_occurrence += 1;
             }
+            // An MP attribute whose value failed to parse is retained as Raw; dissection
+            // still numbers it as bgp.attr.14/15, so it occupies an occurrence slot.
+            AttributeValue::Raw(raw) if raw.code == u8::from(AttrType::MP_REACHABLE_NLRI) => {
+                mp_reach_occurrence += 1;
+            }
+            AttributeValue::Raw(raw) if raw.code == u8::from(AttrType::MP_UNREACHABLE_NLRI) => {
+                mp_unreach_occurrence += 1;
+            }
             _ => {}
         }
     }
