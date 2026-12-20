@@ -199,15 +199,24 @@ pub(crate) struct AttributeValidationState {
     attr_mask: [u64; 4],
     /// Whether at least one attribute header has already been observed.
     seen_any_attr: bool,
+    /// Whether these attributes belong to a BGP UPDATE message (as opposed to an
+    /// MRT TABLE_DUMP / TABLE_DUMP_V2 RIB entry). UPDATE-only wire-order checks
+    /// such as `MpAttributeNotFirst` are suppressed for RIB entries.
+    is_update: bool,
 }
 
 impl AttributeValidationState {
     pub(crate) fn new() -> Self {
+        Self::new_for_context(true)
+    }
+
+    pub(crate) fn new_for_context(is_update: bool) -> Self {
         Self {
             warnings: Vec::new(),
             seen_mask: [0; 4],
             attr_mask: [0; 4],
             seen_any_attr: false,
+            is_update,
         }
     }
 
@@ -238,7 +247,17 @@ impl AttributeValidationState {
         flags: AttrFlags,
         length: usize,
     ) -> bool {
-        if self.seen_any_attr
+        // Report DuplicateAttribute before any other finding for this header so
+        // span correlation in `diagnostic.rs` advances its occurrence counter
+        // before anchoring subsequent warnings for the duplicate attribute.
+        if self.has_seen_attr(raw_attr_type) {
+            self.warnings
+                .push(BgpValidationWarning::DuplicateAttribute { attr_type });
+        }
+        self.set_seen(raw_attr_type);
+
+        if self.is_update
+            && self.seen_any_attr
             && matches!(
                 attr_type,
                 AttrType::MP_REACHABLE_NLRI | AttrType::MP_UNREACHABLE_NLRI
@@ -248,12 +267,6 @@ impl AttributeValidationState {
                 .push(BgpValidationWarning::MpAttributeNotFirst { attr_type });
         }
         self.seen_any_attr = true;
-
-        if self.has_seen_attr(raw_attr_type) {
-            self.warnings
-                .push(BgpValidationWarning::DuplicateAttribute { attr_type });
-        }
-        self.set_seen(raw_attr_type);
 
         validate_attribute_flags(attr_type, flags, &mut self.warnings);
         validate_attribute_length(attr_type, length, &mut self.warnings);
@@ -350,6 +363,21 @@ impl AttributeValidationState {
                 });
             debug!("Optional attribute error, discarding: {}", error);
         }
+    }
+
+    /// Record an attribute whose declared length runs past the end of the
+    /// Total Path Attribute Length section (RFC 7606 §4: treat-as-withdraw).
+    pub(crate) fn observe_length_overrun(
+        &mut self,
+        attr_type: AttrType,
+        attr_length: usize,
+        bytes_left: usize,
+    ) {
+        let reason = format!(
+            "{attr_type:?} attribute length {attr_length} exceeds remaining {bytes_left} bytes"
+        );
+        self.warnings
+            .push(BgpValidationWarning::MalformedAttributeList { reason });
     }
 
     /// Record an attribute-section fragment too short to contain an attribute header.
@@ -579,7 +607,10 @@ pub fn parse_attributes(
         (data.remaining() / 16).clamp(8, 32)
     };
     let mut attributes: Vec<Attribute> = Vec::with_capacity(estimated_attrs);
-    let mut validation = AttributeValidationState::new();
+    // MRT TABLE_DUMP and TABLE_DUMP_V2 RIB entries pass explicit AFI/SAFI/prefix
+    // context; BGP UPDATE attribute sections pass `(None, None, None)`.
+    let is_update = afi.is_none() && safi.is_none() && prefixes.is_none();
+    let mut validation = AttributeValidationState::new_for_context(is_update);
     // A handle on the whole attribute section, so an attribute that fails to parse can be kept
     // raw by re-slicing it, without cloning every attribute's bytes up front.
     let section = data.clone();
@@ -615,10 +646,7 @@ pub fn parse_attributes(
                 "{:?} attribute encodes a length ({}) that is longer than the remaining attribute data ({}). Skipping remaining attribute data for BGP message",
                 attr_type, attr_length, bytes_left
             );
-            let error = ParserError::ParseError(format!(
-                "{attr_type:?} attribute length {attr_length} exceeds remaining {bytes_left} bytes"
-            ));
-            validation.observe_parse_error(attr_type, partial, &error);
+            validation.observe_length_overrun(attr_type, attr_length, bytes_left);
             header_overrun = true;
             // break and return already parsed attributes
             break;

@@ -342,17 +342,15 @@ fn locate_warning_span(
         W::MultipleNlriCarriers { .. } => {
             section_span("bgp.update").or_else(|| section_span("bgp.update.path_attributes"))
         }
-        W::TrailingBitsNonZero { .. } => section_span("bgp.update.nlri")
-            .or_else(|| section_span("bgp.update.withdrawn_routes"))
-            .or_else(|| current_attr_span(14))
-            .or_else(|| current_attr_span(15)),
-        W::MalformedNlri { nlri_type, .. } => match *nlri_type {
-            "withdrawn" => section_span("bgp.update.withdrawn_routes"),
-            "announced" => section_span("bgp.update.nlri"),
-            "mp_reach" => current_attr_span(14),
-            "mp_unreach" => current_attr_span(15),
-            _ => None,
-        },
+        W::TrailingBitsNonZero { nlri_type, .. } | W::MalformedNlri { nlri_type, .. } => {
+            match *nlri_type {
+                "withdrawn" => section_span("bgp.update.withdrawn_routes"),
+                "announced" => section_span("bgp.update.nlri"),
+                "mp_reach" => current_attr_span(14),
+                "mp_unreach" => current_attr_span(15),
+                _ => None,
+            }
+        }
         W::UnknownRouteRefreshSubtype { .. } | W::InvalidRouteRefreshLength { .. } => {
             section_span("bgp.route_refresh")
         }

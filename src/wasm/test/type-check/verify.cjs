@@ -100,9 +100,12 @@ for (const [i, attr] of fixtures.attribute_values.attributes.entries()) {
   check(typeof attr.flag === 'string' && attr.flag.length > 0, `flag[${i}]`);
 }
 
-// Validation warning discriminator tags
+// Validation warning discriminator tags (unit variants serialize as bare
+// strings, tuple/struct variants as single-key objects)
 const warningTags = new Set(
-  fixtures.bgp_validation_warnings.map((w) => Object.keys(w)[0])
+  fixtures.bgp_validation_warnings.map((w) =>
+    typeof w === 'string' ? w : Object.keys(w)[0]
+  )
 );
 check(warningTags.has('AttributeFlagsError'), 'AttributeFlagsError tag');
 check(warningTags.has('MissingWellKnownAttribute'), 'MissingWellKnownAttribute tag');

@@ -26,4 +26,8 @@ raw_bytes: Array<number>, } } | { "UnknownRouteRefreshSubtype": { subtype: numbe
 /**
  * Message body length excluding the 19-byte BGP header
  */
-length: number, } } | "AsPathContainsAs0" | "As4PathContainsAs0" | { "AggregatorContainsAs0": { attr_type: AttrType, } } | { "AsPathContainsAsSet": { attr_type: AttrType, } } | { "AsPathContainsConfedSet": { attr_type: AttrType, } } | { "MpAttributeNotFirst": { attr_type: AttrType, } } | { "MultipleNlriCarriers": { carrier_count: number, } } | { "ReservedAttributeFlags": { attr_type: AttrType, flags: number, } } | { "TrailingBitsNonZero": { affected_prefixes: number, } };
+length: number, } } | "AsPathContainsAs0" | "As4PathContainsAs0" | { "AggregatorContainsAs0": { attr_type: AttrType, } } | { "AsPathContainsAsSet": { attr_type: AttrType, } } | { "AsPathContainsConfedSet": { attr_type: AttrType, } } | { "MpAttributeNotFirst": { attr_type: AttrType, } } | { "MultipleNlriCarriers": { carrier_count: number, } } | { "ReservedAttributeFlags": { attr_type: AttrType, flags: number, } } | { "TrailingBitsNonZero": { 
+/**
+ * "withdrawn", "announced", "mp_reach", or "mp_unreach"
+ */
+nlri_type: string, affected_prefixes: number, } };

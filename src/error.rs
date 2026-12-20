@@ -379,11 +379,15 @@ pub enum BgpValidationWarning {
     /// is set (RFC 4271 §4.3 / draft-ietf-idr-bgp4-rfc4271bis §5.3). Sender
     /// MUST set these bits to zero; receiver MUST ignore them.
     ReservedAttributeFlags { attr_type: AttrType, flags: u8 },
-    /// One or more prefixes in the UPDATE have non-zero trailing bits after
+    /// One or more prefixes in an NLRI section have non-zero trailing bits after
     /// the prefix length (RFC 4271 §4.3 / draft-ietf-idr-bgp4-rfc4271bis §5.3).
-    /// Emitted once per UPDATE with the affected prefix count. Sender MUST
-    /// zero these bits; receiver MUST disregard them.
-    TrailingBitsNonZero { affected_prefixes: usize },
+    /// Emitted once per affected NLRI section with the affected prefix count.
+    /// Sender MUST zero these bits; receiver MUST disregard them.
+    TrailingBitsNonZero {
+        /// "withdrawn", "announced", "mp_reach", or "mp_unreach"
+        nlri_type: &'static str,
+        affected_prefixes: usize,
+    },
 }
 
 fn attribute_error_action(attr_type: AttrType) -> ValidationAction {
@@ -393,7 +397,8 @@ fn attribute_error_action(attr_type: AttrType) -> ValidationAction {
         AttrType::MP_REACHABLE_NLRI | AttrType::MP_UNREACHABLE_NLRI => {
             ValidationAction::AfiSafiDisable
         }
-        // RFC 7606 §7.1-7.5, §7.8-7.10, §7.14; RFC 8092 §4; RFC 9234 §4; RFC 10039 §4:
+        // RFC 7606 §7.1-7.5, §7.8-7.10, §7.13, §7.14; RFC 8092 §4; RFC 8205 §5.2;
+        // RFC 9012 §13; RFC 9015 §3.2.1; RFC 9234 §4; RFC 10039 §4:
         // treat-as-withdraw.
         AttrType::ORIGIN
         | AttrType::AS_PATH
@@ -409,6 +414,10 @@ fn attribute_error_action(attr_type: AttrType) -> ValidationAction {
         | AttrType::ONLY_TO_CUSTOMER
         | AttrType::BGP_DOMAIN_PATH
         | AttrType::PMSI_TUNNEL
+        | AttrType::TUNNEL_ENCAPSULATION
+        | AttrType::TRAFFIC_ENGINEERING
+        | AttrType::BGPSEC_PATH
+        | AttrType::SFP_ATTRIBUTE
         | AttrType::ATTR_SET => ValidationAction::TreatAsWithdraw,
         // RFC 7606 §7.6 (ATOMIC_AGGREGATE), §7.7 (AGGREGATOR), RFC 6793 §6
         // (AS4_PATH, AS4_AGGREGATOR), RFC 7311 §3.2 (AIGP), RFC 10093 §2.4 (NHC),
@@ -459,13 +468,17 @@ impl BgpValidationWarning {
     /// Conformant BGP receiver action implied by this finding (RFC 7606 / RFC 7607 / RFC 9774).
     pub fn action(&self) -> ValidationAction {
         match self {
-            BgpValidationWarning::AttributeFlagsError { attr_type, .. }
-            | BgpValidationWarning::AttributeLengthError { attr_type, .. }
+            BgpValidationWarning::AttributeLengthError { attr_type, .. }
             | BgpValidationWarning::OptionalAttributeError { attr_type, .. }
             | BgpValidationWarning::PartialAttributeError { attr_type, .. } => {
                 attribute_error_action(*attr_type)
             }
-            BgpValidationWarning::MissingWellKnownAttribute { .. }
+            // RFC 7606 §3(c) (attribute flags error), §3(e) & §4 (malformed attribute
+            // list / length overrun / trailing header fragment), plus well-known
+            // attribute and AS_PATH errors: treat-as-withdraw.
+            BgpValidationWarning::AttributeFlagsError { .. }
+            | BgpValidationWarning::MalformedAttributeList { .. }
+            | BgpValidationWarning::MissingWellKnownAttribute { .. }
             | BgpValidationWarning::UnrecognizedWellKnownAttribute { .. }
             | BgpValidationWarning::InvalidOriginAttribute { .. }
             | BgpValidationWarning::InvalidNextHopAttribute { .. }
@@ -487,7 +500,6 @@ impl BgpValidationWarning {
                 ValidationAction::AttributeDiscard
             }
             BgpValidationWarning::InvalidNetworkField { .. }
-            | BgpValidationWarning::MalformedAttributeList { .. }
             | BgpValidationWarning::InvalidRouteRefreshLength { .. } => {
                 ValidationAction::SessionReset
             }
@@ -579,8 +591,14 @@ impl Display for BgpValidationWarning {
             BgpValidationWarning::ReservedAttributeFlags { attr_type, flags } => {
                 write!(f, "Reserved low attribute flag bits set for {attr_type:?}: flags 0x{flags:02x}")
             }
-            BgpValidationWarning::TrailingBitsNonZero { affected_prefixes } => {
-                write!(f, "Non-zero trailing bits after prefix length in {affected_prefixes} prefix(es)")
+            BgpValidationWarning::TrailingBitsNonZero {
+                nlri_type,
+                affected_prefixes,
+            } => {
+                write!(
+                    f,
+                    "Non-zero trailing bits after prefix length in {affected_prefixes} {nlri_type} prefix(es)"
+                )
             }
         }
     }

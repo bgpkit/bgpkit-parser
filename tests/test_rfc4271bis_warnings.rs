@@ -370,7 +370,8 @@ fn wire_trailing_bits_nonzero_emitted_once_per_update() {
     assert_eq!(
         update.attributes.validation_warnings(),
         &[BgpValidationWarning::TrailingBitsNonZero {
-            affected_prefixes: 2
+            nlri_type: "announced",
+            affected_prefixes: 2,
         }]
     );
     assert_eq!(
@@ -380,6 +381,18 @@ fn wire_trailing_bits_nonzero_emitted_once_per_update() {
     assert_eq!(
         update.attributes.validation_warnings()[0].action(),
         ValidationAction::None
+    );
+
+    // Classic withdrawn prefix with non-zero trailing bits (198.51.100.15/28 -> 0x0f host bits)
+    let withdrawn_msg = build_update(&[28, 198, 51, 100, 0x0f], &[], &[]);
+    let withdrawn = parse_bgp_update_message(withdrawn_msg, false, &AsnLength::Bits32).unwrap();
+    assert_eq!(withdrawn.withdrawn_prefixes.len(), 1);
+    assert_eq!(
+        withdrawn.attributes.validation_warnings(),
+        &[BgpValidationWarning::TrailingBitsNonZero {
+            nlri_type: "withdrawn",
+            affected_prefixes: 1,
+        }]
     );
 
     // MP_REACH_NLRI IPv6 prefix with non-zero trailing bits (2001:db8:f00::/36)
@@ -393,9 +406,123 @@ fn wire_trailing_bits_nonzero_emitted_once_per_update() {
     assert_eq!(
         ipv6.attributes.validation_warnings(),
         &[BgpValidationWarning::TrailingBitsNonZero {
-            affected_prefixes: 1
+            nlri_type: "mp_reach",
+            affected_prefixes: 1,
         }]
     );
+
+    // MP_UNREACH_NLRI IPv6 prefix with non-zero trailing bits (2001:db8:f00::/36)
+    let ipv6_unreach_attrs = mp_unreach_ipv6_attr(&[36, 0x20, 0x01, 0x0d, 0xb8, 0x0f]);
+    let ipv6_unreach_msg = build_update(&[], &ipv6_unreach_attrs, &[]);
+    let ipv6_unreach =
+        parse_bgp_update_message(ipv6_unreach_msg, false, &AsnLength::Bits32).unwrap();
+    assert_eq!(
+        ipv6_unreach.attributes.validation_warnings(),
+        &[BgpValidationWarning::TrailingBitsNonZero {
+            nlri_type: "mp_unreach",
+            affected_prefixes: 1,
+        }]
+    );
+}
+
+#[test]
+fn table_dump_v2_rib_entry_does_not_emit_mp_attribute_not_first() {
+    // TABLE_DUMP_V2 RIB_IPV6_UNICAST record with ORIGIN and AS_PATH before MP_REACH_NLRI.
+    // RIB entries are not BGP UPDATE wire messages, so MpAttributeNotFirst must not fire.
+    let mut attrs = vec![
+        0x40, 0x01, 0x01, 0x00, // ORIGIN = IGP
+        0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0, // AS_PATH = [64496]
+    ];
+    // RFC 6396 §4.3.4 compact MP_REACH_NLRI (NH len=16, NH=2001:db8::1)
+    attrs.extend_from_slice(&[
+        0x80, 0x0e, 0x11, 0x10, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    ]);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&1u32.to_be_bytes()); // sequence_number
+    body.extend_from_slice(&[32, 0x20, 0x01, 0x0d, 0xb8]); // prefix 2001:db8::/32
+    body.extend_from_slice(&1u16.to_be_bytes()); // entry_count = 1
+    body.extend_from_slice(&0u16.to_be_bytes()); // peer_index
+    body.extend_from_slice(&1_700_000_000u32.to_be_bytes()); // originated_time
+    body.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+    body.extend_from_slice(&attrs);
+
+    let header = CommonHeader {
+        timestamp: 1_700_000_000,
+        microsecond_timestamp: None,
+        entry_type: EntryType::TABLE_DUMP_V2,
+        entry_subtype: TableDumpV2Type::RibIpv6Unicast as u16,
+        length: body.len() as u32,
+    };
+    let mut wire = header.encode().to_vec();
+    wire.extend_from_slice(&body);
+
+    let record = BgpkitParser::from_reader(Cursor::new(wire))
+        .into_record_iter()
+        .next()
+        .expect("expected TABLE_DUMP_V2 record");
+    let rib = match record.message {
+        MrtMessage::TableDumpV2Message(TableDumpV2Message::RibAfi(rib)) => rib,
+        other => panic!("expected RibAfi, got {other:?}"),
+    };
+    assert_eq!(rib.rib_entries.len(), 1);
+    assert!(
+        !rib.rib_entries[0]
+            .attributes
+            .validation_warnings()
+            .iter()
+            .any(|w| matches!(w, BgpValidationWarning::MpAttributeNotFirst { .. })),
+        "TABLE_DUMP_V2 RIB entry must not emit MpAttributeNotFirst, got {:?}",
+        rib.rib_entries[0].attributes.validation_warnings()
+    );
+}
+
+#[test]
+fn attribute_length_overrun_maps_to_treat_as_withdraw() {
+    // RFC 7606 §4: an attribute whose declared length exceeds remaining Total Path
+    // Attribute Length is Treat-as-Withdraw, even for optional attributes like AGGREGATOR
+    // or unknown attributes whose ordinary parse errors are AttributeDiscard.
+    let mut attrs = clean_ipv4_attrs();
+    // AGGREGATOR (type 7, optional transitive) claiming 8 bytes with only 3 bytes remaining
+    attrs.extend_from_slice(&[0xc0, 0x07, 0x08, 0x00, 0x01, 0x02]);
+    let msg = build_update(&[], &attrs, &[24, 203, 0, 113]);
+    let update = parse_bgp_update_message(msg, false, &AsnLength::Bits32).unwrap();
+
+    let overrun = update
+        .attributes
+        .validation_warnings()
+        .iter()
+        .find(|w| matches!(w, BgpValidationWarning::MalformedAttributeList { .. }))
+        .expect("expected MalformedAttributeList on attribute length overrun");
+    assert_eq!(overrun.action(), ValidationAction::TreatAsWithdraw);
+}
+
+#[test]
+fn end_of_rib_tolerates_reserved_attribute_flags() {
+    // Valid IPv6 unicast EoR: empty MP_UNREACH_NLRI with a low reserved flag bit set (0x81).
+    // RFC 4271 §4.3 says receivers must ignore reserved flag bits, so this is still a valid EoR.
+    let eor_attrs = [0x81, 0x0f, 0x03, 0x00, 0x02, 0x01];
+    let msg = build_update(&[], &eor_attrs, &[]);
+    let update = parse_bgp_update_message(msg, false, &AsnLength::Bits32).unwrap();
+
+    assert_eq!(
+        update.attributes.validation_warnings(),
+        &[BgpValidationWarning::ReservedAttributeFlags {
+            attr_type: AttrType::MP_UNREACHABLE_NLRI,
+            flags: 0x81,
+        }]
+    );
+    assert!(
+        update.is_end_of_rib(),
+        "valid EoR with ignored reserved flag bit must still be recognized as EoR"
+    );
+
+    // By contrast, an actionable warning (AttributeFlagsError: transitive bit set on MP_UNREACH_NLRI)
+    // must still prevent EoR recognition.
+    let bad_eor_attrs = [0xc0, 0x0f, 0x03, 0x00, 0x02, 0x01];
+    let bad_msg = build_update(&[], &bad_eor_attrs, &[]);
+    let bad_update = parse_bgp_update_message(bad_msg, false, &AsnLength::Bits32).unwrap();
+    assert!(!bad_update.is_end_of_rib());
 }
 
 #[test]
@@ -441,10 +568,113 @@ fn diagnostic_dissection_spans_new_warnings() {
                 matches!(
                     sw.warning,
                     BgpValidationWarning::TrailingBitsNonZero {
-                        affected_prefixes: 1
+                        nlri_type: "announced",
+                        affected_prefixes: 1,
                     }
                 ) && sw.span == nlri_span
             }));
+        }
+        event => panic!("expected dissected record, got {event:?}"),
+    }
+}
+
+#[test]
+fn diagnostic_dissection_spans_duplicate_mp_and_trailing_bits_source() {
+    // 1. Duplicate MP_REACH_NLRI: first is valid at index 0, second appears after ORIGIN.
+    // MpAttributeNotFirst must attach to the second bgp.attr.14, not the first.
+    let mut dup_attrs = mp_reach_ipv6_attr(&[32, 0x20, 0x01, 0x0d, 0xb8]);
+    dup_attrs.extend_from_slice(&[
+        0x40, 0x01, 0x01, 0x00, // ORIGIN
+        0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0, // AS_PATH
+    ]);
+    dup_attrs.extend_from_slice(&mp_reach_ipv6_attr(&[32, 0x20, 0x01, 0x0d, 0xb9]));
+    let dup_wire = bgp4mp_update_wire(&[], &dup_attrs, &[]);
+    let mut iter = BgpkitParser::from_reader(Cursor::new(dup_wire))
+        .into_diagnostic_iter()
+        .with_dissection();
+    match iter.next().unwrap() {
+        DissectedDiagnosticEvent::Record { warnings, tree, .. } => {
+            let mut mp_nodes = Vec::new();
+            tree.find_all("bgp.attr.14", &mut mp_nodes);
+            assert_eq!(mp_nodes.len(), 2);
+            let first_span = mp_nodes[0].span();
+            let second_span = mp_nodes[1].span();
+            assert_ne!(first_span, second_span);
+
+            let mp_not_first = warnings
+                .iter()
+                .find(|sw| {
+                    matches!(
+                        sw.warning,
+                        BgpValidationWarning::MpAttributeNotFirst {
+                            attr_type: AttrType::MP_REACHABLE_NLRI
+                        }
+                    )
+                })
+                .expect("expected MpAttributeNotFirst warning");
+            assert_eq!(
+                mp_not_first.span, second_span,
+                "MpAttributeNotFirst must anchor to the duplicate MP_REACH_NLRI, not the first"
+            );
+        }
+        event => panic!("expected dissected record, got {event:?}"),
+    }
+
+    // 2. TrailingBitsNonZero in withdrawn_routes while classic announced NLRI is clean:
+    // must anchor to bgp.update.withdrawn_routes, not bgp.update.nlri.
+    let wd_wire = bgp4mp_update_wire(
+        &[28, 198, 51, 100, 0x0f],
+        &clean_ipv4_attrs(),
+        &[24, 203, 0, 113],
+    );
+    let mut iter = BgpkitParser::from_reader(Cursor::new(wd_wire))
+        .into_diagnostic_iter()
+        .with_dissection();
+    match iter.next().unwrap() {
+        DissectedDiagnosticEvent::Record { warnings, tree, .. } => {
+            let withdrawn_span = tree.find("bgp.update.withdrawn_routes").unwrap().span();
+            let nlri_span = tree.find("bgp.update.nlri").unwrap().span();
+            assert_ne!(withdrawn_span, nlri_span);
+
+            let trailing = warnings
+                .iter()
+                .find(|sw| {
+                    matches!(
+                        sw.warning,
+                        BgpValidationWarning::TrailingBitsNonZero {
+                            nlri_type: "withdrawn",
+                            affected_prefixes: 1,
+                        }
+                    )
+                })
+                .expect("expected TrailingBitsNonZero for withdrawn");
+            assert_eq!(trailing.span, withdrawn_span);
+        }
+        event => panic!("expected dissected record, got {event:?}"),
+    }
+
+    // 3. TrailingBitsNonZero in MP_UNREACH_NLRI anchors to bgp.attr.15.
+    let unreach_attrs = mp_unreach_ipv6_attr(&[36, 0x20, 0x01, 0x0d, 0xb8, 0x0f]);
+    let unreach_wire = bgp4mp_update_wire(&[], &unreach_attrs, &[]);
+    let mut iter = BgpkitParser::from_reader(Cursor::new(unreach_wire))
+        .into_diagnostic_iter()
+        .with_dissection();
+    match iter.next().unwrap() {
+        DissectedDiagnosticEvent::Record { warnings, tree, .. } => {
+            let mp_unreach_span = tree.find("bgp.attr.15").unwrap().span();
+            let trailing = warnings
+                .iter()
+                .find(|sw| {
+                    matches!(
+                        sw.warning,
+                        BgpValidationWarning::TrailingBitsNonZero {
+                            nlri_type: "mp_unreach",
+                            affected_prefixes: 1,
+                        }
+                    )
+                })
+                .expect("expected TrailingBitsNonZero for mp_unreach");
+            assert_eq!(trailing.span, mp_unreach_span);
         }
         event => panic!("expected dissected record, got {event:?}"),
     }
@@ -469,7 +699,7 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
                 actual_flags: 0xc0,
             },
             "attribute_flags_error",
-            ValidationAction::AfiSafiDisable,
+            ValidationAction::TreatAsWithdraw,
         ),
         (
             BgpValidationWarning::AttributeFlagsError {
@@ -478,7 +708,7 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
                 actual_flags: 0x40,
             },
             "attribute_flags_error",
-            ValidationAction::AttributeDiscard,
+            ValidationAction::TreatAsWithdraw,
         ),
         (
             BgpValidationWarning::AttributeLengthError {
@@ -549,6 +779,38 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         ),
         (
             BgpValidationWarning::OptionalAttributeError {
+                attr_type: AttrType::TRAFFIC_ENGINEERING,
+                reason: "bad".into(),
+            },
+            "optional_attribute_error",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::OptionalAttributeError {
+                attr_type: AttrType::TUNNEL_ENCAPSULATION,
+                reason: "bad".into(),
+            },
+            "optional_attribute_error",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::OptionalAttributeError {
+                attr_type: AttrType::BGPSEC_PATH,
+                reason: "bad".into(),
+            },
+            "optional_attribute_error",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::OptionalAttributeError {
+                attr_type: AttrType::SFP_ATTRIBUTE,
+                reason: "bad".into(),
+            },
+            "optional_attribute_error",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::OptionalAttributeError {
                 attr_type: AttrType::AGGREGATOR,
                 reason: "bad".into(),
             },
@@ -581,7 +843,7 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
                 reason: "bad".into(),
             },
             "malformed_attribute_list",
-            ValidationAction::SessionReset,
+            ValidationAction::TreatAsWithdraw,
         ),
         (
             BgpValidationWarning::PartialAttributeError {
@@ -701,6 +963,7 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         ),
         (
             BgpValidationWarning::TrailingBitsNonZero {
+                nlri_type: "announced",
                 affected_prefixes: 1,
             },
             "trailing_bits_nonzero",

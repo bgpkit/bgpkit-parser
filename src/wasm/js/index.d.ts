@@ -315,6 +315,7 @@ export type { AsPathWire } from './generated/AsPathWire';
 export type { AttrRaw } from './generated/AttrRaw';
 export type { AttrType } from './generated/AttrType';
 export type { BgpValidationWarning } from './generated/BgpValidationWarning';
+export type { ValidationAction } from './generated/ValidationAction';
 export type { Afi } from './generated/Afi';
 export type { Asn } from './generated/Asn';
 export type { Community } from './generated/Community';
