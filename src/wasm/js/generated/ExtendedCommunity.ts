@@ -3,6 +3,7 @@ import type { FlowSpecRedirectToIpv4 } from "./FlowSpecRedirectToIpv4";
 import type { FlowSpecTrafficAction } from "./FlowSpecTrafficAction";
 import type { FlowSpecTrafficMarking } from "./FlowSpecTrafficMarking";
 import type { FlowSpecTrafficRate } from "./FlowSpecTrafficRate";
+import type { FlowSpecTrafficRatePackets } from "./FlowSpecTrafficRatePackets";
 import type { FourOctetAsExtCommunity } from "./FourOctetAsExtCommunity";
 import type { Ipv4AddrExtCommunity } from "./Ipv4AddrExtCommunity";
 import type { LinkBandwidth } from "./LinkBandwidth";
@@ -39,4 +40,4 @@ import type { TwoOctetAsExtCommunity } from "./TwoOctetAsExtCommunity";
  *           otherwise.
  * ```
  */
-export type ExtendedCommunity = { "TransitiveTwoOctetAs": TwoOctetAsExtCommunity } | { "TransitiveIpv4Addr": Ipv4AddrExtCommunity } | { "TransitiveFourOctetAs": FourOctetAsExtCommunity } | { "TransitiveOpaque": OpaqueExtCommunity } | { "NonTransitiveTwoOctetAs": TwoOctetAsExtCommunity } | { "NonTransitiveIpv4Addr": Ipv4AddrExtCommunity } | { "NonTransitiveFourOctetAs": FourOctetAsExtCommunity } | { "NonTransitiveOpaque": OpaqueExtCommunity } | { "FlowSpecTrafficRate": FlowSpecTrafficRate } | { "FlowSpecTrafficAction": FlowSpecTrafficAction } | { "FlowSpecRedirect": TwoOctetAsExtCommunity } | { "FlowSpecTrafficMarking": FlowSpecTrafficMarking } | { "FlowSpecRedirectToIpv4": FlowSpecRedirectToIpv4 } | { "LinkBandwidth": LinkBandwidth } | { "MacMobility": MacMobility } | { "Raw": [number, number, number, number, number, number, number, number] };
+export type ExtendedCommunity = { "TransitiveTwoOctetAs": TwoOctetAsExtCommunity } | { "TransitiveIpv4Addr": Ipv4AddrExtCommunity } | { "TransitiveFourOctetAs": FourOctetAsExtCommunity } | { "TransitiveOpaque": OpaqueExtCommunity } | { "NonTransitiveTwoOctetAs": TwoOctetAsExtCommunity } | { "NonTransitiveIpv4Addr": Ipv4AddrExtCommunity } | { "NonTransitiveFourOctetAs": FourOctetAsExtCommunity } | { "NonTransitiveOpaque": OpaqueExtCommunity } | { "FlowSpecTrafficRate": FlowSpecTrafficRate } | { "FlowSpecTrafficRatePackets": FlowSpecTrafficRatePackets } | { "FlowSpecTrafficAction": FlowSpecTrafficAction } | { "FlowSpecRedirect": TwoOctetAsExtCommunity } | { "FlowSpecRedirectIpv4": Ipv4AddrExtCommunity } | { "FlowSpecRedirectFourOctetAs": FourOctetAsExtCommunity } | { "FlowSpecTrafficMarking": FlowSpecTrafficMarking } | { "FlowSpecRedirectToIpv4": FlowSpecRedirectToIpv4 } | { "LinkBandwidth": LinkBandwidth } | { "MacMobility": MacMobility } | { "Raw": [number, number, number, number, number, number, number, number] };

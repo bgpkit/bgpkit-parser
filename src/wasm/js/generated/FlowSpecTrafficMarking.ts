@@ -3,11 +3,15 @@
 /**
  * Flow-Spec Traffic Marking Extended Community
  *
- * RFC 8955 - subtype 0x09
+ * RFC 8955 §7.5 - subtype 0x09
  */
 export type FlowSpecTrafficMarking = { 
 /**
- * AS Number (2 octets)
+ * Legacy 2-octet field retained for API compatibility.
+ *
+ * RFC 8955 §7.5 defines the leading 42 bits of the 6-octet value field as
+ * reserved (ignored on decode, written as zero on encode), so decoded
+ * values always set this to `0` and encoding ignores it.
  */
 as_number: number, 
 /**

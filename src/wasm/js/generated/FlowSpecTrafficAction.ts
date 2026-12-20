@@ -3,15 +3,19 @@
 /**
  * Flow-Spec Traffic Action Extended Community
  *
- * RFC 8955 - subtype 0x07  
+ * RFC 8955 §7.3 - subtype 0x07
  */
 export type FlowSpecTrafficAction = { 
 /**
- * AS Number (2 octets)
+ * Legacy 2-octet field retained for API compatibility.
+ *
+ * RFC 8955 §7.3 defines the leading octets of the 6-octet value field as
+ * reserved (ignored on decode, written as zero on encode), so decoded
+ * values always set this to `0` and encoding ignores it.
  */
 as_number: number, 
 /**
- * Terminal action - stop processing additional flow-specs
+ * Terminal action - apply subsequent filtering rules when set
  */
 terminal: boolean, 
 /**

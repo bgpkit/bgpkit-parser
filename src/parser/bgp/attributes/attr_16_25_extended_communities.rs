@@ -188,12 +188,13 @@ pub(crate) fn parse_extended_community_one<R: crate::parser::ReadUtils>(
                 }
                 0x07 => {
                     // Flow-Spec Traffic Action (0x8007) - RFC 8955 §7.3
-                    let as_number = input.read_u16()?;
+                    // 6-octet value: 46 reserved bits (ignored on receipt) + S and T bits.
+                    let _reserved = input.read_u16()?;
                     let flags = input.read_u32()?;
                     let terminal = (flags & 0x01) != 0;
                     let sample = (flags & 0x02) != 0;
                     ExtendedCommunity::FlowSpecTrafficAction(FlowSpecTrafficAction::new(
-                        as_number, terminal, sample,
+                        0, terminal, sample,
                     ))
                 }
                 0x08 => {
@@ -209,14 +210,73 @@ pub(crate) fn parse_extended_community_one<R: crate::parser::ReadUtils>(
                 }
                 0x09 => {
                     // Flow-Spec Traffic Marking (0x8009) - RFC 8955 §7.5
-                    // 6-octet value: 5 reserved octets + 6-bit DSCP in the rightmost bits (byte 7).
-                    let as_number = input.read_u16()?;
+                    // 6-octet value: 5 reserved octets + 2 reserved bits (ignored on receipt)
+                    // + 6-bit DSCP in the rightmost bits (byte 7).
+                    let _reserved0 = input.read_u16()?;
                     let _reserved1 = input.read_u16()?;
                     let _reserved2 = input.read_u8()?;
                     let dscp = input.read_u8()?;
-                    ExtendedCommunity::FlowSpecTrafficMarking(FlowSpecTrafficMarking::new(
-                        as_number, dscp,
+                    ExtendedCommunity::FlowSpecTrafficMarking(FlowSpecTrafficMarking::new(0, dscp))
+                }
+                0x0c => {
+                    // Flow-Spec Traffic Rate in Packets (0x800c) - RFC 8955 §7.2
+                    let as_number = input.read_u16()?;
+                    let rate_bytes = input.read_u32()?;
+                    let rate = f32::from_bits(rate_bytes);
+                    // RFC 8955 §7.2: negative traffic-rate-packets values MUST be
+                    // treated as zero; `<=` also normalizes -0.0 to +0.0.
+                    let rate = if rate <= 0.0 { 0.0 } else { rate };
+                    ExtendedCommunity::FlowSpecTrafficRatePackets(FlowSpecTrafficRatePackets::new(
+                        as_number, rate,
                     ))
+                }
+                _ => {
+                    let mut buffer: [u8; 8] = [0; 8];
+                    buffer[0] = ec_type_u8;
+                    buffer[1] = sub_type;
+                    input.read_exact(&mut buffer[2..])?;
+                    ExtendedCommunity::Raw(buffer)
+                }
+            }
+        }
+        ExtendedCommunityType::Unknown(0x81) => {
+            // Generic Transitive Experimental Use Part 2 - RFC 8955 §7.4
+            let sub_type = input.read_u8()?;
+            match sub_type {
+                0x08 => {
+                    // Flow-Spec Redirect (0x8108, IPv4) - RFC 8955 §7.4
+                    let global = Ipv4Addr::from(input.read_u32()?);
+                    let mut local: [u8; 2] = [0; 2];
+                    input.read_exact(&mut local)?;
+                    ExtendedCommunity::FlowSpecRedirectIpv4(Ipv4AddrExtCommunity {
+                        subtype: sub_type,
+                        global_admin: global,
+                        local_admin: local,
+                    })
+                }
+                _ => {
+                    let mut buffer: [u8; 8] = [0; 8];
+                    buffer[0] = ec_type_u8;
+                    buffer[1] = sub_type;
+                    input.read_exact(&mut buffer[2..])?;
+                    ExtendedCommunity::Raw(buffer)
+                }
+            }
+        }
+        ExtendedCommunityType::Unknown(0x82) => {
+            // Generic Transitive Experimental Use Part 3 - RFC 8955 §7.4
+            let sub_type = input.read_u8()?;
+            match sub_type {
+                0x08 => {
+                    // Flow-Spec Redirect (0x8208, 4-octet AS) - RFC 8955 §7.4
+                    let global = input.read_u32()?;
+                    let mut local: [u8; 2] = [0; 2];
+                    input.read_exact(&mut local)?;
+                    ExtendedCommunity::FlowSpecRedirectFourOctetAs(FourOctetAsExtCommunity {
+                        subtype: sub_type,
+                        global_admin: Asn::new_32bit(global),
+                        local_admin: local,
+                    })
                 }
                 _ => {
                     let mut buffer: [u8; 8] = [0; 8];
@@ -342,10 +402,29 @@ pub fn encode_extended_communities(
                 bytes.put_u16(rate.as_number);
                 bytes.put_f32(value);
             }
+            ExtendedCommunity::FlowSpecTrafficRatePackets(rate) => {
+                // RFC 8955 §7.2: the traffic-rate-packets MUST NOT be negative on the wire.
+                let value = if rate.rate_packets_per_sec == 0.0 {
+                    0.0
+                } else if rate.rate_packets_per_sec < 0.0 {
+                    return Err(EncodingError::unencodable(
+                        "FlowSpec traffic-rate-packets",
+                        "a negative traffic-rate-packets cannot be encoded (RFC 8955 §7.2)",
+                    ));
+                } else {
+                    rate.rate_packets_per_sec
+                };
+                bytes.put_u8(ec_type);
+                bytes.put_u8(0x0c); // subtype
+                bytes.put_u16(rate.as_number);
+                bytes.put_f32(value);
+            }
             ExtendedCommunity::FlowSpecTrafficAction(action) => {
+                // RFC 8955 §7.3: all 46 reserved bits MUST be set to zero on encode;
+                // `action.as_number` is retained on the struct for API compatibility only.
                 bytes.put_u8(ec_type);
                 bytes.put_u8(0x07); // subtype
-                bytes.put_u16(action.as_number);
+                bytes.put_u16(0); // reserved
                 let mut flags = 0u32;
                 if action.terminal {
                     flags |= 0x01;
@@ -361,10 +440,25 @@ pub fn encode_extended_communities(
                 bytes.put_u16(redirect.global_admin.into());
                 bytes.put_slice(redirect.local_admin.as_slice());
             }
+            ExtendedCommunity::FlowSpecRedirectIpv4(redirect) => {
+                bytes.put_u8(ec_type);
+                bytes.put_u8(0x08); // subtype
+                bytes.put_u32(redirect.global_admin.into());
+                bytes.put_slice(redirect.local_admin.as_slice());
+            }
+            ExtendedCommunity::FlowSpecRedirectFourOctetAs(redirect) => {
+                bytes.put_u8(ec_type);
+                bytes.put_u8(0x08); // subtype
+                bytes.put_u32(redirect.global_admin.into());
+                bytes.put_slice(redirect.local_admin.as_slice());
+            }
             ExtendedCommunity::FlowSpecTrafficMarking(marking) => {
+                // RFC 8955 §7.5: the first 42 bits of the 6-octet value are reserved and
+                // MUST be set to zero on encode; `marking.as_number` is retained on the
+                // struct for API compatibility only.
                 bytes.put_u8(ec_type);
                 bytes.put_u8(0x09); // subtype
-                bytes.put_u16(marking.as_number);
+                bytes.put_u16(0); // reserved
                 bytes.put_u16(0); // reserved
                 bytes.put_u8(0); // reserved
                 bytes.put_u8(marking.dscp & 0x3F); // 6-bit DSCP in byte 7
@@ -1065,20 +1159,36 @@ mod tests {
         // Test encoding and round-trip of all RFC 8955 §7 Flow-Spec communities
         let communities = vec![
             ExtendedCommunity::FlowSpecTrafficRate(FlowSpecTrafficRate::new(64512, 1000.0)),
+            ExtendedCommunity::FlowSpecTrafficRatePackets(FlowSpecTrafficRatePackets::new(
+                64512, 500.0,
+            )),
             ExtendedCommunity::FlowSpecTrafficAction(FlowSpecTrafficAction::new(0, true, true)),
             ExtendedCommunity::FlowSpecRedirect(TwoOctetAsExtCommunity {
                 subtype: 0x08,
                 global_admin: Asn::new_16bit(64512),
                 local_admin: [0x00, 0x00, 0x00, 0x64],
             }),
+            ExtendedCommunity::FlowSpecRedirectIpv4(Ipv4AddrExtCommunity {
+                subtype: 0x08,
+                global_admin: Ipv4Addr::new(192, 0, 2, 1),
+                local_admin: [0x00, 0x64],
+            }),
+            ExtendedCommunity::FlowSpecRedirectFourOctetAs(FourOctetAsExtCommunity {
+                subtype: 0x08,
+                global_admin: Asn::new_32bit(4_200_000_001),
+                local_admin: [0x00, 0x64],
+            }),
             ExtendedCommunity::FlowSpecTrafficMarking(FlowSpecTrafficMarking::new(0, 46)),
         ];
 
         let encoded = encode_extended_communities(&communities).unwrap();
         let expected_wire: Vec<u8> = vec![
-            0x80, 0x06, 0xFC, 0x00, 0x44, 0x7A, 0x00, 0x00, // Traffic Rate
+            0x80, 0x06, 0xFC, 0x00, 0x44, 0x7A, 0x00, 0x00, // Traffic Rate (bytes)
+            0x80, 0x0C, 0xFC, 0x00, 0x43, 0xFA, 0x00, 0x00, // Traffic Rate (packets)
             0x80, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, // Traffic Action
-            0x80, 0x08, 0xFC, 0x00, 0x00, 0x00, 0x00, 0x64, // Redirect
+            0x80, 0x08, 0xFC, 0x00, 0x00, 0x00, 0x00, 0x64, // Redirect (2-octet AS)
+            0x81, 0x08, 0xC0, 0x00, 0x02, 0x01, 0x00, 0x64, // Redirect (IPv4)
+            0x82, 0x08, 0xFA, 0x56, 0xEA, 0x01, 0x00, 0x64, // Redirect (4-octet AS)
             0x80, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2E, // Traffic Marking
         ];
         assert_eq!(encoded.as_ref(), expected_wire.as_slice());
@@ -1154,5 +1264,260 @@ mod tests {
             )]
         );
         assert_eq!(encode_extended_communities(&communities).unwrap(), data);
+    }
+
+    #[test]
+    fn test_flowspec_traffic_rate_packets() {
+        // RFC 8955 §7.2: 0x800c carries a 2-octet id/AS and 4-octet IEEE 754
+        // float in packets per second.
+        let mut data = vec![0x80, 0x0C, 0xFC, 0x00]; // AS 64512
+        data.extend_from_slice(&2500.0_f32.to_bits().to_be_bytes());
+
+        let communities = match parse_extended_community(Bytes::from(data.clone())).unwrap() {
+            AttributeValue::ExtendedCommunities(communities) => communities,
+            other => panic!("expected ExtendedCommunities, got {other:?}"),
+        };
+        assert_eq!(
+            communities,
+            vec![ExtendedCommunity::FlowSpecTrafficRatePackets(
+                FlowSpecTrafficRatePackets::new(64512, 2500.0)
+            )]
+        );
+        assert_eq!(
+            communities[0].community_type(),
+            ExtendedCommunityType::Unknown(0x80)
+        );
+        assert_eq!(
+            communities[0].to_string(),
+            "rate:2500 packets/sec (AS 64512)"
+        );
+        assert_eq!(encode_extended_communities(&communities).unwrap(), data);
+
+        // Discard (0.0 packets/sec) round-trips cleanly.
+        let discard = vec![ExtendedCommunity::FlowSpecTrafficRatePackets(
+            FlowSpecTrafficRatePackets::discard(64512),
+        )];
+        let discard_wire = vec![0x80, 0x0C, 0xFC, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(encode_extended_communities(&discard).unwrap(), discard_wire);
+        let parsed_discard = match parse_extended_community(Bytes::from(discard_wire)).unwrap() {
+            AttributeValue::ExtendedCommunities(communities) => communities,
+            other => panic!("expected ExtendedCommunities, got {other:?}"),
+        };
+        assert_eq!(parsed_discard, discard);
+    }
+
+    #[test]
+    fn test_flowspec_negative_traffic_rate_packets_clamp_and_reject() {
+        // RFC 8955 §7.2: negative values MUST be treated as zero on decode
+        // (including -0.0 normalized to +0.0).
+        for rate in [-1000.0_f32, -0.0_f32] {
+            let mut data = vec![0x80, 0x0C, 0xFC, 0x00];
+            data.extend_from_slice(&rate.to_bits().to_be_bytes());
+
+            let communities = match parse_extended_community(Bytes::from(data)).unwrap() {
+                AttributeValue::ExtendedCommunities(communities) => communities,
+                other => panic!("expected ExtendedCommunities, got {other:?}"),
+            };
+            assert_eq!(
+                communities,
+                vec![ExtendedCommunity::FlowSpecTrafficRatePackets(
+                    FlowSpecTrafficRatePackets::new(64512, 0.0)
+                )]
+            );
+            assert_eq!(
+                encode_extended_communities(&communities).unwrap(),
+                vec![0x80, 0x0C, 0xFC, 0x00, 0x00, 0x00, 0x00, 0x00]
+            );
+        }
+
+        // RFC 8955 §7.2: negative values MUST NOT be encoded on the wire.
+        let negative = vec![ExtendedCommunity::FlowSpecTrafficRatePackets(
+            FlowSpecTrafficRatePackets::new(64512, -1.0),
+        )];
+        assert!(encode_extended_communities(&negative).is_err());
+        let attr = Attribute::from(AttributeValue::ExtendedCommunities(negative));
+        assert!(attr.encode(AsnLength::Bits32).is_err());
+
+        // -0.0 normalizes to +0.0 on encode.
+        let negative_zero = vec![ExtendedCommunity::FlowSpecTrafficRatePackets(
+            FlowSpecTrafficRatePackets::new(64512, -0.0),
+        )];
+        assert_eq!(
+            encode_extended_communities(&negative_zero).unwrap(),
+            vec![0x80, 0x0C, 0xFC, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn test_flowspec_redirect_ipv4_and_four_octet_as() {
+        // RFC 8955 §7.4: 0x8108 (IPv4-address:value)
+        let ipv4_wire = vec![0x81, 0x08, 0xC0, 0x00, 0x02, 0x01, 0x00, 0x64];
+        let ipv4_parsed = match parse_extended_community(Bytes::from(ipv4_wire.clone())).unwrap() {
+            AttributeValue::ExtendedCommunities(communities) => communities,
+            other => panic!("expected ExtendedCommunities, got {other:?}"),
+        };
+        assert_eq!(
+            ipv4_parsed,
+            vec![ExtendedCommunity::FlowSpecRedirectIpv4(
+                Ipv4AddrExtCommunity {
+                    subtype: 0x08,
+                    global_admin: Ipv4Addr::new(192, 0, 2, 1),
+                    local_admin: [0x00, 0x64],
+                }
+            )]
+        );
+        assert_eq!(
+            ipv4_parsed[0].community_type(),
+            ExtendedCommunityType::Unknown(0x81)
+        );
+        assert_eq!(ipv4_parsed[0].to_string(), "redirect:192.0.2.1:0064");
+        assert_eq!(
+            encode_extended_communities(&ipv4_parsed).unwrap(),
+            ipv4_wire
+        );
+
+        // RFC 8955 §7.4: 0x8208 (4-octet-AS:value)
+        let as4_wire = vec![0x82, 0x08, 0xFA, 0x56, 0xEA, 0x01, 0x00, 0x64];
+        let as4_parsed = match parse_extended_community(Bytes::from(as4_wire.clone())).unwrap() {
+            AttributeValue::ExtendedCommunities(communities) => communities,
+            other => panic!("expected ExtendedCommunities, got {other:?}"),
+        };
+        assert_eq!(
+            as4_parsed,
+            vec![ExtendedCommunity::FlowSpecRedirectFourOctetAs(
+                FourOctetAsExtCommunity {
+                    subtype: 0x08,
+                    global_admin: Asn::new_32bit(4_200_000_001),
+                    local_admin: [0x00, 0x64],
+                }
+            )]
+        );
+        assert_eq!(
+            as4_parsed[0].community_type(),
+            ExtendedCommunityType::Unknown(0x82)
+        );
+        assert_eq!(as4_parsed[0].to_string(), "redirect:AS4200000001:0064");
+        assert_eq!(encode_extended_communities(&as4_parsed).unwrap(), as4_wire);
+
+        // Unknown subtypes under 0x81 and 0x82 stay Raw and round-trip verbatim.
+        for raw_wire in [
+            [0x81, 0x09, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+            [0x82, 0x09, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06],
+        ] {
+            let parsed = match parse_extended_community(Bytes::copy_from_slice(&raw_wire)).unwrap()
+            {
+                AttributeValue::ExtendedCommunities(communities) => communities,
+                other => panic!("expected ExtendedCommunities, got {other:?}"),
+            };
+            assert_eq!(parsed, vec![ExtendedCommunity::Raw(raw_wire)]);
+            assert_eq!(
+                encode_extended_communities(&parsed).unwrap().as_ref(),
+                raw_wire.as_slice()
+            );
+        }
+
+        // Non-experimental 0x0108 and 0x0208 remain generic TransitiveIpv4Addr
+        // and TransitiveFourOctetAs rather than FlowSpec redirect.
+        let std_ipv4 = vec![0x01, 0x08, 0xC0, 0x00, 0x02, 0x01, 0x00, 0x64];
+        let parsed_std_ipv4 = match parse_extended_community(Bytes::from(std_ipv4.clone())).unwrap()
+        {
+            AttributeValue::ExtendedCommunities(communities) => communities,
+            other => panic!("expected ExtendedCommunities, got {other:?}"),
+        };
+        assert_eq!(
+            parsed_std_ipv4,
+            vec![ExtendedCommunity::TransitiveIpv4Addr(
+                Ipv4AddrExtCommunity {
+                    subtype: 0x08,
+                    global_admin: Ipv4Addr::new(192, 0, 2, 1),
+                    local_admin: [0x00, 0x64],
+                }
+            )]
+        );
+        assert_eq!(
+            encode_extended_communities(&parsed_std_ipv4).unwrap(),
+            std_ipv4
+        );
+
+        let std_as4 = vec![0x02, 0x08, 0xFA, 0x56, 0xEA, 0x01, 0x00, 0x64];
+        let parsed_std_as4 = match parse_extended_community(Bytes::from(std_as4.clone())).unwrap() {
+            AttributeValue::ExtendedCommunities(communities) => communities,
+            other => panic!("expected ExtendedCommunities, got {other:?}"),
+        };
+        assert_eq!(
+            parsed_std_as4,
+            vec![ExtendedCommunity::TransitiveFourOctetAs(
+                FourOctetAsExtCommunity {
+                    subtype: 0x08,
+                    global_admin: Asn::new_32bit(4_200_000_001),
+                    local_admin: [0x00, 0x64],
+                }
+            )]
+        );
+        assert_eq!(
+            encode_extended_communities(&parsed_std_as4).unwrap(),
+            std_as4
+        );
+    }
+
+    #[test]
+    fn test_flowspec_action_and_marking_reserved_bits() {
+        // RFC 8955 §7.3: all 46 reserved bits of traffic-action (0x8007) are
+        // ignored on decode (as_number is 0) and written as zero on encode.
+        let action_with_reserved = vec![0x80, 0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFD];
+        let parsed_action =
+            match parse_extended_community(Bytes::from(action_with_reserved)).unwrap() {
+                AttributeValue::ExtendedCommunities(communities) => communities,
+                other => panic!("expected ExtendedCommunities, got {other:?}"),
+            };
+        assert_eq!(
+            parsed_action,
+            vec![ExtendedCommunity::FlowSpecTrafficAction(
+                FlowSpecTrafficAction::new(0, true, false)
+            )]
+        );
+        assert_eq!(
+            encode_extended_communities(&parsed_action).unwrap(),
+            vec![0x80, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+        );
+
+        // Programmatically setting a non-zero `as_number` on FlowSpecTrafficAction
+        // still encodes zero in the leading reserved octets.
+        let action_nonzero_as = vec![ExtendedCommunity::FlowSpecTrafficAction(
+            FlowSpecTrafficAction::new(64512, false, true),
+        )];
+        assert_eq!(
+            encode_extended_communities(&action_nonzero_as).unwrap(),
+            vec![0x80, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02]
+        );
+
+        // RFC 8955 §7.5: all 42 reserved bits of traffic-marking (0x8009) are
+        // ignored on decode (as_number is 0) and written as zero on encode.
+        let marking_with_reserved = vec![0x80, 0x09, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xEE];
+        let parsed_marking =
+            match parse_extended_community(Bytes::from(marking_with_reserved)).unwrap() {
+                AttributeValue::ExtendedCommunities(communities) => communities,
+                other => panic!("expected ExtendedCommunities, got {other:?}"),
+            };
+        assert_eq!(
+            parsed_marking,
+            vec![ExtendedCommunity::FlowSpecTrafficMarking(
+                FlowSpecTrafficMarking::new(0, 46)
+            )]
+        );
+        assert_eq!(
+            encode_extended_communities(&parsed_marking).unwrap(),
+            vec![0x80, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2E]
+        );
+
+        // Programmatically setting a non-zero `as_number` on FlowSpecTrafficMarking
+        // still encodes zero in the leading reserved octets.
+        let marking_nonzero_as = vec![ExtendedCommunity::FlowSpecTrafficMarking(
+            FlowSpecTrafficMarking::new(64512, 46),
+        )];
+        assert_eq!(
+            encode_extended_communities(&marking_nonzero_as).unwrap(),
+            vec![0x80, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2E]
+        );
     }
 }
