@@ -381,11 +381,15 @@ pub enum BgpValidationWarning {
     ReservedAttributeFlags { attr_type: AttrType, flags: u8 },
     /// One or more prefixes in an NLRI section have non-zero trailing bits after
     /// the prefix length (RFC 4271 §4.3 / draft-ietf-idr-bgp4-rfc4271bis §5.3).
-    /// Emitted once per affected NLRI section with the affected prefix count.
-    /// Sender MUST zero these bits; receiver MUST disregard them.
+    /// Emitted once per affected classic NLRI section, or once per carrying
+    /// attribute occurrence for the MP sections, with that section's affected
+    /// prefix count. Sender MUST zero these bits; receiver MUST disregard them.
     TrailingBitsNonZero {
         /// "withdrawn", "announced", "mp_reach", or "mp_unreach"
         nlri_type: &'static str,
+        /// Zero-based occurrence of the carrying attribute among attributes of the same
+        /// type; always 0 for the classic withdrawn and announced NLRI sections.
+        attr_occurrence: usize,
         affected_prefixes: usize,
     },
 }
@@ -397,8 +401,8 @@ fn attribute_error_action(attr_type: AttrType) -> ValidationAction {
         AttrType::MP_REACHABLE_NLRI | AttrType::MP_UNREACHABLE_NLRI => {
             ValidationAction::AfiSafiDisable
         }
-        // RFC 7606 §7.1-7.5, §7.8-7.10, §7.13, §7.14; RFC 8092 §4; RFC 8205 §5.2;
-        // RFC 9012 §13; RFC 9015 §3.2.1; RFC 9234 §4; RFC 10039 §4:
+        // RFC 7606 §7.1-7.5, §7.8-7.10, §7.13, §7.14; RFC 6514 §8; RFC 8092 §4;
+        // RFC 8205 §5.2; RFC 9012 §13; RFC 9015 §3.2.1; RFC 9234 §4; RFC 10039 §4:
         // treat-as-withdraw.
         AttrType::ORIGIN
         | AttrType::AS_PATH
@@ -414,6 +418,7 @@ fn attribute_error_action(attr_type: AttrType) -> ValidationAction {
         | AttrType::ONLY_TO_CUSTOMER
         | AttrType::BGP_DOMAIN_PATH
         | AttrType::PMSI_TUNNEL
+        | AttrType::PE_DISTINGUISHER_LABELS
         | AttrType::TUNNEL_ENCAPSULATION
         | AttrType::TRAFFIC_ENGINEERING
         | AttrType::BGPSEC_PATH
@@ -594,6 +599,7 @@ impl Display for BgpValidationWarning {
             BgpValidationWarning::TrailingBitsNonZero {
                 nlri_type,
                 affected_prefixes,
+                ..
             } => {
                 write!(
                     f,

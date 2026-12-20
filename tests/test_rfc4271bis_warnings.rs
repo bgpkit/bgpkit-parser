@@ -356,7 +356,7 @@ fn wire_reserved_attribute_flags() {
 }
 
 #[test]
-fn wire_trailing_bits_nonzero_emitted_once_per_update() {
+fn wire_trailing_bits_nonzero_emitted_per_section() {
     // Two classic prefixes with non-zero trailing bits (10.0.15.0/20 and 10.1.7.0/20) plus one clean prefix
     let announced = [
         20, 10, 0, 0x0f, // non-zero trailing bits
@@ -371,6 +371,7 @@ fn wire_trailing_bits_nonzero_emitted_once_per_update() {
         update.attributes.validation_warnings(),
         &[BgpValidationWarning::TrailingBitsNonZero {
             nlri_type: "announced",
+            attr_occurrence: 0,
             affected_prefixes: 2,
         }]
     );
@@ -391,6 +392,7 @@ fn wire_trailing_bits_nonzero_emitted_once_per_update() {
         withdrawn.attributes.validation_warnings(),
         &[BgpValidationWarning::TrailingBitsNonZero {
             nlri_type: "withdrawn",
+            attr_occurrence: 0,
             affected_prefixes: 1,
         }]
     );
@@ -407,6 +409,7 @@ fn wire_trailing_bits_nonzero_emitted_once_per_update() {
         ipv6.attributes.validation_warnings(),
         &[BgpValidationWarning::TrailingBitsNonZero {
             nlri_type: "mp_reach",
+            attr_occurrence: 0,
             affected_prefixes: 1,
         }]
     );
@@ -420,6 +423,7 @@ fn wire_trailing_bits_nonzero_emitted_once_per_update() {
         ipv6_unreach.attributes.validation_warnings(),
         &[BgpValidationWarning::TrailingBitsNonZero {
             nlri_type: "mp_unreach",
+            attr_occurrence: 0,
             affected_prefixes: 1,
         }]
     );
@@ -569,6 +573,7 @@ fn diagnostic_dissection_spans_new_warnings() {
                     sw.warning,
                     BgpValidationWarning::TrailingBitsNonZero {
                         nlri_type: "announced",
+                        attr_occurrence: 0,
                         affected_prefixes: 1,
                     }
                 ) && sw.span == nlri_span
@@ -643,6 +648,7 @@ fn diagnostic_dissection_spans_duplicate_mp_and_trailing_bits_source() {
                         sw.warning,
                         BgpValidationWarning::TrailingBitsNonZero {
                             nlri_type: "withdrawn",
+                            attr_occurrence: 0,
                             affected_prefixes: 1,
                         }
                     )
@@ -653,15 +659,19 @@ fn diagnostic_dissection_spans_duplicate_mp_and_trailing_bits_source() {
         event => panic!("expected dissected record, got {event:?}"),
     }
 
-    // 3. TrailingBitsNonZero in MP_UNREACH_NLRI anchors to bgp.attr.15.
+    // 3. TrailingBitsNonZero in MP_UNREACH_NLRI anchors to bgp.attr.15. A clean
+    // classic announced NLRI is present so the assertion cannot pass by picking
+    // whichever NLRI section happens to come first.
     let unreach_attrs = mp_unreach_ipv6_attr(&[36, 0x20, 0x01, 0x0d, 0xb8, 0x0f]);
-    let unreach_wire = bgp4mp_update_wire(&[], &unreach_attrs, &[]);
+    let unreach_wire = bgp4mp_update_wire(&[], &unreach_attrs, &[24, 203, 0, 113]);
     let mut iter = BgpkitParser::from_reader(Cursor::new(unreach_wire))
         .into_diagnostic_iter()
         .with_dissection();
     match iter.next().unwrap() {
         DissectedDiagnosticEvent::Record { warnings, tree, .. } => {
+            let nlri_span = tree.find("bgp.update.nlri").unwrap().span();
             let mp_unreach_span = tree.find("bgp.attr.15").unwrap().span();
+            assert_ne!(nlri_span, mp_unreach_span);
             let trailing = warnings
                 .iter()
                 .find(|sw| {
@@ -669,6 +679,7 @@ fn diagnostic_dissection_spans_duplicate_mp_and_trailing_bits_source() {
                         sw.warning,
                         BgpValidationWarning::TrailingBitsNonZero {
                             nlri_type: "mp_unreach",
+                            attr_occurrence: 0,
                             affected_prefixes: 1,
                         }
                     )
@@ -678,6 +689,221 @@ fn diagnostic_dissection_spans_duplicate_mp_and_trailing_bits_source() {
         }
         event => panic!("expected dissected record, got {event:?}"),
     }
+
+    // 4. Duplicate MP_REACH_NLRI: trailing-bits warning anchors to the occurrence
+    // that carried the offending prefix, not unconditionally to the last duplicate.
+    for (first_bad, expected_index) in [(true, 0usize), (false, 1usize)] {
+        let first: &[u8] = if first_bad {
+            &[36, 0x20, 0x01, 0x0d, 0xb8, 0x0f]
+        } else {
+            &[32, 0x20, 0x01, 0x0d, 0xb8]
+        };
+        let second: &[u8] = if first_bad {
+            &[32, 0x20, 0x01, 0x0d, 0xb9]
+        } else {
+            &[36, 0x20, 0x01, 0x0d, 0xb9, 0x0f]
+        };
+        let mut attrs = mp_reach_ipv6_attr(first);
+        attrs.extend_from_slice(&[
+            0x40, 0x01, 0x01, 0x00, // ORIGIN
+            0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0, // AS_PATH
+        ]);
+        attrs.extend_from_slice(&mp_reach_ipv6_attr(second));
+        let wire = bgp4mp_update_wire(&[], &attrs, &[]);
+        let mut iter = BgpkitParser::from_reader(Cursor::new(wire))
+            .into_diagnostic_iter()
+            .with_dissection();
+        match iter.next().unwrap() {
+            DissectedDiagnosticEvent::Record { warnings, tree, .. } => {
+                let mut mp_nodes = Vec::new();
+                tree.find_all("bgp.attr.14", &mut mp_nodes);
+                assert_eq!(mp_nodes.len(), 2);
+                let trailing = warnings
+                    .iter()
+                    .find(|sw| {
+                        matches!(
+                            sw.warning,
+                            BgpValidationWarning::TrailingBitsNonZero {
+                                nlri_type: "mp_reach",
+                                ..
+                            }
+                        )
+                    })
+                    .expect("expected TrailingBitsNonZero for mp_reach");
+                match trailing.warning {
+                    BgpValidationWarning::TrailingBitsNonZero {
+                        attr_occurrence,
+                        affected_prefixes,
+                        ..
+                    } => {
+                        assert_eq!(attr_occurrence, expected_index);
+                        assert_eq!(affected_prefixes, 1);
+                    }
+                    _ => unreachable!("filtered to TrailingBitsNonZero"),
+                }
+                assert_eq!(trailing.span, mp_nodes[expected_index].span());
+            }
+            event => panic!("expected dissected record, got {event:?}"),
+        }
+    }
+
+    // 5. Duplicate MP_UNREACH_NLRI: same anchoring guarantee as MP_REACH_NLRI.
+    for (first_bad, expected_index) in [(true, 0usize), (false, 1usize)] {
+        let first: &[u8] = if first_bad {
+            &[36, 0x20, 0x01, 0x0d, 0xb8, 0x0f]
+        } else {
+            &[32, 0x20, 0x01, 0x0d, 0xb8]
+        };
+        let second: &[u8] = if first_bad {
+            &[32, 0x20, 0x01, 0x0d, 0xb9]
+        } else {
+            &[36, 0x20, 0x01, 0x0d, 0xb9, 0x0f]
+        };
+        let mut attrs = mp_unreach_ipv6_attr(first);
+        attrs.extend_from_slice(&[
+            0x40, 0x01, 0x01, 0x00, // ORIGIN
+            0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0, // AS_PATH
+        ]);
+        attrs.extend_from_slice(&mp_unreach_ipv6_attr(second));
+        let wire = bgp4mp_update_wire(&[], &attrs, &[]);
+        let mut iter = BgpkitParser::from_reader(Cursor::new(wire))
+            .into_diagnostic_iter()
+            .with_dissection();
+        match iter.next().unwrap() {
+            DissectedDiagnosticEvent::Record { warnings, tree, .. } => {
+                let mut unreach_nodes = Vec::new();
+                tree.find_all("bgp.attr.15", &mut unreach_nodes);
+                assert_eq!(unreach_nodes.len(), 2);
+                let trailing = warnings
+                    .iter()
+                    .find(|sw| {
+                        matches!(
+                            sw.warning,
+                            BgpValidationWarning::TrailingBitsNonZero {
+                                nlri_type: "mp_unreach",
+                                ..
+                            }
+                        )
+                    })
+                    .expect("expected TrailingBitsNonZero for mp_unreach");
+                match trailing.warning {
+                    BgpValidationWarning::TrailingBitsNonZero {
+                        attr_occurrence,
+                        affected_prefixes,
+                        ..
+                    } => {
+                        assert_eq!(attr_occurrence, expected_index);
+                        assert_eq!(affected_prefixes, 1);
+                    }
+                    _ => unreachable!("filtered to TrailingBitsNonZero"),
+                }
+                assert_eq!(trailing.span, unreach_nodes[expected_index].span());
+            }
+            event => panic!("expected dissected record, got {event:?}"),
+        }
+    }
+
+    // 6. A raw-fallback MP_REACH_NLRI (parse error retained as Raw) still consumes
+    // an occurrence slot: the valid MP_REACH_NLRI after it is occurrence 1.
+    let mut raw_attrs = vec![0x80, 0x0e, 0x00]; // MP_REACH_NLRI with empty value
+    raw_attrs.extend_from_slice(&[
+        0x40, 0x01, 0x01, 0x00, // ORIGIN
+        0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0, // AS_PATH
+    ]);
+    raw_attrs.extend_from_slice(&mp_reach_ipv6_attr(&[36, 0x20, 0x01, 0x0d, 0xb8, 0x0f]));
+    let raw_wire = bgp4mp_update_wire(&[], &raw_attrs, &[]);
+    let mut iter = BgpkitParser::from_reader(Cursor::new(raw_wire))
+        .into_diagnostic_iter()
+        .with_dissection();
+    match iter.next().unwrap() {
+        DissectedDiagnosticEvent::Record { warnings, tree, .. } => {
+            let mut mp_nodes = Vec::new();
+            tree.find_all("bgp.attr.14", &mut mp_nodes);
+            assert_eq!(mp_nodes.len(), 2);
+            let trailing = warnings
+                .iter()
+                .find(|sw| {
+                    matches!(
+                        sw.warning,
+                        BgpValidationWarning::TrailingBitsNonZero {
+                            nlri_type: "mp_reach",
+                            ..
+                        }
+                    )
+                })
+                .expect("expected TrailingBitsNonZero for mp_reach after raw fallback");
+            match trailing.warning {
+                BgpValidationWarning::TrailingBitsNonZero {
+                    attr_occurrence,
+                    affected_prefixes,
+                    ..
+                } => {
+                    assert_eq!(attr_occurrence, 1);
+                    assert_eq!(affected_prefixes, 1);
+                }
+                _ => unreachable!("filtered to TrailingBitsNonZero"),
+            }
+            assert_eq!(trailing.span, mp_nodes[1].span());
+        }
+        event => panic!("expected dissected record, got {event:?}"),
+    }
+}
+
+#[test]
+fn trailing_bits_reports_each_offending_mp_occurrence() {
+    // Two offending MP_REACH_NLRI attributes emit one warning each, with their
+    // occurrence indexes, instead of one aggregated warning.
+    let mut attrs = mp_reach_ipv6_attr(&[36, 0x20, 0x01, 0x0d, 0xb8, 0x0f]);
+    attrs.extend_from_slice(&[
+        0x40, 0x01, 0x01, 0x00, // ORIGIN
+        0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0, // AS_PATH
+    ]);
+    attrs.extend_from_slice(&mp_reach_ipv6_attr(&[36, 0x20, 0x01, 0x0d, 0xb9, 0x0f]));
+    let update =
+        parse_bgp_update_message(build_update(&[], &attrs, &[]), false, &AsnLength::Bits32)
+            .unwrap();
+    let occurrences: Vec<(usize, usize)> = update
+        .attributes
+        .validation_warnings()
+        .iter()
+        .filter_map(|warning| match warning {
+            BgpValidationWarning::TrailingBitsNonZero {
+                nlri_type: "mp_reach",
+                attr_occurrence,
+                affected_prefixes,
+            } => Some((*attr_occurrence, *affected_prefixes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(occurrences, vec![(0, 1), (1, 1)]);
+
+    // A raw-fallback MP_REACH_NLRI before the offending one shifts its occurrence.
+    let mut raw_attrs = vec![0x80, 0x0e, 0x00];
+    raw_attrs.extend_from_slice(&[
+        0x40, 0x01, 0x01, 0x00, // ORIGIN
+        0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0, // AS_PATH
+    ]);
+    raw_attrs.extend_from_slice(&mp_reach_ipv6_attr(&[36, 0x20, 0x01, 0x0d, 0xb8, 0x0f]));
+    let raw_update = parse_bgp_update_message(
+        build_update(&[], &raw_attrs, &[]),
+        false,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    let raw_occurrences: Vec<(usize, usize)> = raw_update
+        .attributes
+        .validation_warnings()
+        .iter()
+        .filter_map(|warning| match warning {
+            BgpValidationWarning::TrailingBitsNonZero {
+                nlri_type: "mp_reach",
+                attr_occurrence,
+                affected_prefixes,
+            } => Some((*attr_occurrence, *affected_prefixes)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(raw_occurrences, vec![(1, 1)]);
 }
 
 #[test]
@@ -804,6 +1030,14 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         (
             BgpValidationWarning::OptionalAttributeError {
                 attr_type: AttrType::SFP_ATTRIBUTE,
+                reason: "bad".into(),
+            },
+            "optional_attribute_error",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::OptionalAttributeError {
+                attr_type: AttrType::PE_DISTINGUISHER_LABELS,
                 reason: "bad".into(),
             },
             "optional_attribute_error",
@@ -964,6 +1198,7 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         (
             BgpValidationWarning::TrailingBitsNonZero {
                 nlri_type: "announced",
+                attr_occurrence: 0,
                 affected_prefixes: 1,
             },
             "trailing_bits_nonzero",
