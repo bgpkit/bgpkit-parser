@@ -2,11 +2,13 @@
 import type { AttrType } from "./AttrType";
 
 /**
- * BGP validation warnings for RFC 7606 compliant error handling.
+ * BGP validation warnings for RFC 7606 / RFC 7607 / RFC 9774 error handling.
  * These represent non-fatal validation issues that don't prevent parsing.
  *
  * This enum is `#[non_exhaustive]` so that new warning variants can be added
- * in minor releases without breaking exhaustive matches.
+ * in minor releases without breaking exhaustive matches. Use
+ * [`BgpValidationWarning::code`] for a stable machine-readable identifier and
+ * [`BgpValidationWarning::action`] for the conformant receiver action.
  */
 export type BgpValidationWarning = { "AttributeFlagsError": { attr_type: AttrType, expected_flags: number, actual_flags: number, } } | { "AttributeLengthError": { attr_type: AttrType, expected_length: number | null, actual_length: number, } } | { "MissingWellKnownAttribute": { attr_type: AttrType, } } | { "UnrecognizedWellKnownAttribute": { attr_type_code: number, } } | { "InvalidOriginAttribute": { value: number, } } | { "InvalidNextHopAttribute": { reason: string, } } | { "MalformedAsPath": { reason: string, } } | { "OptionalAttributeError": { attr_type: AttrType, reason: string, } } | { "DuplicateAttribute": { attr_type: AttrType, } } | { "InvalidNetworkField": { reason: string, } } | { "MalformedAttributeList": { reason: string, } } | { "PartialAttributeError": { attr_type: AttrType, reason: string, } } | { "MalformedNlri": { 
 /**
@@ -24,4 +26,8 @@ raw_bytes: Array<number>, } } | { "UnknownRouteRefreshSubtype": { subtype: numbe
 /**
  * Message body length excluding the 19-byte BGP header
  */
-length: number, } };
+length: number, } } | "AsPathContainsAs0" | "As4PathContainsAs0" | { "AggregatorContainsAs0": { attr_type: AttrType, } } | { "AsPathContainsAsSet": { attr_type: AttrType, } } | { "AsPathContainsConfedSet": { attr_type: AttrType, } } | { "MpAttributeNotFirst": { attr_type: AttrType, } } | { "MultipleNlriCarriers": { carrier_count: number, } } | { "ReservedAttributeFlags": { attr_type: AttrType, flags: number, } } | { "TrailingBitsNonZero": { 
+/**
+ * "withdrawn", "announced", "mp_reach", or "mp_unreach"
+ */
+nlri_type: string, affected_prefixes: number, } };

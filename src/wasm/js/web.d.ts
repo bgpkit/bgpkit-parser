@@ -24,6 +24,7 @@ export {
   Attribute,
   Attributes,
   BgpValidationWarning,
+  ValidationAction,
 } from './index';
 
 export {

@@ -234,11 +234,50 @@ impl From<TryFromPrimitiveError<Safi>> for ParserError {
     }
 }
 
-/// BGP validation warnings for RFC 7606 compliant error handling.
+/// Conformant receiver error-handling action for a [`BgpValidationWarning`].
+///
+/// Reflects the action a conformant BGP-4 / RFC 7606 receiver takes upon
+/// encountering the finding, ordered from most severe to least severe so
+/// callers can aggregate per-UPDATE severity with [`Ord::min`].
+///
+/// The offline parser remains permissive and lossless regardless of the
+/// action returned here: `action()` classifies the wire finding rather than
+/// what the parser itself does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS), ts(export))]
+pub enum ValidationAction {
+    /// Fatal session reset via BGP NOTIFICATION (RFC 4271 §6.3, RFC 7606 §2).
+    SessionReset,
+    /// Disable the affected AFI/SAFI, or reset the session if unsupported (RFC 7606 §7.11).
+    AfiSafiDisable,
+    /// Withdraw all routes carried in the UPDATE (RFC 7606 §2).
+    TreatAsWithdraw,
+    /// Discard the malformed attribute and retain the routes (RFC 7606 §2).
+    AttributeDiscard,
+    /// Sender-side conformance finding or ignored condition; no receiver action.
+    None,
+}
+
+impl Display for ValidationAction {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            ValidationAction::SessionReset => write!(f, "session_reset"),
+            ValidationAction::AfiSafiDisable => write!(f, "afi_safi_disable"),
+            ValidationAction::TreatAsWithdraw => write!(f, "treat_as_withdraw"),
+            ValidationAction::AttributeDiscard => write!(f, "attribute_discard"),
+            ValidationAction::None => write!(f, "none"),
+        }
+    }
+}
+
+/// BGP validation warnings for RFC 7606 / RFC 7607 / RFC 9774 error handling.
 /// These represent non-fatal validation issues that don't prevent parsing.
 ///
 /// This enum is `#[non_exhaustive]` so that new warning variants can be added
-/// in minor releases without breaking exhaustive matches.
+/// in minor releases without breaking exhaustive matches. Use
+/// [`BgpValidationWarning::code`] for a stable machine-readable identifier and
+/// [`BgpValidationWarning::action`] for the conformant receiver action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS), ts(export))]
@@ -276,10 +315,16 @@ pub enum BgpValidationWarning {
     MalformedAttributeList { reason: String },
     /// Partial attribute with errors (RFC 7606)
     PartialAttributeError { attr_type: AttrType, reason: String },
-    /// Malformed NLRI field (RFC 7606 §5.3). The UPDATE message was parseable
-    /// up to the NLRI section, but the NLRI itself contained syntactic errors.
-    /// Per RFC 7606, the recommended action is "treat-as-withdrawal": all
-    /// routes carried in the NLRI section should be withdrawn.
+    /// Malformed NLRI field (RFC 4271 §6.3, RFC 7606 §5.3 & §7.11). The UPDATE
+    /// message was parseable up to the NLRI section, but the NLRI itself
+    /// contained syntactic errors.
+    ///
+    /// A conformant receiver sends a NOTIFICATION with Invalid Network Field
+    /// (session reset) for syntactically incorrect classic IPv4 NLRI/withdrawn
+    /// fields, and disables the affected AFI/SAFI (or resets the session) for
+    /// malformed multiprotocol NLRI (`mp_reach`/`mp_unreach`). The offline
+    /// parser still returns partial data so callers can inspect or export the
+    /// offending bytes.
     ///
     /// `nlri_type` distinguishes between the standard (IPv4 unicast) NLRI
     /// field and the multiprotocol NLRI carried inside MP_REACH/MP_UNREACH
@@ -307,6 +352,168 @@ pub enum BgpValidationWarning {
         /// Message body length excluding the 19-byte BGP header
         length: usize,
     },
+    /// AS 0 present in AS_PATH (RFC 7607 §2, RFC 7606 §7.2). Malformed;
+    /// treat-as-withdraw. The path is still decoded losslessly.
+    AsPathContainsAs0,
+    /// AS 0 present in AS4_PATH (RFC 7607 §2, RFC 6793 §6). Malformed;
+    /// attribute discard. The path is still decoded losslessly.
+    As4PathContainsAs0,
+    /// AS 0 present in AGGREGATOR or AS4_AGGREGATOR (RFC 7607 §2, RFC 7606
+    /// §7.7, RFC 6793 §6). Malformed; attribute discard.
+    AggregatorContainsAs0 { attr_type: AttrType },
+    /// AS_SET segment present in AS_PATH or AS4_PATH (RFC 9774 §3).
+    /// Malformed unless AS_SET acceptance is configured; treat-as-withdraw.
+    AsPathContainsAsSet { attr_type: AttrType },
+    /// AS_CONFED_SET segment present in AS_PATH or AS4_PATH (RFC 9774 §3,
+    /// RFC 5065 §3). Treat-as-withdraw.
+    AsPathContainsConfedSet { attr_type: AttrType },
+    /// MP_REACH_NLRI or MP_UNREACH_NLRI is not the first path attribute in
+    /// the UPDATE (RFC 7606 §5.1 / draft-ietf-idr-bgp4-rfc4271bis §7.4.3.1).
+    /// Sender-side conformance finding; receiver must still accept any order.
+    MpAttributeNotFirst { attr_type: AttrType },
+    /// More than one NLRI carrier present in the same UPDATE (non-empty
+    /// WITHDRAWN ROUTES, non-empty NLRI, MP_REACH_NLRI, MP_UNREACH_NLRI).
+    /// Sender-side conformance finding; receiver still processes the UPDATE.
+    MultipleNlriCarriers { carrier_count: u8 },
+    /// One or more of the low four reserved bits of the Attribute Flags octet
+    /// is set (RFC 4271 §4.3 / draft-ietf-idr-bgp4-rfc4271bis §5.3). Sender
+    /// MUST set these bits to zero; receiver MUST ignore them.
+    ReservedAttributeFlags { attr_type: AttrType, flags: u8 },
+    /// One or more prefixes in an NLRI section have non-zero trailing bits after
+    /// the prefix length (RFC 4271 §4.3 / draft-ietf-idr-bgp4-rfc4271bis §5.3).
+    /// Emitted once per affected NLRI section with the affected prefix count.
+    /// Sender MUST zero these bits; receiver MUST disregard them.
+    TrailingBitsNonZero {
+        /// "withdrawn", "announced", "mp_reach", or "mp_unreach"
+        nlri_type: &'static str,
+        affected_prefixes: usize,
+    },
+}
+
+fn attribute_error_action(attr_type: AttrType) -> ValidationAction {
+    match attr_type {
+        // RFC 7606 §7.11: malformed MP_REACH_NLRI or MP_UNREACH_NLRI requires
+        // AFI/SAFI disable (or session reset if unsupported).
+        AttrType::MP_REACHABLE_NLRI | AttrType::MP_UNREACHABLE_NLRI => {
+            ValidationAction::AfiSafiDisable
+        }
+        // RFC 7606 §7.1-7.5, §7.8-7.10, §7.13, §7.14; RFC 8092 §4; RFC 8205 §5.2;
+        // RFC 9012 §13; RFC 9015 §3.2.1; RFC 9234 §4; RFC 10039 §4:
+        // treat-as-withdraw.
+        AttrType::ORIGIN
+        | AttrType::AS_PATH
+        | AttrType::NEXT_HOP
+        | AttrType::MULTI_EXIT_DISCRIMINATOR
+        | AttrType::LOCAL_PREFERENCE
+        | AttrType::COMMUNITIES
+        | AttrType::ORIGINATOR_ID
+        | AttrType::CLUSTER_LIST
+        | AttrType::EXTENDED_COMMUNITIES
+        | AttrType::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES
+        | AttrType::LARGE_COMMUNITIES
+        | AttrType::ONLY_TO_CUSTOMER
+        | AttrType::BGP_DOMAIN_PATH
+        | AttrType::PMSI_TUNNEL
+        | AttrType::TUNNEL_ENCAPSULATION
+        | AttrType::TRAFFIC_ENGINEERING
+        | AttrType::BGPSEC_PATH
+        | AttrType::SFP_ATTRIBUTE
+        | AttrType::ATTR_SET => ValidationAction::TreatAsWithdraw,
+        // RFC 7606 §7.6 (ATOMIC_AGGREGATE), §7.7 (AGGREGATOR), RFC 6793 §6
+        // (AS4_PATH, AS4_AGGREGATOR), RFC 7311 §3.2 (AIGP), RFC 10093 §2.4 (NHC),
+        // and other optional attributes: attribute discard.
+        _ => ValidationAction::AttributeDiscard,
+    }
+}
+
+impl BgpValidationWarning {
+    /// Stable snake_case identifier for this warning variant.
+    pub fn code(&self) -> &'static str {
+        match self {
+            BgpValidationWarning::AttributeFlagsError { .. } => "attribute_flags_error",
+            BgpValidationWarning::AttributeLengthError { .. } => "attribute_length_error",
+            BgpValidationWarning::MissingWellKnownAttribute { .. } => {
+                "missing_well_known_attribute"
+            }
+            BgpValidationWarning::UnrecognizedWellKnownAttribute { .. } => {
+                "unrecognized_well_known_attribute"
+            }
+            BgpValidationWarning::InvalidOriginAttribute { .. } => "invalid_origin_attribute",
+            BgpValidationWarning::InvalidNextHopAttribute { .. } => "invalid_next_hop_attribute",
+            BgpValidationWarning::MalformedAsPath { .. } => "malformed_as_path",
+            BgpValidationWarning::OptionalAttributeError { .. } => "optional_attribute_error",
+            BgpValidationWarning::DuplicateAttribute { .. } => "duplicate_attribute",
+            BgpValidationWarning::InvalidNetworkField { .. } => "invalid_network_field",
+            BgpValidationWarning::MalformedAttributeList { .. } => "malformed_attribute_list",
+            BgpValidationWarning::PartialAttributeError { .. } => "partial_attribute_error",
+            BgpValidationWarning::MalformedNlri { .. } => "malformed_nlri",
+            BgpValidationWarning::UnknownRouteRefreshSubtype { .. } => {
+                "unknown_route_refresh_subtype"
+            }
+            BgpValidationWarning::InvalidRouteRefreshLength { .. } => {
+                "invalid_route_refresh_length"
+            }
+            BgpValidationWarning::AsPathContainsAs0 => "as_path_contains_as0",
+            BgpValidationWarning::As4PathContainsAs0 => "as4_path_contains_as0",
+            BgpValidationWarning::AggregatorContainsAs0 { .. } => "aggregator_contains_as0",
+            BgpValidationWarning::AsPathContainsAsSet { .. } => "as_path_contains_as_set",
+            BgpValidationWarning::AsPathContainsConfedSet { .. } => "as_path_contains_confed_set",
+            BgpValidationWarning::MpAttributeNotFirst { .. } => "mp_attribute_not_first",
+            BgpValidationWarning::MultipleNlriCarriers { .. } => "multiple_nlri_carriers",
+            BgpValidationWarning::ReservedAttributeFlags { .. } => "reserved_attribute_flags",
+            BgpValidationWarning::TrailingBitsNonZero { .. } => "trailing_bits_nonzero",
+        }
+    }
+
+    /// Conformant BGP receiver action implied by this finding (RFC 7606 / RFC 7607 / RFC 9774).
+    pub fn action(&self) -> ValidationAction {
+        match self {
+            BgpValidationWarning::AttributeLengthError { attr_type, .. }
+            | BgpValidationWarning::OptionalAttributeError { attr_type, .. }
+            | BgpValidationWarning::PartialAttributeError { attr_type, .. } => {
+                attribute_error_action(*attr_type)
+            }
+            // RFC 7606 §3(c) (attribute flags error), §3(e) & §4 (malformed attribute
+            // list / length overrun / trailing header fragment), plus well-known
+            // attribute and AS_PATH errors: treat-as-withdraw.
+            BgpValidationWarning::AttributeFlagsError { .. }
+            | BgpValidationWarning::MalformedAttributeList { .. }
+            | BgpValidationWarning::MissingWellKnownAttribute { .. }
+            | BgpValidationWarning::UnrecognizedWellKnownAttribute { .. }
+            | BgpValidationWarning::InvalidOriginAttribute { .. }
+            | BgpValidationWarning::InvalidNextHopAttribute { .. }
+            | BgpValidationWarning::MalformedAsPath { .. }
+            | BgpValidationWarning::AsPathContainsAs0
+            | BgpValidationWarning::AsPathContainsAsSet { .. }
+            | BgpValidationWarning::AsPathContainsConfedSet { .. } => {
+                ValidationAction::TreatAsWithdraw
+            }
+            BgpValidationWarning::DuplicateAttribute { attr_type } => match attr_type {
+                // RFC 7606 §3(g): duplicate MP_REACH_NLRI or MP_UNREACH_NLRI is fatal.
+                AttrType::MP_REACHABLE_NLRI | AttrType::MP_UNREACHABLE_NLRI => {
+                    ValidationAction::SessionReset
+                }
+                _ => ValidationAction::AttributeDiscard,
+            },
+            BgpValidationWarning::As4PathContainsAs0
+            | BgpValidationWarning::AggregatorContainsAs0 { .. } => {
+                ValidationAction::AttributeDiscard
+            }
+            BgpValidationWarning::InvalidNetworkField { .. }
+            | BgpValidationWarning::InvalidRouteRefreshLength { .. } => {
+                ValidationAction::SessionReset
+            }
+            BgpValidationWarning::MalformedNlri { nlri_type, .. } => match *nlri_type {
+                "mp_reach" | "mp_unreach" => ValidationAction::AfiSafiDisable,
+                _ => ValidationAction::SessionReset,
+            },
+            BgpValidationWarning::UnknownRouteRefreshSubtype { .. }
+            | BgpValidationWarning::MpAttributeNotFirst { .. }
+            | BgpValidationWarning::MultipleNlriCarriers { .. }
+            | BgpValidationWarning::ReservedAttributeFlags { .. }
+            | BgpValidationWarning::TrailingBitsNonZero { .. } => ValidationAction::None,
+        }
+    }
 }
 
 impl Display for BgpValidationWarning {
@@ -359,6 +566,39 @@ impl Display for BgpValidationWarning {
             }
             BgpValidationWarning::InvalidRouteRefreshLength { subtype, length } => {
                 write!(f, "Invalid ROUTE-REFRESH message length for subtype {subtype}: body is {length} bytes, expected 4")
+            }
+            BgpValidationWarning::AsPathContainsAs0 => {
+                write!(f, "AS_PATH contains reserved AS 0 (RFC 7607)")
+            }
+            BgpValidationWarning::As4PathContainsAs0 => {
+                write!(f, "AS4_PATH contains reserved AS 0 (RFC 7607)")
+            }
+            BgpValidationWarning::AggregatorContainsAs0 { attr_type } => {
+                write!(f, "{attr_type:?} contains reserved AS 0 (RFC 7607)")
+            }
+            BgpValidationWarning::AsPathContainsAsSet { attr_type } => {
+                write!(f, "{attr_type:?} contains deprecated AS_SET segment (RFC 9774)")
+            }
+            BgpValidationWarning::AsPathContainsConfedSet { attr_type } => {
+                write!(f, "{attr_type:?} contains deprecated AS_CONFED_SET segment (RFC 9774)")
+            }
+            BgpValidationWarning::MpAttributeNotFirst { attr_type } => {
+                write!(f, "{attr_type:?} is not the first path attribute")
+            }
+            BgpValidationWarning::MultipleNlriCarriers { carrier_count } => {
+                write!(f, "UPDATE carries {carrier_count} NLRI carriers (expected at most 1)")
+            }
+            BgpValidationWarning::ReservedAttributeFlags { attr_type, flags } => {
+                write!(f, "Reserved low attribute flag bits set for {attr_type:?}: flags 0x{flags:02x}")
+            }
+            BgpValidationWarning::TrailingBitsNonZero {
+                nlri_type,
+                affected_prefixes,
+            } => {
+                write!(
+                    f,
+                    "Non-zero trailing bits after prefix length in {affected_prefixes} {nlri_type} prefix(es)"
+                )
             }
         }
     }

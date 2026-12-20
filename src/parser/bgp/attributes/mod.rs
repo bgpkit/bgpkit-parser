@@ -96,6 +96,15 @@ fn validate_attribute_flags(
     flags: AttrFlags,
     warnings: &mut Vec<BgpValidationWarning>,
 ) {
+    // Low four bits of Attribute Flags MUST be zero on transmission and
+    // ignored on receipt (RFC 4271 §4.3 / draft-ietf-idr-bgp4-rfc4271bis §5.3).
+    if (flags.bits() & 0x0f) != 0 {
+        warnings.push(BgpValidationWarning::ReservedAttributeFlags {
+            attr_type,
+            flags: flags.bits(),
+        });
+    }
+
     let expected_flags = match attr_type {
         // Well-known mandatory attributes
         AttrType::ORIGIN | AttrType::AS_PATH | AttrType::NEXT_HOP => AttrFlags::TRANSITIVE,
@@ -188,14 +197,26 @@ pub(crate) struct AttributeValidationState {
     seen_mask: [u64; 4],
     /// Attributes whose value was actually present in the section.
     attr_mask: [u64; 4],
+    /// Whether at least one attribute header has already been observed.
+    seen_any_attr: bool,
+    /// Whether these attributes belong to a BGP UPDATE message (as opposed to an
+    /// MRT TABLE_DUMP / TABLE_DUMP_V2 RIB entry). UPDATE-only wire-order checks
+    /// such as `MpAttributeNotFirst` are suppressed for RIB entries.
+    is_update: bool,
 }
 
 impl AttributeValidationState {
     pub(crate) fn new() -> Self {
+        Self::new_for_context(true)
+    }
+
+    pub(crate) fn new_for_context(is_update: bool) -> Self {
         Self {
             warnings: Vec::new(),
             seen_mask: [0; 4],
             attr_mask: [0; 4],
+            seen_any_attr: false,
+            is_update,
         }
     }
 
@@ -226,16 +247,77 @@ impl AttributeValidationState {
         flags: AttrFlags,
         length: usize,
     ) -> bool {
+        // Report DuplicateAttribute before any other finding for this header so
+        // span correlation in `diagnostic.rs` advances its occurrence counter
+        // before anchoring subsequent warnings for the duplicate attribute.
         if self.has_seen_attr(raw_attr_type) {
             self.warnings
                 .push(BgpValidationWarning::DuplicateAttribute { attr_type });
         }
         self.set_seen(raw_attr_type);
 
+        if self.is_update
+            && self.seen_any_attr
+            && matches!(
+                attr_type,
+                AttrType::MP_REACHABLE_NLRI | AttrType::MP_UNREACHABLE_NLRI
+            )
+        {
+            self.warnings
+                .push(BgpValidationWarning::MpAttributeNotFirst { attr_type });
+        }
+        self.seen_any_attr = true;
+
         validate_attribute_flags(attr_type, flags, &mut self.warnings);
         validate_attribute_length(attr_type, length, &mut self.warnings);
 
         flags.contains(AttrFlags::PARTIAL)
+    }
+
+    pub(crate) fn observe_as_path(&mut self, attr_type: AttrType, path: &AsPath) {
+        let mut has_as0 = false;
+        let mut has_as_set = false;
+        let mut has_confed_set = false;
+
+        for segment in &path.segments {
+            let asns = match segment {
+                AsPathSegment::AsSet(asns) => {
+                    has_as_set = true;
+                    asns
+                }
+                AsPathSegment::ConfedSet(asns) => {
+                    has_confed_set = true;
+                    asns
+                }
+                AsPathSegment::AsSequence(asns) | AsPathSegment::ConfedSequence(asns) => asns,
+            };
+            if !has_as0 && asns.contains(&Asn::RESERVED) {
+                has_as0 = true;
+            }
+        }
+
+        if has_as0 {
+            let warning = match attr_type {
+                AttrType::AS4_PATH => BgpValidationWarning::As4PathContainsAs0,
+                _ => BgpValidationWarning::AsPathContainsAs0,
+            };
+            self.warnings.push(warning);
+        }
+        if has_as_set {
+            self.warnings
+                .push(BgpValidationWarning::AsPathContainsAsSet { attr_type });
+        }
+        if has_confed_set {
+            self.warnings
+                .push(BgpValidationWarning::AsPathContainsConfedSet { attr_type });
+        }
+    }
+
+    pub(crate) fn observe_aggregator(&mut self, attr_type: AttrType, asn: Asn) {
+        if asn == Asn::RESERVED {
+            self.warnings
+                .push(BgpValidationWarning::AggregatorContainsAs0 { attr_type });
+        }
     }
 
     /// Record that the attribute's value is present in the section.
@@ -281,6 +363,21 @@ impl AttributeValidationState {
                 });
             debug!("Optional attribute error, discarding: {}", error);
         }
+    }
+
+    /// Record an attribute whose declared length runs past the end of the
+    /// Total Path Attribute Length section (RFC 7606 §4: treat-as-withdraw).
+    pub(crate) fn observe_length_overrun(
+        &mut self,
+        attr_type: AttrType,
+        attr_length: usize,
+        bytes_left: usize,
+    ) {
+        let reason = format!(
+            "{attr_type:?} attribute length {attr_length} exceeds remaining {bytes_left} bytes"
+        );
+        self.warnings
+            .push(BgpValidationWarning::MalformedAttributeList { reason });
     }
 
     /// Record an attribute-section fragment too short to contain an attribute header.
@@ -510,7 +607,10 @@ pub fn parse_attributes(
         (data.remaining() / 16).clamp(8, 32)
     };
     let mut attributes: Vec<Attribute> = Vec::with_capacity(estimated_attrs);
-    let mut validation = AttributeValidationState::new();
+    // MRT TABLE_DUMP and TABLE_DUMP_V2 RIB entries pass explicit AFI/SAFI/prefix
+    // context; BGP UPDATE attribute sections pass `(None, None, None)`.
+    let is_update = afi.is_none() && safi.is_none() && prefixes.is_none();
+    let mut validation = AttributeValidationState::new_for_context(is_update);
     // A handle on the whole attribute section, so an attribute that fails to parse can be kept
     // raw by re-slicing it, without cloning every attribute's bytes up front.
     let section = data.clone();
@@ -546,10 +646,7 @@ pub fn parse_attributes(
                 "{:?} attribute encodes a length ({}) that is longer than the remaining attribute data ({}). Skipping remaining attribute data for BGP message",
                 attr_type, attr_length, bytes_left
             );
-            let error = ParserError::ParseError(format!(
-                "{attr_type:?} attribute length {attr_length} exceeds remaining {bytes_left} bytes"
-            ));
-            validation.observe_parse_error(attr_type, partial, &error);
+            validation.observe_length_overrun(attr_type, attr_length, bytes_left);
             header_overrun = true;
             // break and return already parsed attributes
             break;
@@ -684,6 +781,21 @@ pub fn parse_attributes(
         match attr {
             Ok(value) => {
                 assert_eq!(attr_type, value.attr_type());
+                match &value {
+                    AttributeValue::AsPath(path) => {
+                        validation.observe_as_path(AttrType::AS_PATH, path);
+                    }
+                    AttributeValue::As4Path(path) => {
+                        validation.observe_as_path(AttrType::AS4_PATH, path);
+                    }
+                    AttributeValue::Aggregator { asn, .. } => {
+                        validation.observe_aggregator(AttrType::AGGREGATOR, *asn);
+                    }
+                    AttributeValue::As4Aggregator { asn, .. } => {
+                        validation.observe_aggregator(AttrType::AS4_AGGREGATOR, *asn);
+                    }
+                    _ => {}
+                }
                 attributes.push(Attribute { value, flag });
             }
             Err(e) => {

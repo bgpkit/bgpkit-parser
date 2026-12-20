@@ -4,7 +4,7 @@ use std::convert::TryFrom;
 use std::net::Ipv4Addr;
 
 use crate::encoder::sink::{put_u16_len_slice, put_u8_len_slice, with_u16_len};
-use crate::error::{check_max, BgpValidationWarning, EncodingError, ParserError};
+use crate::error::{check_max, BgpValidationWarning, EncodingError, ParserError, ValidationAction};
 use crate::models::capabilities::{
     AddPathCapability, BgpCapabilityType, BgpExtendedMessageCapability, BgpRoleCapability,
     ExtendedNextHopCapability, FourOctetAsCapability, GracefulRestartCapability,
@@ -656,7 +656,79 @@ pub fn parse_bgp_update_message(
     // withdrawals carry no such attributes to judge (RFC 10039 §4)
     attributes.check_domain_path_with_classic_nlri(has_standard_nlri);
 
-    // Attach NLRI parse warnings (RFC 7606 §5.3 treat-as-withdrawal evidence)
+    // Sender-side conformance check: an UPDATE should carry at most one NLRI
+    // carrier (WITHDRAWN ROUTES, classic NLRI, MP_REACH_NLRI, or MP_UNREACH_NLRI).
+    let nlri_carrier_count = u8::from(withdrawn_bytes_length > 0)
+        + u8::from(announced_bytes_present)
+        + u8::from(attributes.has_attr(AttrType::MP_REACHABLE_NLRI))
+        + u8::from(attributes.has_attr(AttrType::MP_UNREACHABLE_NLRI));
+    if nlri_carrier_count > 1 {
+        attributes.add_validation_warning(BgpValidationWarning::MultipleNlriCarriers {
+            carrier_count: nlri_carrier_count,
+        });
+    }
+
+    // Sender-side conformance check: trailing bits after the prefix length
+    // MUST be zero on transmission and disregarded on receipt. Emit once per
+    // affected NLRI section with the affected prefix count.
+    // Note: labeled NLRI prefixes (SAFI 4) are masked during decoding in
+    // `parse_prefix_with_masking`, so only unmasked prefix lists are checked.
+    let has_trailing_bits = |prefix: &ipnet::IpNet| *prefix != prefix.trunc();
+    let withdrawn_trailing = withdrawn_prefixes
+        .iter()
+        .filter(|p| has_trailing_bits(&p.prefix))
+        .count();
+    if withdrawn_trailing > 0 {
+        attributes.add_validation_warning(BgpValidationWarning::TrailingBitsNonZero {
+            nlri_type: "withdrawn",
+            affected_prefixes: withdrawn_trailing,
+        });
+    }
+    let announced_trailing = announced_prefixes
+        .iter()
+        .filter(|p| has_trailing_bits(&p.prefix))
+        .count();
+    if announced_trailing > 0 {
+        attributes.add_validation_warning(BgpValidationWarning::TrailingBitsNonZero {
+            nlri_type: "announced",
+            affected_prefixes: announced_trailing,
+        });
+    }
+    let mut mp_reach_trailing = 0;
+    let mut mp_unreach_trailing = 0;
+    for attr in &attributes.inner {
+        match &attr.value {
+            AttributeValue::MpReachNlri(nlri) => {
+                mp_reach_trailing += nlri
+                    .prefixes
+                    .iter()
+                    .filter(|p| has_trailing_bits(&p.prefix))
+                    .count();
+            }
+            AttributeValue::MpUnreachNlri(nlri) => {
+                mp_unreach_trailing += nlri
+                    .prefixes
+                    .iter()
+                    .filter(|p| has_trailing_bits(&p.prefix))
+                    .count();
+            }
+            _ => {}
+        }
+    }
+    if mp_reach_trailing > 0 {
+        attributes.add_validation_warning(BgpValidationWarning::TrailingBitsNonZero {
+            nlri_type: "mp_reach",
+            affected_prefixes: mp_reach_trailing,
+        });
+    }
+    if mp_unreach_trailing > 0 {
+        attributes.add_validation_warning(BgpValidationWarning::TrailingBitsNonZero {
+            nlri_type: "mp_unreach",
+            affected_prefixes: mp_unreach_trailing,
+        });
+    }
+
+    // Attach NLRI parse warnings (RFC 7606 §5.3 / RFC 4271 §6.3)
     if let Some(w) = withdrawn_nlri_error {
         attributes.add_validation_warning(w);
     }
@@ -697,11 +769,18 @@ impl BgpUpdateMessage {
     /// <https://datatracker.ietf.org/doc/html/rfc4724#section-2>
     /// End-of-rib message is a special update message that contains no NLRI or withdrawal NLRI prefixes.
     pub fn is_end_of_rib(&self) -> bool {
-        // Any validation warning means the UPDATE is not a clean empty update or empty
-        // MP_UNREACH_NLRI: e.g. a malformed NLRI or truncated attribute section leaves no
+        // Any actionable validation warning means the UPDATE is not a clean empty update or
+        // empty MP_UNREACH_NLRI: e.g. a malformed NLRI or truncated attribute section leaves no
         // prefixes or attributes behind, but treating it as EOR would make a consumer reset its
-        // route table on a broken message.
-        if self.attributes.has_validation_warnings() {
+        // route table on a broken message. Sender-side conformance findings with
+        // `ValidationAction::None` (such as ignored reserved attribute flag bits per RFC 4271
+        // §4.3) do not disqualify an otherwise valid End-of-RIB marker.
+        if self
+            .attributes
+            .validation_warnings()
+            .iter()
+            .any(|w| w.action() != ValidationAction::None)
+        {
             return false;
         }
 
