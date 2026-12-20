@@ -30,4 +30,9 @@ length: number, } } | "AsPathContainsAs0" | "As4PathContainsAs0" | { "Aggregator
 /**
  * "withdrawn", "announced", "mp_reach", or "mp_unreach"
  */
-nlri_type: string, affected_prefixes: number, } };
+nlri_type: string, 
+/**
+ * Zero-based occurrence of the carrying attribute among attributes of the same
+ * type; always 0 for the classic withdrawn and announced NLRI sections.
+ */
+attr_occurrence: number, affected_prefixes: number, } };

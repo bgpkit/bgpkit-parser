@@ -670,7 +670,8 @@ pub fn parse_bgp_update_message(
 
     // Sender-side conformance check: trailing bits after the prefix length
     // MUST be zero on transmission and disregarded on receipt. Emit once per
-    // affected NLRI section with the affected prefix count.
+    // affected NLRI section (or per carrying attribute occurrence for the MP
+    // sections) with that section's affected prefix count.
     // Note: labeled NLRI prefixes (SAFI 4) are masked during decoding in
     // `parse_prefix_with_masking`, so only unmasked prefix lists are checked.
     let has_trailing_bits = |prefix: &ipnet::IpNet| *prefix != prefix.trunc();
@@ -681,6 +682,7 @@ pub fn parse_bgp_update_message(
     if withdrawn_trailing > 0 {
         attributes.add_validation_warning(BgpValidationWarning::TrailingBitsNonZero {
             nlri_type: "withdrawn",
+            attr_occurrence: 0,
             affected_prefixes: withdrawn_trailing,
         });
     }
@@ -691,41 +693,50 @@ pub fn parse_bgp_update_message(
     if announced_trailing > 0 {
         attributes.add_validation_warning(BgpValidationWarning::TrailingBitsNonZero {
             nlri_type: "announced",
+            attr_occurrence: 0,
             affected_prefixes: announced_trailing,
         });
     }
-    let mut mp_reach_trailing = 0;
-    let mut mp_unreach_trailing = 0;
+    let mut mp_warnings: Vec<BgpValidationWarning> = Vec::new();
+    let mut mp_reach_occurrence = 0usize;
+    let mut mp_unreach_occurrence = 0usize;
     for attr in &attributes.inner {
         match &attr.value {
             AttributeValue::MpReachNlri(nlri) => {
-                mp_reach_trailing += nlri
+                let affected = nlri
                     .prefixes
                     .iter()
                     .filter(|p| has_trailing_bits(&p.prefix))
                     .count();
+                if affected > 0 {
+                    mp_warnings.push(BgpValidationWarning::TrailingBitsNonZero {
+                        nlri_type: "mp_reach",
+                        attr_occurrence: mp_reach_occurrence,
+                        affected_prefixes: affected,
+                    });
+                }
+                mp_reach_occurrence += 1;
             }
             AttributeValue::MpUnreachNlri(nlri) => {
-                mp_unreach_trailing += nlri
+                let affected = nlri
                     .prefixes
                     .iter()
                     .filter(|p| has_trailing_bits(&p.prefix))
                     .count();
+                if affected > 0 {
+                    mp_warnings.push(BgpValidationWarning::TrailingBitsNonZero {
+                        nlri_type: "mp_unreach",
+                        attr_occurrence: mp_unreach_occurrence,
+                        affected_prefixes: affected,
+                    });
+                }
+                mp_unreach_occurrence += 1;
             }
             _ => {}
         }
     }
-    if mp_reach_trailing > 0 {
-        attributes.add_validation_warning(BgpValidationWarning::TrailingBitsNonZero {
-            nlri_type: "mp_reach",
-            affected_prefixes: mp_reach_trailing,
-        });
-    }
-    if mp_unreach_trailing > 0 {
-        attributes.add_validation_warning(BgpValidationWarning::TrailingBitsNonZero {
-            nlri_type: "mp_unreach",
-            affected_prefixes: mp_unreach_trailing,
-        });
+    for warning in mp_warnings {
+        attributes.add_validation_warning(warning);
     }
 
     // Attach NLRI parse warnings (RFC 7606 §5.3 / RFC 4271 §6.3)

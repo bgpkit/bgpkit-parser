@@ -342,15 +342,26 @@ fn locate_warning_span(
         W::MultipleNlriCarriers { .. } => {
             section_span("bgp.update").or_else(|| section_span("bgp.update.path_attributes"))
         }
-        W::TrailingBitsNonZero { nlri_type, .. } | W::MalformedNlri { nlri_type, .. } => {
-            match *nlri_type {
-                "withdrawn" => section_span("bgp.update.withdrawn_routes"),
-                "announced" => section_span("bgp.update.nlri"),
-                "mp_reach" => current_attr_span(14),
-                "mp_unreach" => current_attr_span(15),
-                _ => None,
-            }
-        }
+        W::TrailingBitsNonZero {
+            nlri_type,
+            attr_occurrence,
+            ..
+        } => match *nlri_type {
+            "withdrawn" => section_span("bgp.update.withdrawn_routes"),
+            "announced" => section_span("bgp.update.nlri"),
+            "mp_reach" => attr_span(14, *attr_occurrence)
+                .or_else(|| section_span("bgp.update.path_attributes")),
+            "mp_unreach" => attr_span(15, *attr_occurrence)
+                .or_else(|| section_span("bgp.update.path_attributes")),
+            _ => None,
+        },
+        W::MalformedNlri { nlri_type, .. } => match *nlri_type {
+            "withdrawn" => section_span("bgp.update.withdrawn_routes"),
+            "announced" => section_span("bgp.update.nlri"),
+            "mp_reach" => current_attr_span(14),
+            "mp_unreach" => current_attr_span(15),
+            _ => None,
+        },
         W::UnknownRouteRefreshSubtype { .. } | W::InvalidRouteRefreshLength { .. } => {
             section_span("bgp.route_refresh")
         }
