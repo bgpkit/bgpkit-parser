@@ -116,7 +116,10 @@ fn validate_attribute_flags(
         | AttrType::CLUSTER_LIST
         | AttrType::MP_REACHABLE_NLRI
         | AttrType::MP_UNREACHABLE_NLRI
-        | AttrType::TRAFFIC_ENGINEERING => AttrFlags::OPTIONAL,
+        | AttrType::TRAFFIC_ENGINEERING
+        | AttrType::AIGP
+        | AttrType::BGP_LS_ATTRIBUTE
+        | AttrType::BGPSEC_PATH => AttrFlags::OPTIONAL,
         // Optional transitive attributes
         AttrType::AGGREGATOR
         | AttrType::AS4_AGGREGATOR
@@ -127,6 +130,14 @@ fn validate_attribute_flags(
         | AttrType::LARGE_COMMUNITIES
         | AttrType::ONLY_TO_CUSTOMER
         | AttrType::BGP_DOMAIN_PATH
+        | AttrType::PMSI_TUNNEL
+        | AttrType::TUNNEL_ENCAPSULATION
+        | AttrType::PE_DISTINGUISHER_LABELS
+        | AttrType::SFP_ATTRIBUTE
+        | AttrType::BFD_DISCRIMINATOR
+        | AttrType::BGP_PREFIX_SID
+        | AttrType::BIER
+        | AttrType::ATTR_SET
         | AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC => {
             AttrFlags::OPTIONAL | AttrFlags::TRANSITIVE
         }
@@ -160,7 +171,10 @@ fn validate_attribute_flags(
             | AttrType::CLUSTER_LIST
             | AttrType::MP_REACHABLE_NLRI
             | AttrType::MP_UNREACHABLE_NLRI
-            | AttrType::TRAFFIC_ENGINEERING => {
+            | AttrType::TRAFFIC_ENGINEERING
+            | AttrType::AIGP
+            | AttrType::BGP_LS_ATTRIBUTE
+            | AttrType::BGPSEC_PATH => {
                 warnings.push(BgpValidationWarning::AttributeFlagsError {
                     attr_type,
                     expected_flags: expected_flags.bits(),
@@ -470,6 +484,24 @@ fn validate_attribute_length(
                 actual_length: length,
             });
         }
+    } else if length == 0
+        && !matches!(attr_type, AttrType::AS_PATH)
+        && !matches!(
+            attr_type,
+            AttrType::RESERVED | AttrType::DEVELOPMENT | AttrType::Unknown(_)
+        )
+    {
+        // RFC 7606 §4: among the attributes defined up to that spec, only AS_PATH and
+        // ATOMIC_AGGREGATE may validly carry a zero-length value. AS4_PATH is malformed
+        // when shorter than 6 octets (RFC 6793 §6). A zero-length attribute is otherwise a
+        // syntax error; attribute_error_action() maps it to the per-attribute action (e.g.
+        // COMMUNITIES -> treat-as-withdraw, AS4_PATH/AGGREGATOR -> attribute discard).
+        // Unrecognized, reserved and development codepoints are left alone.
+        warnings.push(BgpValidationWarning::AttributeLengthError {
+            attr_type,
+            expected_length: None,
+            actual_length: 0,
+        });
     }
 }
 

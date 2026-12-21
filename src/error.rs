@@ -478,6 +478,13 @@ impl BgpValidationWarning {
             | BgpValidationWarning::PartialAttributeError { attr_type, .. } => {
                 attribute_error_action(*attr_type)
             }
+            // RFC 7606 §3(c) exception: RFC 7311 §3.2 requires an AIGP attribute with the
+            // transitive bit set to be treated as malformed and discarded.
+            BgpValidationWarning::AttributeFlagsError {
+                attr_type: AttrType::AIGP,
+                actual_flags,
+                ..
+            } if (*actual_flags & 0xC0) == 0xC0 => ValidationAction::AttributeDiscard,
             // RFC 7606 §3(c) (attribute flags error), §3(e) & §4 (malformed attribute
             // list / length overrun / trailing header fragment), plus well-known
             // attribute and AS_PATH errors: treat-as-withdraw.
