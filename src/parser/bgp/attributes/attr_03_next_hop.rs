@@ -1,3 +1,4 @@
+use crate::error::BgpValidationWarning;
 use crate::models::*;
 use crate::parser::ReadUtils;
 use crate::ParserError;
@@ -63,6 +64,99 @@ pub fn parse_mp_next_hop(mut input: Bytes) -> Result<Option<NextHopAddress>, Par
         }
     };
     Ok(output)
+}
+
+/// Wire length of a decoded MP next-hop address, determined by the
+/// Length of Next Hop Address field that produced it.
+fn mp_next_hop_length(next_hop: &NextHopAddress) -> usize {
+    match next_hop {
+        NextHopAddress::Ipv4(_) => 4,
+        NextHopAddress::Ipv6(_) => 16,
+        NextHopAddress::VpnIpv6(_, _) => 24,
+        NextHopAddress::Ipv6LinkLocal(_, _) => 32,
+        NextHopAddress::VpnIpv6LinkLocal(_, _, _, _) => 48,
+    }
+}
+
+/// Validate an MP_REACH_NLRI next hop against RFC 8950 §3.
+///
+/// RFC 8950 extends only the AFI 1 families and makes the next-hop address
+/// family a function of the Length of Next Hop Address field: for <1/1>,
+/// <1/2> and <1/4> lengths 16 and 32 are IPv6 (optionally followed by a
+/// link-local address); for <1/128> and <1/129> lengths 24 and 48 are
+/// VPN-IPv6 with an 8-octet Route Distinguisher set to zero.
+///
+/// The decoder already selects the address family from the length alone.
+/// This reports the lengths and RDs the RFC does not allow for the family
+/// without changing the decoded next hop.
+pub(crate) fn validate_mp_next_hop(
+    afi: Afi,
+    safi: Safi,
+    next_hop: NextHopAddress,
+) -> Vec<BgpValidationWarning> {
+    if afi != Afi::Ipv4 {
+        return Vec::new();
+    }
+
+    let mut warnings = Vec::new();
+    match safi {
+        Safi::Unicast | Safi::Multicast | Safi::MplsLabel => {
+            // Lengths 24/48 decode as a VPN-IPv6 next hop, which RFC 8950 §3
+            // defines only for <1/128> and <1/129>.
+            if matches!(
+                next_hop,
+                NextHopAddress::VpnIpv6(_, _) | NextHopAddress::VpnIpv6LinkLocal(_, _, _, _)
+            ) {
+                warnings.push(BgpValidationWarning::InvalidMpReachNextHop {
+                    afi,
+                    safi,
+                    next_hop_length: mp_next_hop_length(&next_hop),
+                });
+            }
+        }
+        Safi::MplsVpn | Safi::MulticastVpn => match next_hop {
+            // A plain IPv6 next hop (16/32) is the superseded RFC 5549
+            // encoding; RFC 8950 §2 re-encodes it as a VPN-IPv6 next hop.
+            NextHopAddress::Ipv6(_) | NextHopAddress::Ipv6LinkLocal(_, _) => {
+                warnings.push(BgpValidationWarning::InvalidMpReachNextHop {
+                    afi,
+                    safi,
+                    next_hop_length: mp_next_hop_length(&next_hop),
+                });
+            }
+            NextHopAddress::VpnIpv6(rd, _) => {
+                if rd.0 != [0u8; 8] {
+                    warnings.push(BgpValidationWarning::VpnNextHopNonZeroRd {
+                        afi,
+                        safi,
+                        link_local: false,
+                    });
+                }
+            }
+            NextHopAddress::VpnIpv6LinkLocal(rd1, _, rd2, _) => {
+                if rd1.0 != [0u8; 8] {
+                    warnings.push(BgpValidationWarning::VpnNextHopNonZeroRd {
+                        afi,
+                        safi,
+                        link_local: false,
+                    });
+                }
+                if rd2.0 != [0u8; 8] {
+                    warnings.push(BgpValidationWarning::VpnNextHopNonZeroRd {
+                        afi,
+                        safi,
+                        link_local: true,
+                    });
+                }
+            }
+            // A 4-octet IPv4 next hop is the pre-existing <1/128>/<1/129>
+            // mode the parser decodes as IPv4. VPN-IPv4 next hops (12 octets)
+            // do not decode and surface as attribute parse errors.
+            NextHopAddress::Ipv4(_) => {}
+        },
+        _ => {}
+    }
+    warnings
 }
 
 pub fn encode_next_hop(addr: &IpAddr) -> Bytes {

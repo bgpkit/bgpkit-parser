@@ -271,7 +271,7 @@ impl Display for ValidationAction {
     }
 }
 
-/// BGP validation warnings for RFC 7606 / RFC 7607 / RFC 9774 error handling.
+/// BGP validation warnings for RFC 7606 / RFC 7607 / RFC 9774 / RFC 8950 error handling.
 /// These represent non-fatal validation issues that don't prevent parsing.
 ///
 /// This enum is `#[non_exhaustive]` so that new warning variants can be added
@@ -352,6 +352,10 @@ pub enum BgpValidationWarning {
         /// Message body length excluding the 19-byte BGP header
         length: usize,
     },
+    /// AS 0 in the OPEN My AS field (RFC 7607 §2). A conformant receiver
+    /// aborts the connection with an OPEN Message Error / Bad Peer AS
+    /// NOTIFICATION; the parser retains the parsed OPEN message.
+    OpenMyAsZero,
     /// AS 0 present in AS_PATH (RFC 7607 §2, RFC 7606 §7.2). Malformed;
     /// treat-as-withdraw. The path is still decoded losslessly.
     AsPathContainsAs0,
@@ -375,6 +379,13 @@ pub enum BgpValidationWarning {
     /// WITHDRAWN ROUTES, non-empty NLRI, MP_REACH_NLRI, MP_UNREACH_NLRI).
     /// Sender-side conformance finding; receiver still processes the UPDATE.
     MultipleNlriCarriers { carrier_count: u8 },
+    /// More than one ADD-PATH capability (code 69) instance in an OPEN
+    /// message (RFC 7911 §4). Support for multiple AFI/SAFI pairs MUST be
+    /// carried as multiple tuples inside a single ADD-PATH capability, not
+    /// as multiple capability instances. Sender-side conformance finding;
+    /// RFC 5492 §4 requires receivers to accept multiple capability instances,
+    /// so the OPEN is retained and reported without an error action.
+    MultipleAddPathCapabilities { capability_count: usize },
     /// One or more of the low four reserved bits of the Attribute Flags octet
     /// is set (RFC 4271 §4.3 / draft-ietf-idr-bgp4-rfc4271bis §5.3). Sender
     /// MUST set these bits to zero; receiver MUST ignore them.
@@ -391,6 +402,42 @@ pub enum BgpValidationWarning {
         /// type; always 0 for the classic withdrawn and announced NLRI sections.
         attr_occurrence: usize,
         affected_prefixes: usize,
+    },
+    /// Multiple BGP Role capabilities (capability code 9) with the same value
+    /// (RFC 9234 §4.1/§4.2). A sender MUST NOT advertise multiple versions of
+    /// the BGP Role capability; a receiver considers identical duplicates a
+    /// single capability and proceeds ([RFC 5492]).
+    DuplicateRoleCapability { role: u8 },
+    /// Multiple BGP Role capabilities (capability code 9) whose values differ
+    /// (RFC 9234 §4.2). A conformant receiver MUST reject the connection using
+    /// the Role Mismatch Notification (code 2, subcode 11).
+    ConflictingRoleCapabilities { roles: Vec<u8> },
+    /// NEXT_HOP attribute present in an UPDATE whose only NLRI is encoded in
+    /// MP_REACH_NLRI (RFC 4760 §3). The sender SHOULD NOT include NEXT_HOP;
+    /// the receiver SHOULD ignore the attribute.
+    NextHopWithOnlyMpReach,
+    /// MP_REACH_NLRI next-hop encoding is not valid for the attribute's
+    /// AFI/SAFI (RFC 8950 §3). For <1/1>, <1/2>, and <1/4> the next hop is
+    /// IPv4 (length 4) or IPv6 (length 16 or 32); for <1/128> and <1/129> a
+    /// length of 24 or 48 is VPN-IPv6, while a plain 16/32-octet IPv6 next
+    /// hop is the superseded RFC 5549 encoding. The next hop is still decoded
+    /// by its length; RFC 7606 §7.11 calls for session reset or AFI/SAFI
+    /// disable.
+    InvalidMpReachNextHop {
+        afi: Afi,
+        safi: Safi,
+        next_hop_length: usize,
+    },
+    /// VPN-IPv6 next hop Route Distinguisher is not zero (RFC 8950 §3: the
+    /// 8-octet RD in a 24- or 48-octet next hop for <1/128> or <1/129> is set
+    /// to zero). The decoded RD is preserved; RFC 7606 §7.11 calls for session
+    /// reset or AFI/SAFI disable on a malformed MP_REACH attribute.
+    VpnNextHopNonZeroRd {
+        afi: Afi,
+        safi: Safi,
+        /// True when the non-zero RD belongs to the link-local half of a
+        /// 48-octet next hop.
+        link_local: bool,
     },
 }
 
@@ -458,6 +505,7 @@ impl BgpValidationWarning {
             BgpValidationWarning::InvalidRouteRefreshLength { .. } => {
                 "invalid_route_refresh_length"
             }
+            BgpValidationWarning::OpenMyAsZero => "open_my_as_zero",
             BgpValidationWarning::AsPathContainsAs0 => "as_path_contains_as0",
             BgpValidationWarning::As4PathContainsAs0 => "as4_path_contains_as0",
             BgpValidationWarning::AggregatorContainsAs0 { .. } => "aggregator_contains_as0",
@@ -465,8 +513,18 @@ impl BgpValidationWarning {
             BgpValidationWarning::AsPathContainsConfedSet { .. } => "as_path_contains_confed_set",
             BgpValidationWarning::MpAttributeNotFirst { .. } => "mp_attribute_not_first",
             BgpValidationWarning::MultipleNlriCarriers { .. } => "multiple_nlri_carriers",
+            BgpValidationWarning::MultipleAddPathCapabilities { .. } => {
+                "multiple_add_path_capabilities"
+            }
             BgpValidationWarning::ReservedAttributeFlags { .. } => "reserved_attribute_flags",
             BgpValidationWarning::TrailingBitsNonZero { .. } => "trailing_bits_nonzero",
+            BgpValidationWarning::DuplicateRoleCapability { .. } => "duplicate_role_capability",
+            BgpValidationWarning::ConflictingRoleCapabilities { .. } => {
+                "conflicting_role_capabilities"
+            }
+            BgpValidationWarning::NextHopWithOnlyMpReach => "next_hop_with_only_mp_reach",
+            BgpValidationWarning::InvalidMpReachNextHop { .. } => "invalid_mp_reach_next_hop",
+            BgpValidationWarning::VpnNextHopNonZeroRd { .. } => "vpn_next_hop_nonzero_rd",
         }
     }
 
@@ -512,7 +570,9 @@ impl BgpValidationWarning {
                 ValidationAction::AttributeDiscard
             }
             BgpValidationWarning::InvalidNetworkField { .. }
-            | BgpValidationWarning::InvalidRouteRefreshLength { .. } => {
+            | BgpValidationWarning::InvalidRouteRefreshLength { .. }
+            | BgpValidationWarning::OpenMyAsZero
+            | BgpValidationWarning::ConflictingRoleCapabilities { .. } => {
                 ValidationAction::SessionReset
             }
             BgpValidationWarning::MalformedNlri { nlri_type, .. } => match *nlri_type {
@@ -520,10 +580,19 @@ impl BgpValidationWarning {
                 _ => ValidationAction::SessionReset,
             },
             BgpValidationWarning::UnknownRouteRefreshSubtype { .. }
+            | BgpValidationWarning::DuplicateRoleCapability { .. }
             | BgpValidationWarning::MpAttributeNotFirst { .. }
             | BgpValidationWarning::MultipleNlriCarriers { .. }
+            | BgpValidationWarning::MultipleAddPathCapabilities { .. }
             | BgpValidationWarning::ReservedAttributeFlags { .. }
-            | BgpValidationWarning::TrailingBitsNonZero { .. } => ValidationAction::None,
+            | BgpValidationWarning::TrailingBitsNonZero { .. }
+            | BgpValidationWarning::NextHopWithOnlyMpReach => ValidationAction::None,
+            // RFC 7606 §7.11: a malformed MP_REACH_NLRI next hop (inconsistent
+            // length, or an invalid encoding for the family) requires session
+            // reset or AFI/SAFI disable; classify as the weaker allowed action,
+            // matching the parser's other MP_REACH findings.
+            BgpValidationWarning::InvalidMpReachNextHop { .. }
+            | BgpValidationWarning::VpnNextHopNonZeroRd { .. } => ValidationAction::AfiSafiDisable,
         }
     }
 }
@@ -579,6 +648,9 @@ impl Display for BgpValidationWarning {
             BgpValidationWarning::InvalidRouteRefreshLength { subtype, length } => {
                 write!(f, "Invalid ROUTE-REFRESH message length for subtype {subtype}: body is {length} bytes, expected 4")
             }
+            BgpValidationWarning::OpenMyAsZero => {
+                write!(f, "OPEN My AS field is reserved AS 0 (RFC 7607)")
+            }
             BgpValidationWarning::AsPathContainsAs0 => {
                 write!(f, "AS_PATH contains reserved AS 0 (RFC 7607)")
             }
@@ -600,6 +672,12 @@ impl Display for BgpValidationWarning {
             BgpValidationWarning::MultipleNlriCarriers { carrier_count } => {
                 write!(f, "UPDATE carries {carrier_count} NLRI carriers (expected at most 1)")
             }
+            BgpValidationWarning::MultipleAddPathCapabilities { capability_count } => {
+                write!(
+                    f,
+                    "OPEN carries {capability_count} ADD-PATH capability instances (RFC 7911 requires a single instance)"
+                )
+            }
             BgpValidationWarning::ReservedAttributeFlags { attr_type, flags } => {
                 write!(f, "Reserved low attribute flag bits set for {attr_type:?}: flags 0x{flags:02x}")
             }
@@ -611,6 +689,45 @@ impl Display for BgpValidationWarning {
                 write!(
                     f,
                     "Non-zero trailing bits after prefix length in {affected_prefixes} {nlri_type} prefix(es)"
+                )
+            }
+            BgpValidationWarning::DuplicateRoleCapability { role } => {
+                write!(
+                    f,
+                    "Duplicate BGP Role capability with the same value: role {role}"
+                )
+            }
+            BgpValidationWarning::ConflictingRoleCapabilities { roles } => {
+                write!(
+                    f,
+                    "Multiple BGP Role capabilities with differing values: {roles:?}"
+                )
+            }
+            BgpValidationWarning::NextHopWithOnlyMpReach => {
+                write!(
+                    f,
+                    "NEXT_HOP attribute present in UPDATE whose only NLRI is in MP_REACH_NLRI (RFC 4760 §3)"
+                )
+            }
+            BgpValidationWarning::InvalidMpReachNextHop {
+                afi,
+                safi,
+                next_hop_length,
+            } => {
+                write!(
+                    f,
+                    "Invalid MP_REACH_NLRI next hop length {next_hop_length} for AFI {afi:?}/SAFI {safi:?} (RFC 8950 §3)"
+                )
+            }
+            BgpValidationWarning::VpnNextHopNonZeroRd {
+                afi,
+                safi,
+                link_local,
+            } => {
+                let scope = if *link_local { " (link-local)" } else { "" };
+                write!(
+                    f,
+                    "Non-zero Route Distinguisher in VPN-IPv6 next hop{scope} for AFI {afi:?}/SAFI {safi:?} (RFC 8950 §3)"
                 )
             }
         }

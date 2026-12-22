@@ -163,6 +163,90 @@ pub struct BgpOpenMessage {
     pub opt_params: Vec<OptParam>,
 }
 
+impl BgpOpenMessage {
+    /// Validation findings for this OPEN message (RFC 7607 Section 2,
+    /// RFC 7911 Section 4, RFC 9234 Section 4).
+    ///
+    /// RFC 7607 Section 2: receiving AS 0 as the 2-octet My AS field is an
+    /// OPEN Message Error / Bad Peer AS for a conformant speaker. RFC 7911
+    /// Section 4: multiple AFI/SAFI pairs MUST be carried as multiple tuples
+    /// inside a single ADD-PATH capability (code 69), not as multiple
+    /// capability instances; instances are counted across every Capabilities
+    /// optional parameter (RFC 5492 Section 4). RFC 9234: a sender MUST NOT
+    /// advertise multiple BGP Role capabilities (code 9); duplicates with the
+    /// same value are treated as a single capability, while differing values
+    /// are a Role Mismatch Notification (code 2, subcode 11). MRT data carries
+    /// no session context, so the parser retains the parsed message and
+    /// reports the findings as warnings.
+    pub fn validation_warnings(&self) -> Vec<crate::error::BgpValidationWarning> {
+        use crate::error::BgpValidationWarning;
+        let mut warnings = Vec::new();
+        let mut peer_as_zero = self.asn.to_u32() == 0;
+        for param in &self.opt_params {
+            let ParamValue::Capacities(capabilities) = &param.param_value else {
+                continue;
+            };
+            for capability in capabilities {
+                if capability.ty == BgpCapabilityType::SUPPORT_FOR_4_OCTET_AS_NUMBER_CAPABILITY {
+                    if let CapabilityValue::FourOctetAs(cap) = &capability.value {
+                        if cap.asn == 0 {
+                            peer_as_zero = true;
+                        }
+                    }
+                }
+            }
+        }
+        if peer_as_zero {
+            warnings.push(BgpValidationWarning::OpenMyAsZero);
+        }
+        let capability_count = self
+            .opt_params
+            .iter()
+            .filter_map(|param| match &param.param_value {
+                ParamValue::Capacities(capabilities) => Some(capabilities.as_slice()),
+                ParamValue::Raw(_) => None,
+            })
+            .flatten()
+            .filter(|capability| capability.ty == BgpCapabilityType::ADD_PATH_CAPABILITY)
+            .count();
+        if capability_count > 1 {
+            warnings.push(BgpValidationWarning::MultipleAddPathCapabilities { capability_count });
+        }
+        let mut roles: Vec<u8> = Vec::new();
+        for param in &self.opt_params {
+            if param.param_type != 2 {
+                continue;
+            }
+            let ParamValue::Capacities(capabilities) = &param.param_value else {
+                continue;
+            };
+            for capability in capabilities {
+                if capability.ty != BgpCapabilityType::BGP_ROLE {
+                    continue;
+                }
+                match &capability.value {
+                    CapabilityValue::BgpRole(role) => roles.push(role.role as u8),
+                    // A code-9 capability whose value failed typed parsing is kept
+                    // raw; a one-octet value (e.g. unassigned role 5-255) still
+                    // carries a Role value for duplicate detection.
+                    CapabilityValue::Raw(bytes) if bytes.len() == 1 => roles.push(bytes[0]),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(&first) = roles.first() {
+            if roles.iter().all(|&role| role == first) {
+                if roles.len() > 1 {
+                    warnings.push(BgpValidationWarning::DuplicateRoleCapability { role: first });
+                }
+            } else {
+                warnings.push(BgpValidationWarning::ConflictingRoleCapabilities { roles });
+            }
+        }
+        warnings
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OptParam {

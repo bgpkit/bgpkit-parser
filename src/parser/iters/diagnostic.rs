@@ -226,6 +226,7 @@ pub fn record_validation_warnings(record: &MrtRecord) -> Vec<BgpValidationWarnin
 
 fn update_warnings(message: &BgpMessage) -> Vec<BgpValidationWarning> {
     match message {
+        BgpMessage::Open(open) => open.validation_warnings(),
         BgpMessage::Update(update) => update.attributes.validation_warnings().to_vec(),
         BgpMessage::RouteRefresh(refresh) => refresh.validation_warnings(),
         _ => Vec::new(),
@@ -329,7 +330,10 @@ fn locate_warning_span(
             attr_span(code, *count).or_else(|| section_span("bgp.update.path_attributes"))
         }
         W::InvalidOriginAttribute { .. } => current_attr_span(1),
-        W::InvalidNextHopAttribute { .. } => current_attr_span(3),
+        W::InvalidNextHopAttribute { .. } | W::NextHopWithOnlyMpReach => current_attr_span(3),
+        W::InvalidMpReachNextHop { .. } | W::VpnNextHopNonZeroRd { .. } => {
+            current_attr_span(14).or_else(|| section_span("bgp.update.path_attributes"))
+        }
         W::MalformedAsPath { .. } | W::AsPathContainsAs0 => current_attr_span(2),
         W::As4PathContainsAs0 => current_attr_span(17),
         W::UnrecognizedWellKnownAttribute { attr_type_code } => current_attr_span(*attr_type_code),
@@ -362,9 +366,15 @@ fn locate_warning_span(
             "mp_unreach" => current_attr_span(15),
             _ => None,
         },
+        W::OpenMyAsZero => index
+            .nth("bgp.open.asn", 0)
+            .or_else(|| section_span("bgp.open")),
         W::UnknownRouteRefreshSubtype { .. } | W::InvalidRouteRefreshLength { .. } => {
             section_span("bgp.route_refresh")
         }
+        W::MultipleAddPathCapabilities { .. }
+        | W::DuplicateRoleCapability { .. }
+        | W::ConflictingRoleCapabilities { .. } => section_span("bgp.open"),
     }
 }
 

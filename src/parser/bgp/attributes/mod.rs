@@ -36,7 +36,9 @@ pub(crate) use crate::parser::bgp::attributes::attr_02_17_as_path::validate_as_p
 pub(crate) use crate::parser::bgp::attributes::attr_02_17_as_path::{
     parse_as_path, parse_as_path_slice,
 };
-use crate::parser::bgp::attributes::attr_03_next_hop::{encode_next_hop, parse_next_hop};
+use crate::parser::bgp::attributes::attr_03_next_hop::{
+    encode_next_hop, parse_next_hop, validate_mp_next_hop,
+};
 use crate::parser::bgp::attributes::attr_04_med::{encode_med, parse_med};
 use crate::parser::bgp::attributes::attr_05_local_pref::{encode_local_pref, parse_local_pref};
 pub(crate) use crate::parser::bgp::attributes::attr_07_18_aggregator::parse_aggregator as parse_aggregator_slice;
@@ -324,6 +326,31 @@ impl AttributeValidationState {
         if has_confed_set {
             self.warnings
                 .push(BgpValidationWarning::AsPathContainsConfedSet { attr_type });
+        }
+    }
+
+    pub(crate) fn observe_mp_reach_next_hop(&mut self, nlri: &Nlri) {
+        if let Some(next_hop) = nlri.next_hop {
+            self.warnings
+                .extend(validate_mp_next_hop(nlri.afi, nlri.safi, next_hop));
+        } else if nlri.afi == Afi::Ipv4
+            && matches!(
+                nlri.safi,
+                Safi::Unicast
+                    | Safi::Multicast
+                    | Safi::MplsLabel
+                    | Safi::MplsVpn
+                    | Safi::MulticastVpn
+            )
+        {
+            // A zero-length next hop is not a valid encoding for the RFC 8950
+            // families (RFC 8950 §3, RFC 7606 §7.11).
+            self.warnings
+                .push(BgpValidationWarning::InvalidMpReachNextHop {
+                    afi: nlri.afi,
+                    safi: nlri.safi,
+                    next_hop_length: 0,
+                });
         }
     }
 
@@ -825,6 +852,9 @@ pub fn parse_attributes(
                     }
                     AttributeValue::As4Aggregator { asn, .. } => {
                         validation.observe_aggregator(AttrType::AS4_AGGREGATOR, *asn);
+                    }
+                    AttributeValue::MpReachNlri(nlri) => {
+                        validation.observe_mp_reach_next_hop(nlri);
                     }
                     _ => {}
                 }

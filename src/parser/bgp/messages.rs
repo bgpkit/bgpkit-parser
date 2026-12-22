@@ -655,6 +655,11 @@ pub fn parse_bgp_update_message(
     // IPVPN or EVPN routes; D-PATH is invalid on those classic announcements either way, and
     // withdrawals carry no such attributes to judge (RFC 10039 §4)
     attributes.check_domain_path_with_classic_nlri(has_standard_nlri);
+    // RFC 4760 §3: an UPDATE carrying no NLRI other than MP_REACH_NLRI should
+    // not carry a NEXT_HOP attribute.
+    let has_only_mp_reach_nlri =
+        attributes.has_attr(AttrType::MP_REACHABLE_NLRI) && !announced_bytes_present;
+    attributes.check_next_hop_with_only_mp_reach(has_only_mp_reach_nlri);
 
     // Sender-side conformance check: an UPDATE should carry at most one NLRI
     // carrier (WITHDRAWN ROUTES, classic NLRI, MP_REACH_NLRI, or MP_UNREACH_NLRI).

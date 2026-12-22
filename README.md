@@ -806,7 +806,7 @@ BGPKIT Parser implements comprehensive BGP, MRT, BMP, and related protocol stand
 - [RFC 5065](https://datatracker.ietf.org/doc/html/rfc5065): Autonomous System Confederations for BGP
 - [RFC 5492](https://datatracker.ietf.org/doc/html/rfc5492): Capabilities Advertisement with BGP-4
 - [RFC 7606](https://datatracker.ietf.org/doc/html/rfc7606): Revised Error Handling for BGP UPDATE Messages (`BgpValidationWarning` findings plus `ValidationAction` receiver-action classification)
-- [RFC 7607](https://datatracker.ietf.org/doc/html/rfc7607): Codification of AS 0 Processing (validation warnings for AS 0 in AS_PATH, AS4_PATH, AGGREGATOR, and AS4_AGGREGATOR)
+- [RFC 7607](https://datatracker.ietf.org/doc/html/rfc7607): Codification of AS 0 Processing (validation warnings for AS 0 in AS_PATH, AS4_PATH, AGGREGATOR, AS4_AGGREGATOR, and the OPEN My AS / 4-octet AS capability)
 - [RFC 8277](https://datatracker.ietf.org/doc/html/rfc8277): Using BGP to Bind MPLS Labels to Address Prefixes (obsoletes RFC 3107)
 - [RFC 8654](https://datatracker.ietf.org/doc/html/rfc8654): Extended Message Support for BGP
 - [RFC 8950](https://datatracker.ietf.org/doc/html/rfc8950): Advertising IPv4 NLRI with an IPv6 Next Hop
