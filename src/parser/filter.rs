@@ -226,14 +226,22 @@ pub enum PrefixMatchType {
     IncludeSuperSub,
 }
 
-fn parse_time_str(time_str: &str) -> Option<chrono::NaiveDateTime> {
+/// Parse a filter time value into whole Unix seconds.
+///
+/// Accepts a numeric Unix timestamp (fractional part truncated toward zero) or
+/// a datetime string with an offset, such as `2021-11-20T19:49:58Z`. Values
+/// outside jiff's supported range (roughly years -9999..=9999) yield `None`.
+fn parse_time_str(time_str: &str) -> Option<i64> {
     if let Ok(t) = time_str.parse::<f64>() {
-        return chrono::DateTime::from_timestamp(t as i64, 0).map(|t| t.naive_utc());
+        // `as i64` saturates: NaN becomes 0 and ±inf fall outside the range.
+        return jiff::Timestamp::from_second(t as i64)
+            .ok()
+            .map(|ts| ts.as_second());
     }
-    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(time_str) {
-        return Some(t.naive_utc());
-    }
-    None
+    let ts: jiff::Timestamp = time_str.parse().ok()?;
+    // Round down to whole seconds. `as_second()` truncates toward zero, which
+    // differs from flooring for pre-epoch instants with a fractional part.
+    Some(ts.as_second() - i64::from(ts.subsec_nanosecond() < 0))
 }
 
 fn parse_asn_list(filter_value: &str) -> Result<(Vec<u32>, bool), ParserError> {
@@ -549,13 +557,13 @@ impl Filter {
                 ))),
             },
             "ts_start" | "start_ts" => match parse_time_str(filter_value) {
-                Some(t) => Ok(Filter::TsStart(t.and_utc().timestamp() as f64)),
+                Some(t) => Ok(Filter::TsStart(t as f64)),
                 None => Err(FilterError(format!(
                     "cannot parse TsStart filter from {filter_value}"
                 ))),
             },
             "ts_end" | "end_ts" => match parse_time_str(filter_value) {
-                Some(t) => Ok(Filter::TsEnd(t.and_utc().timestamp() as f64)),
+                Some(t) => Ok(Filter::TsEnd(t as f64)),
                 None => Err(FilterError(format!(
                     "cannot parse TsEnd filter from {filter_value}"
                 ))),
@@ -1232,15 +1240,53 @@ mod tests {
 
     #[test]
     fn test_parsing_time_str() {
-        let ts = chrono::NaiveDateTime::from_str("2021-11-20T19:49:58").unwrap();
+        let ts = 1637437798_i64;
         assert_eq!(parse_time_str("1637437798"), Some(ts));
         assert_eq!(parse_time_str("2021-11-20T19:49:58Z"), Some(ts));
         assert_eq!(parse_time_str("2021-11-20T19:49:58+00:00"), Some(ts));
+        assert_eq!(parse_time_str("2021-11-20T20:49:58+01:00"), Some(ts));
 
         assert_eq!(parse_time_str("2021-11-20T19:49:58"), None);
         assert_eq!(parse_time_str("2021-11-20T19:49:58ZDXV"), None);
         assert_eq!(parse_time_str("2021-11-20 19:49:58"), None);
         assert_eq!(parse_time_str("2021-11-20"), None);
+    }
+
+    #[test]
+    fn test_parsing_time_str_rounding() {
+        // Numeric input truncates toward zero.
+        assert_eq!(parse_time_str("1637437798.9"), Some(1637437798));
+        assert_eq!(parse_time_str("-1.5"), Some(-1));
+        // Datetime input rounds down to whole seconds, also before the epoch.
+        assert_eq!(parse_time_str("2021-11-20T19:49:58.9Z"), Some(1637437798));
+        assert_eq!(parse_time_str("1969-12-31T23:59:59.5Z"), Some(-1));
+        // Saturating float-to-int casts: NaN is 0, infinities are out of range.
+        assert_eq!(parse_time_str("NaN"), Some(0));
+        assert_eq!(parse_time_str("inf"), None);
+        assert_eq!(parse_time_str("-inf"), None);
+    }
+
+    #[test]
+    fn test_parsing_time_str_range_and_formats() {
+        // Numeric timestamps must fall within jiff's range (roughly years
+        // -9999..=9999); millisecond timestamps are rejected rather than misread.
+        assert_eq!(parse_time_str("253402207200"), Some(253402207200)); // 9999-12-30T22:00:00Z
+        assert_eq!(parse_time_str("253402207201"), None);
+        assert_eq!(parse_time_str("-377705023201"), Some(-377705023201));
+        assert_eq!(parse_time_str("-377705023202"), None);
+        assert_eq!(parse_time_str("1637437798000"), None);
+        assert!(matches!(
+            Filter::new("ts_end", "1637437798000"),
+            Err(FilterError(_))
+        ));
+        // Datetime strings accept the RFC 9557 / Temporal superset of RFC 3339.
+        assert_eq!(parse_time_str("2021-11-20T19:49Z"), Some(1637437740));
+        assert_eq!(parse_time_str("2021-11-20T19:49:58+00"), Some(1637437798));
+        assert_eq!(parse_time_str("20211120T194958Z"), Some(1637437798));
+        assert_eq!(
+            parse_time_str("2021-11-20T19:49:58Z[UTC]"),
+            Some(1637437798)
+        );
     }
 
     #[test]
