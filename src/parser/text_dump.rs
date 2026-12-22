@@ -414,19 +414,19 @@ pub fn infer_timestamp_from_path(path: &str) -> Option<f64> {
             && window[13].is_ascii_digit()
             && window[14].is_ascii_digit()
         {
-            let y: Option<i32> = std::str::from_utf8(&window[0..4])
+            let y: Option<i16> = std::str::from_utf8(&window[0..4])
                 .ok()
                 .and_then(|s| s.parse().ok());
-            let m: Option<u32> = std::str::from_utf8(&window[5..7])
+            let m: Option<i8> = std::str::from_utf8(&window[5..7])
                 .ok()
                 .and_then(|s| s.parse().ok());
-            let d: Option<u32> = std::str::from_utf8(&window[8..10])
+            let d: Option<i8> = std::str::from_utf8(&window[8..10])
                 .ok()
                 .and_then(|s| s.parse().ok());
-            let hh: Option<u32> = std::str::from_utf8(&window[11..13])
+            let hh: Option<i8> = std::str::from_utf8(&window[11..13])
                 .ok()
                 .and_then(|s| s.parse().ok());
-            let mm: Option<u32> = std::str::from_utf8(&window[13..15])
+            let mm: Option<i8> = std::str::from_utf8(&window[13..15])
                 .ok()
                 .and_then(|s| s.parse().ok());
             // Require a separator before the date to avoid matching digit
@@ -435,10 +435,8 @@ pub fn infer_timestamp_from_path(path: &str) -> Option<f64> {
                 continue;
             }
             if let (Some(y), Some(m), Some(d), Some(hh), Some(mm)) = (y, m, d, hh, mm) {
-                if let Some(dt) = chrono::NaiveDate::from_ymd_opt(y, m, d)
-                    .and_then(|date| date.and_hms_opt(hh, mm, 0))
-                {
-                    return Some(dt.and_utc().timestamp() as f64);
+                if let Some(ts) = utc_unix_seconds(y, m, d, hh, mm) {
+                    return Some(ts);
                 }
             }
         }
@@ -458,15 +456,22 @@ pub fn infer_timestamp_from_path(path: &str) -> Option<f64> {
             && window[8].is_ascii_digit()
             && window[9].is_ascii_digit()
         {
-            let y: i32 = std::str::from_utf8(&window[0..4]).ok()?.parse().ok()?;
-            let m: u32 = std::str::from_utf8(&window[5..7]).ok()?.parse().ok()?;
-            let d: u32 = std::str::from_utf8(&window[8..10]).ok()?.parse().ok()?;
+            let y: i16 = std::str::from_utf8(&window[0..4]).ok()?.parse().ok()?;
+            let m: i8 = std::str::from_utf8(&window[5..7]).ok()?.parse().ok()?;
+            let d: i8 = std::str::from_utf8(&window[8..10]).ok()?.parse().ok()?;
             // Use noon UTC to avoid DST boundary issues.
-            let dt = chrono::NaiveDate::from_ymd_opt(y, m, d)?.and_hms_opt(12, 0, 0)?;
-            return Some(dt.and_utc().timestamp() as f64);
+            return utc_unix_seconds(y, m, d, 12, 0);
         }
     }
     None
+}
+
+/// Convert a UTC civil date and time to Unix seconds, or `None` if any
+/// component is out of range (e.g. month 13 or hour 24).
+fn utc_unix_seconds(year: i16, month: i8, day: i8, hour: i8, minute: i8) -> Option<f64> {
+    let dt = jiff::civil::DateTime::new(year, month, day, hour, minute, 0, 0).ok()?;
+    let ts = jiff::tz::Offset::UTC.to_timestamp(dt).ok()?;
+    Some(ts.as_second() as f64)
 }
 
 // ── Streaming iterator ─────────────────────────────────────────────
@@ -885,5 +890,34 @@ RPKI validation codes: V valid, I invalid, N Not found
     #[test]
     fn test_infer_timestamp_no_date() {
         assert_eq!(infer_timestamp_from_path("/tmp/some-file.gz"), None);
+    }
+
+    #[test]
+    fn test_infer_timestamp_time_of_day() {
+        // 2026-07-01 23:59:00 UTC
+        assert_eq!(
+            infer_timestamp_from_path("oix-full-snapshot-2026-07-01-2359.bz2"),
+            Some(1782950340.0)
+        );
+    }
+
+    #[test]
+    fn test_infer_timestamp_invalid_components() {
+        // Out-of-range components are rejected without panicking.
+        assert_eq!(infer_timestamp_from_path("snap-2026-13-01-0000.bz2"), None);
+        assert_eq!(infer_timestamp_from_path("snap-2026-02-30-0000.bz2"), None);
+        assert_eq!(infer_timestamp_from_path("snap-2026-07-01-2400.bz2"), None);
+        assert_eq!(infer_timestamp_from_path("snap-2026-07-01-0060.bz2"), None);
+        assert_eq!(infer_timestamp_from_path("rib.2026.99.99.gz"), None);
+        // An invalid route-views match keeps scanning for a later valid one.
+        assert_eq!(
+            infer_timestamp_from_path("x-2026-13-01-0000/y-2026-07-01-0000.bz2"),
+            Some(1782864000.0)
+        );
+        // Year 0000 is a valid proleptic Gregorian date.
+        assert_eq!(
+            infer_timestamp_from_path("rib.0000.01.01.gz"),
+            Some(-62167176000.0)
+        );
     }
 }
