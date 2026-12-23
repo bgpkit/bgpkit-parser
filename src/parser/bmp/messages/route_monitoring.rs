@@ -30,7 +30,7 @@ pub fn parse_route_monitoring(
 /// identifiers.
 ///
 /// BMP does not signal ADD-PATH per message; the answer comes from the OPEN messages in Peer Up.
-/// [`crate::parser::bmp::BmpSession`] carries it.
+/// The caller supplies it explicitly per message.
 pub fn parse_route_monitoring_with_add_path(
     data: &mut Bytes,
     asn_len: &AsnLength,

@@ -28,7 +28,7 @@ use oneio::{get_cache_reader, get_reader, get_resumable_http_reader};
 
 pub use crate::error::{ParserError, ParserErrorWithBytes};
 pub use bmp::{
-    parse_bmp_msg, parse_bmp_msg_with_session, parse_openbmp_header, parse_openbmp_msg, BmpSession,
+    parse_bmp_msg, parse_bmp_msg_with_add_path, parse_openbmp_header, parse_openbmp_msg,
 };
 pub use filter::*;
 pub use iters::*;

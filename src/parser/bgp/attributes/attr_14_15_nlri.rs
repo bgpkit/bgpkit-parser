@@ -111,7 +111,6 @@ pub fn parse_nlri(
                 add_path: additional_paths,
                 mode: LabeledNlriMode::MultiLabel, // Handles both single and multiple labels
                 max_labels: 16,
-                peer_max_labels: None,
             };
 
             if reachable {
@@ -672,12 +671,10 @@ pub fn encode_nlri(
                         crate::models::LabeledNlriMode::MultiLabel
                     };
 
-                    let encoded = crate::models::encode_labeled_prefix(
-                        labeled, mode, add_path, None, // peer_max_labels
-                    )
-                    .map_err(|e| {
-                        EncodingError::unencodable("MP NLRI labeled prefix", format!("{e:?}"))
-                    })?;
+                    let encoded = crate::models::encode_labeled_prefix(labeled, mode, add_path)
+                        .map_err(|e| {
+                            EncodingError::unencodable("MP NLRI labeled prefix", format!("{e:?}"))
+                        })?;
                     bytes.extend_from_slice(&encoded);
                 }
             }

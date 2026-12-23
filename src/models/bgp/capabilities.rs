@@ -568,6 +568,7 @@ pub struct BgpRoleCapability {
 /// BGP Role values - RFC 9234, Section 4.1
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u8)]
 pub enum BgpRole {
     /// Provider (value 0)
     Provider = 0,
@@ -579,6 +580,12 @@ pub enum BgpRole {
     Customer = 3,
     /// Peer (Lateral Peer) (value 4)
     Peer = 4,
+}
+
+impl From<BgpRole> for u8 {
+    fn from(role: BgpRole) -> Self {
+        role as u8
+    }
 }
 
 impl TryFrom<u8> for BgpRole {

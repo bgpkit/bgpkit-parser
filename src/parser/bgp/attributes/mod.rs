@@ -110,8 +110,8 @@ fn validate_attribute_flags(
     let expected_flags = match attr_type {
         // Well-known mandatory attributes
         AttrType::ORIGIN | AttrType::AS_PATH | AttrType::NEXT_HOP => AttrFlags::TRANSITIVE,
-        // Well-known discretionary attributes
-        AttrType::ATOMIC_AGGREGATE => AttrFlags::TRANSITIVE,
+        // Well-known discretionary attributes (RFC 4271 §5.1.5, §5.1.6)
+        AttrType::LOCAL_PREFERENCE | AttrType::ATOMIC_AGGREGATE => AttrFlags::TRANSITIVE,
         // Optional non-transitive attributes
         AttrType::MULTI_EXIT_DISCRIMINATOR
         | AttrType::ORIGINATOR_ID
@@ -143,8 +143,6 @@ fn validate_attribute_flags(
         | AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC => {
             AttrFlags::OPTIONAL | AttrFlags::TRANSITIVE
         }
-        // LOCAL_PREFERENCE is well-known mandatory for IBGP
-        AttrType::LOCAL_PREFERENCE => AttrFlags::TRANSITIVE,
         // Unknown or development attributes
         _ => return, // Don't validate unknown attributes
     };
@@ -199,8 +197,12 @@ pub(crate) fn is_raw_retained_attr(attr_type: AttrType) -> bool {
     )
 }
 
-/// Check if an attribute type is well-known mandatory
-fn is_well_known_mandatory(attr_type: AttrType) -> bool {
+/// Check if an attribute type is a well-known attribute whose parse failure
+/// is treat-as-withdraw
+fn is_well_known(attr_type: AttrType) -> bool {
+    // ATOMIC_AGGREGATE is omitted on purpose: RFC 7606 §7.6 prescribes attribute
+    // discard for a malformed value, which the OptionalAttributeError path maps
+    // through attribute_error_action().
     matches!(
         attr_type,
         AttrType::ORIGIN | AttrType::AS_PATH | AttrType::NEXT_HOP | AttrType::LOCAL_PREFERENCE
@@ -383,17 +385,17 @@ impl AttributeValidationState {
                     reason: error.to_string(),
                 });
             debug!("PARTIAL attribute error: {}", error);
-        } else if is_well_known_mandatory(attr_type) {
+        } else if is_well_known(attr_type) {
             self.warnings
                 .push(BgpValidationWarning::MalformedAttributeList {
                     reason: format!(
-                        "Well-known mandatory attribute {} parsing failed: {}",
+                        "Well-known attribute {} parsing failed: {}",
                         u8::from(attr_type),
                         error
                     ),
                 });
             debug!(
-                "Well-known mandatory attribute parsing failed, treating as withdraw: {}",
+                "Well-known attribute parsing failed, treating as withdraw: {}",
                 error
             );
         } else {
