@@ -60,8 +60,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-// Classify stream failures while framing: body parsing can also return
-// skippable IoErrors, but a failed decompressor must not be polled again.
+// Classify stream failures while framing: a failed decompressor must not be polled again.
 fn next_fallible_raw_record(
     reader: &mut impl Read,
     finished: &mut bool,
@@ -203,11 +202,17 @@ pub(crate) fn handle_record_parse_error<R>(
         ParserError::InvalidLabeledNlriLength
         | ParserError::TruncatedLabeledNlri
         | ParserError::TruncatedPrefix
-        | ParserError::MaxLabelStackDepthExceeded
-        | ParserError::InvalidPrefix => {
+        | ParserError::MaxLabelStackDepthExceeded => {
             if parser.options.show_warnings {
                 warn!("parser warn: labeled NLRI parsing error: {:?}", error);
             }
+            true
+        }
+        ParserError::InvalidPrefix => {
+            if parser.options.show_warnings {
+                warn!("parser warn: invalid prefix in NLRI");
+            }
+            write_mrt_core_dump(parser.core_dump, bytes);
             true
         }
     }

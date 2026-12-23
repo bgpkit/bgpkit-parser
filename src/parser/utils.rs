@@ -3,10 +3,7 @@ Provides IO utility functions for read bytes of different length and converting 
 */
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use std::convert::TryFrom;
-use std::{
-    io,
-    net::{Ipv4Addr, Ipv6Addr},
-};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::error::ParserError;
 use crate::models::*;
@@ -66,16 +63,10 @@ pub trait ReadUtils: Buf {
         Ok(())
     }
 
-    fn read_address(&mut self, afi: &Afi) -> io::Result<IpAddr> {
+    fn read_address(&mut self, afi: &Afi) -> Result<IpAddr, ParserError> {
         match afi {
-            Afi::Ipv4 => match self.read_ipv4_address() {
-                Ok(ip) => Ok(IpAddr::V4(ip)),
-                _ => Err(io::Error::other("Cannot parse IPv4 address")),
-            },
-            Afi::Ipv6 => match self.read_ipv6_address() {
-                Ok(ip) => Ok(IpAddr::V6(ip)),
-                _ => Err(io::Error::other("Cannot parse IPv6 address")),
-            },
+            Afi::Ipv4 => Ok(IpAddr::V4(self.read_ipv4_address()?)),
+            Afi::Ipv6 => Ok(IpAddr::V6(self.read_ipv6_address()?)),
             Afi::LinkState | Afi::L2vpn => {
                 // Neither Link-State nor EVPN uses a traditional IP next hop in
                 // this path; use the IPv4 zero address as a placeholder.
@@ -100,7 +91,7 @@ pub trait ReadUtils: Buf {
         let mask = self.read_u8()?;
         match Ipv4Net::new(addr, mask) {
             Ok(n) => Ok(n),
-            Err(_) => Err(io::Error::other("Invalid prefix mask").into()),
+            Err(_) => Err(ParserError::InvalidPrefix),
         }
     }
 
@@ -109,7 +100,7 @@ pub trait ReadUtils: Buf {
         let mask = self.read_u8()?;
         match Ipv6Net::new(addr, mask) {
             Ok(n) => Ok(n),
-            Err(_) => Err(io::Error::other("Invalid prefix mask").into()),
+            Err(_) => Err(ParserError::InvalidPrefix),
         }
     }
 
@@ -566,13 +557,19 @@ mod tests {
         );
 
         let mut buf = Bytes::from_static(&[0xC0, 0xA8, 0x01]);
-        assert!(buf.read_address(&Afi::Ipv4).is_err());
+        assert!(matches!(
+            buf.read_address(&Afi::Ipv4),
+            Err(ParserError::TruncatedMsg(_))
+        ));
 
         let mut buf = Bytes::from_static(&[
             0x20, 0x01, 0x0D, 0xB8, 0x85, 0xA3, 0x00, 0x00, 0x00, 0x00, 0x8A, 0x2E, 0x03, 0x70,
             0x73,
         ]);
-        assert!(buf.read_address(&Afi::Ipv6).is_err());
+        assert!(matches!(
+            buf.read_address(&Afi::Ipv6),
+            Err(ParserError::TruncatedMsg(_))
+        ));
     }
 
     #[test]
@@ -642,7 +639,17 @@ mod tests {
 
         // Test with invalid IPv4 prefix mask, /33
         let mut buf = Bytes::from_static(&[0xC0, 0xA8, 0x01, 0x01, 0x21]);
-        assert!(buf.read_ipv4_prefix().is_err());
+        assert!(matches!(
+            buf.read_ipv4_prefix(),
+            Err(ParserError::InvalidPrefix)
+        ));
+
+        // Truncated prefix is a truncated message, not an I/O failure
+        let mut buf = Bytes::from_static(&[0xC0, 0xA8]);
+        assert!(matches!(
+            buf.read_ipv4_prefix(),
+            Err(ParserError::TruncatedMsg(_))
+        ));
     }
 
     #[test]
@@ -665,7 +672,10 @@ mod tests {
             0x20, 0x01, 0x0D, 0xB8, 0x85, 0xA3, 0x00, 0x00, 0x00, 0x00, 0x8A, 0x2E, 0x03, 0x70,
             0x73, 0x34, 0x81,
         ]);
-        assert!(buf.read_ipv6_prefix().is_err());
+        assert!(matches!(
+            buf.read_ipv6_prefix(),
+            Err(ParserError::InvalidPrefix)
+        ));
     }
 
     #[test]
