@@ -262,6 +262,93 @@ fn wire_as_path_contains_as_set_and_confed_set() {
 }
 
 #[test]
+fn wire_unknown_attribute_optional_bit_clear() {
+    let mut attrs = clean_ipv4_attrs();
+    // Unknown attribute type 250 with the Optional bit clear (flags 0x40).
+    attrs.extend_from_slice(&[0x40, 250, 1, 0xaa]);
+    let msg = build_update(&[], &attrs, &[24, 203, 0, 113]);
+    let update = parse_bgp_update_message(msg, false, &AsnLength::Bits32).unwrap();
+    assert_eq!(
+        update.attributes.validation_warnings(),
+        &[BgpValidationWarning::UnrecognizedWellKnownAttribute {
+            attr_type_code: 250
+        }]
+    );
+    assert_eq!(
+        update.attributes.validation_warnings()[0].action(),
+        ValidationAction::TreatAsWithdraw
+    );
+
+    // With the Optional bit set the same unknown attribute is valid.
+    let mut attrs = clean_ipv4_attrs();
+    attrs.extend_from_slice(&[0xc0, 250, 1, 0xaa]);
+    let msg = build_update(&[], &attrs, &[24, 203, 0, 113]);
+    let update = parse_bgp_update_message(msg, false, &AsnLength::Bits32).unwrap();
+    assert!(update.attributes.validation_warnings().is_empty());
+}
+
+#[test]
+fn wire_as4_aggregator_length_six() {
+    let mut attrs = clean_ipv4_attrs();
+    // AS4_AGGREGATOR must be 8 octets: 4-octet ASN + 4-octet identifier.
+    attrs.extend_from_slice(&[0xc0, 18, 6, 0, 0, 0, 1, 192, 0]);
+    let msg = build_update(&[], &attrs, &[24, 203, 0, 113]);
+    let update = parse_bgp_update_message(msg, false, &AsnLength::Bits32).unwrap();
+    assert_eq!(
+        update.attributes.validation_warnings().len(),
+        1,
+        "warnings: {:?}",
+        update.attributes.validation_warnings()
+    );
+    assert!(
+        matches!(
+            &update.attributes.validation_warnings()[0],
+            BgpValidationWarning::OptionalAttributeError {
+                attr_type: AttrType::AS4_AGGREGATOR,
+                ..
+            }
+        ),
+        "warnings: {:?}",
+        update.attributes.validation_warnings()
+    );
+    assert_eq!(
+        update.attributes.validation_warnings()[0].action(),
+        ValidationAction::AttributeDiscard
+    );
+    assert_eq!(
+        update.attributes.aggregate_validation_action(),
+        ValidationAction::AttributeDiscard
+    );
+    assert!(update.attributes.aggregator().is_none());
+    let raw = update
+        .attributes
+        .get_attr(AttrType::AS4_AGGREGATOR)
+        .unwrap();
+    assert!(matches!(&raw.value, AttributeValue::Raw(r) if r.code == 18 && r.bytes.len() == 6));
+    let encoded = update.attributes.encode(AsnLength::Bits32).unwrap();
+    assert!(
+        encoded.windows(3).any(|w| w == [0xc0, 18, 6]),
+        "the 6-octet attribute must re-encode losslessly"
+    );
+}
+
+#[test]
+fn wire_reserved_attribute_type_zero_optional_bit_clear() {
+    let mut attrs = clean_ipv4_attrs();
+    attrs.extend_from_slice(&[0x40, 0, 1, 0x01]);
+    let msg = build_update(&[], &attrs, &[24, 203, 0, 113]);
+    let update = parse_bgp_update_message(msg, false, &AsnLength::Bits32).unwrap();
+    assert_eq!(
+        update.attributes.validation_warnings(),
+        &[BgpValidationWarning::UnrecognizedWellKnownAttribute { attr_type_code: 0 }]
+    );
+    assert_eq!(
+        update.attributes.validation_warnings()[0].action(),
+        ValidationAction::TreatAsWithdraw
+    );
+}
+
+#[test]
 fn wire_mp_attribute_not_first() {
     let mut attrs = vec![
         0x40, 0x01, 0x01, 0x00, // ORIGIN first
@@ -1150,6 +1237,11 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             ValidationAction::SessionReset,
         ),
         (
+            BgpValidationWarning::OpenHoldTimeUnacceptable { hold_time: 1 },
+            "open_hold_time_unacceptable",
+            ValidationAction::SessionReset,
+        ),
+        (
             BgpValidationWarning::AsPathContainsAs0,
             "as_path_contains_as0",
             ValidationAction::TreatAsWithdraw,
@@ -1259,7 +1351,7 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         seen_codes.insert(warning.code());
     }
     // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760).
-    assert_eq!(seen_codes.len(), 31);
+    assert_eq!(seen_codes.len(), 32);
 
     // Ordering: most severe to least severe.
     assert!(ValidationAction::SessionReset < ValidationAction::AfiSafiDisable);

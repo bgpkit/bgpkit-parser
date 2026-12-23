@@ -616,14 +616,18 @@ impl<'a> ElemRef<'a> {
                             }
                         }
                         AttrType::AS4_AGGREGATOR => {
-                            match crate::parser::bgp::attributes::parse_aggregator_slice(
-                                bytes::Bytes::copy_from_slice(val),
-                                &AsnLength::Bits32,
-                            ) {
-                                Ok(decoded) => {
-                                    as4_aggregator.get_or_insert(decoded);
+                            if val.len() != 8 {
+                                undecoded = true;
+                            } else {
+                                match crate::parser::bgp::attributes::parse_aggregator_slice(
+                                    bytes::Bytes::copy_from_slice(val),
+                                    &AsnLength::Bits32,
+                                ) {
+                                    Ok(decoded) => {
+                                        as4_aggregator.get_or_insert(decoded);
+                                    }
+                                    Err(_) => undecoded = true,
                                 }
-                                Err(_) => undecoded = true,
                             }
                         }
                         // Each community attribute is decoded by the owned parser for that attribute, at the

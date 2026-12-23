@@ -164,10 +164,12 @@ pub struct BgpOpenMessage {
 
 impl BgpOpenMessage {
     /// Validation findings for this OPEN message (RFC 7607 Section 2,
-    /// RFC 7911 Section 4, RFC 9234 Section 4).
+    /// RFC 7911 Section 4, RFC 9234 Section 4, RFC 4271 §4.2 Hold Time).
     ///
     /// RFC 7607 Section 2: receiving AS 0 as the 2-octet My AS field is an
-    /// OPEN Message Error / Bad Peer AS for a conformant speaker. RFC 7911
+    /// OPEN Message Error / Bad Peer AS for a conformant speaker. Hold Time
+    /// values 1 and 2 are rejected as Unacceptable Hold Time (RFC 4271
+    /// §4.2 / §6.2, RFC 4271bis §5.2 / §8.3). RFC 7911
     /// Section 4: multiple AFI/SAFI pairs MUST be carried as multiple tuples
     /// inside a single ADD-PATH capability (code 69), not as multiple
     /// capability instances; instances are counted across every Capabilities
@@ -197,6 +199,11 @@ impl BgpOpenMessage {
         }
         if peer_as_zero {
             warnings.push(BgpValidationWarning::OpenMyAsZero);
+        }
+        if self.hold_time == 1 || self.hold_time == 2 {
+            warnings.push(BgpValidationWarning::OpenHoldTimeUnacceptable {
+                hold_time: self.hold_time,
+            });
         }
         let capability_count = self
             .opt_params
