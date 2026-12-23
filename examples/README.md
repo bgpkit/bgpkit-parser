@@ -1,15 +1,19 @@
 # Examples
 
-This directory contains runnable examples for bgpkit_parser. They demonstrate basic usage, filtering, batch processing with BGPKIT Broker, real-time streaming, attribute and metadata inspection, encoding, error handling, and more. Each entry below links directly to the source so you can browse it on GitHub.
+This directory contains runnable examples for bgpkit_parser. They demonstrate basic usage, filtering, batch processing with BGPKIT Broker, real-time streaming, attribute and metadata inspection, encoding, error handling, and more. Start with [demo.rs](demo.rs) for a fully offline end-to-end walkthrough: it builds a BGP UPDATE, parses it, prints RFC 7606 warnings with their receiver action, and re-encodes it with no network access or arguments needed. Each entry below links directly to the source so you can browse it on GitHub.
 
 ## Quickstart
 
-Start here for the two most common workflows: parse one file into BGP elements, and scan records without full conversion.
+Start here for the most common workflows: a fully offline end-to-end demo, parsing one file (MRT or Cisco `sh ip bgp` text dump) into BGP elements, and scanning records without full conversion.
 
+- [demo.rs](demo.rs) — Fully offline deterministic walkthrough: build a BGP UPDATE, parse it into elements and attributes, print RFC 7606 warnings with their codes and receiver actions, and re-encode it. Run with `cargo run --example demo`.
 - [parse_single_file.rs](parse_single_file.rs) — Download and iterate over a single RouteViews updates file, logging each BGP element (BgpElem).
 - [count_elems.rs](count_elems.rs) — Count the total number of BGP elements in a given file.
 - [scan_mrt.rs](scan_mrt.rs) — CLI-style scanner that quickly walks an MRT file, counting raw records, parsed records, or elements without processing them.
 - [display_elems.rs](display_elems.rs) — Print selected fields from each BGP element in a compact, pipe-delimited format.
+- [parse_text_dump_auto.rs](parse_text_dump_auto.rs) — Auto-detect whether an input is an MRT file or a Cisco `sh ip bgp` text dump with `BgpkitParser::new_auto`, then parse either with the same element loop.
+- [parse_text_dump_pch.rs](parse_text_dump_pch.rs) — Parse a gzip-compressed PCH daily routing table snapshot (Cisco `sh ip bgp` text dump) into elements with `BgpkitParser::new_text`.
+- [parse_text_dump_routeviews.rs](parse_text_dump_routeviews.rs) — Stream a bzip2-compressed RouteViews `sh ip bgp` snapshot into elements with `BgpkitParser::new_text`, using sentinel peer identity when the snapshot has no preamble.
 
 ## Iteration Models
 
@@ -22,6 +26,7 @@ The parser exposes several iterator layers; these examples show when to use whic
 - [parallel_records_to_elem.rs](parallel_records_to_elem.rs) — Compare sequential and multi-threaded raw-record-to-element conversion using a shared immutable `Elementor`.
 - [cache_reading.rs](cache_reading.rs) — Use the parser's on-disk cache to avoid re-downloading the same remote files when iterating over time ranges.
 - [resumable_http.rs](resumable_http.rs) — Read a remote MRT file with the opt-in HTTP range-request reader and surface unrecoverable read failures through a fallible iterator.
+- [perf_workload.rs](perf_workload.rs) — Fixed-workload parse loop that decompresses a corpus once and parses it repeatedly as `raw`, `records`, or `elems`, for measuring parser revisions with `perf stat` or timing.
 
 ## Filtering and Policy
 

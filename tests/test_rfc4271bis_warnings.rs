@@ -1145,6 +1145,11 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             ValidationAction::SessionReset,
         ),
         (
+            BgpValidationWarning::OpenMyAsZero,
+            "open_my_as_zero",
+            ValidationAction::SessionReset,
+        ),
+        (
             BgpValidationWarning::AsPathContainsAs0,
             "as_path_contains_as0",
             ValidationAction::TreatAsWithdraw,
@@ -1188,6 +1193,13 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             ValidationAction::None,
         ),
         (
+            BgpValidationWarning::MultipleAddPathCapabilities {
+                capability_count: 2,
+            },
+            "multiple_add_path_capabilities",
+            ValidationAction::None,
+        ),
+        (
             BgpValidationWarning::ReservedAttributeFlags {
                 attr_type: AttrType::ORIGIN,
                 flags: 0x41,
@@ -1204,6 +1216,39 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             "trailing_bits_nonzero",
             ValidationAction::None,
         ),
+        (
+            BgpValidationWarning::DuplicateRoleCapability { role: 3 },
+            "duplicate_role_capability",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::ConflictingRoleCapabilities { roles: vec![0, 3] },
+            "conflicting_role_capabilities",
+            ValidationAction::SessionReset,
+        ),
+        (
+            BgpValidationWarning::NextHopWithOnlyMpReach,
+            "next_hop_with_only_mp_reach",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::InvalidMpReachNextHop {
+                afi: Afi::Ipv4,
+                safi: Safi::MplsVpn,
+                next_hop_length: 16,
+            },
+            "invalid_mp_reach_next_hop",
+            ValidationAction::AfiSafiDisable,
+        ),
+        (
+            BgpValidationWarning::VpnNextHopNonZeroRd {
+                afi: Afi::Ipv4,
+                safi: Safi::MplsVpn,
+                link_local: false,
+            },
+            "vpn_next_hop_nonzero_rd",
+            ValidationAction::AfiSafiDisable,
+        ),
     ];
 
     let mut seen_codes = HashSet::new();
@@ -1213,8 +1258,8 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         assert!(!warning.to_string().is_empty());
         seen_codes.insert(warning.code());
     }
-    // 15 original variants + 9 new variants = 24 distinct codes.
-    assert_eq!(seen_codes.len(), 24);
+    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760).
+    assert_eq!(seen_codes.len(), 31);
 
     // Ordering: most severe to least severe.
     assert!(ValidationAction::SessionReset < ValidationAction::AfiSafiDisable);

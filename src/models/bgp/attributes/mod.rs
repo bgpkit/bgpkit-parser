@@ -13,7 +13,7 @@ use std::net::IpAddr;
 use std::slice::Iter;
 use std::vec::IntoIter;
 
-use crate::error::BgpValidationWarning;
+use crate::error::{BgpValidationWarning, ValidationAction};
 use crate::models::*;
 
 pub use aspath::*;
@@ -262,6 +262,19 @@ impl Attributes {
         });
     }
 
+    /// RFC 4760 §3: an UPDATE that carries no NLRI other than the one encoded in
+    /// MP_REACH_NLRI SHOULD NOT carry the NEXT_HOP attribute; a receiver SHOULD
+    /// ignore the attribute if present. The UPDATE parser calls this once the
+    /// NLRI fields are known, since the attribute-level check cannot see them.
+    pub(crate) fn check_next_hop_with_only_mp_reach(&mut self, has_only_mp_reach_nlri: bool) {
+        if !has_only_mp_reach_nlri {
+            return;
+        }
+        if self.has_attr(AttrType::NEXT_HOP) {
+            self.add_validation_warning(BgpValidationWarning::NextHopWithOnlyMpReach);
+        }
+    }
+
     /// Add a validation warning to the attributes
     pub fn add_validation_warning(&mut self, warning: BgpValidationWarning) {
         self.validation_warnings.push(warning);
@@ -270,6 +283,27 @@ impl Attributes {
     /// Get all validation warnings for these attributes
     pub fn validation_warnings(&self) -> &[BgpValidationWarning] {
         &self.validation_warnings
+    }
+
+    /// Strongest conformant receiver action across all validation warnings on
+    /// these attributes (RFC 7606 §3(h)).
+    ///
+    /// RFC 7606 §3(h): "When multiple attribute errors exist in an UPDATE
+    /// message, if the same approach (as described in Section 2) is specified
+    /// for the handling of these malformed attributes, then the specified
+    /// approach MUST be used. Otherwise, the approach with the strongest
+    /// action MUST be used."
+    ///
+    /// [`ValidationAction`] is ordered from most severe to least severe, so
+    /// the strongest action is the minimum across each warning's
+    /// [`action()`](BgpValidationWarning::action). Returns
+    /// [`ValidationAction::None`] when there are no warnings.
+    pub fn aggregate_validation_action(&self) -> ValidationAction {
+        self.validation_warnings
+            .iter()
+            .map(BgpValidationWarning::action)
+            .min()
+            .unwrap_or(ValidationAction::None)
     }
 
     /// Check if there are any validation warnings
