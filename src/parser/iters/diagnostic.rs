@@ -336,7 +336,8 @@ fn locate_warning_span(
         }
         W::MalformedAsPath { .. } | W::AsPathContainsAs0 => current_attr_span(2),
         W::As4PathContainsAs0 => current_attr_span(17),
-        W::UnrecognizedWellKnownAttribute { attr_type_code } => current_attr_span(*attr_type_code),
+        W::UnrecognizedWellKnownAttribute { attr_type_code } => current_attr_span(*attr_type_code)
+            .or_else(|| section_span("bgp.update.path_attributes")),
         W::MissingWellKnownAttribute { .. } | W::MalformedAttributeList { .. } => {
             section_span("bgp.update.path_attributes")
         }
@@ -368,6 +369,9 @@ fn locate_warning_span(
         },
         W::OpenMyAsZero => index
             .nth("bgp.open.asn", 0)
+            .or_else(|| section_span("bgp.open")),
+        W::OpenHoldTimeUnacceptable { .. } => index
+            .nth("bgp.open.hold_time", 0)
             .or_else(|| section_span("bgp.open")),
         W::UnknownRouteRefreshSubtype { .. } | W::InvalidRouteRefreshLength { .. } => {
             section_span("bgp.route_refresh")

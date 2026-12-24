@@ -349,6 +349,10 @@ pub enum BgpValidationWarning {
     /// aborts the connection with an OPEN Message Error / Bad Peer AS
     /// NOTIFICATION; the parser retains the parsed OPEN message.
     OpenMyAsZero,
+    /// OPEN Hold Time is 1 or 2 (RFC 4271 §4.2 / §6.2; RFC 4271bis §5.2 /
+    /// §8.3: Unacceptable Hold Time). A conformant receiver rejects the OPEN
+    /// with error code 2, subcode 6; the parser retains the parsed OPEN message.
+    OpenHoldTimeUnacceptable { hold_time: u16 },
     /// AS 0 present in AS_PATH (RFC 7607 §2, RFC 7606 §7.2). Malformed;
     /// treat-as-withdraw. The path is still decoded losslessly.
     AsPathContainsAs0,
@@ -499,6 +503,7 @@ impl BgpValidationWarning {
                 "invalid_route_refresh_length"
             }
             BgpValidationWarning::OpenMyAsZero => "open_my_as_zero",
+            BgpValidationWarning::OpenHoldTimeUnacceptable { .. } => "open_hold_time_unacceptable",
             BgpValidationWarning::AsPathContainsAs0 => "as_path_contains_as0",
             BgpValidationWarning::As4PathContainsAs0 => "as4_path_contains_as0",
             BgpValidationWarning::AggregatorContainsAs0 { .. } => "aggregator_contains_as0",
@@ -565,6 +570,7 @@ impl BgpValidationWarning {
             BgpValidationWarning::InvalidNetworkField { .. }
             | BgpValidationWarning::InvalidRouteRefreshLength { .. }
             | BgpValidationWarning::OpenMyAsZero
+            | BgpValidationWarning::OpenHoldTimeUnacceptable { .. }
             | BgpValidationWarning::ConflictingRoleCapabilities { .. } => {
                 ValidationAction::SessionReset
             }
@@ -643,6 +649,12 @@ impl Display for BgpValidationWarning {
             }
             BgpValidationWarning::OpenMyAsZero => {
                 write!(f, "OPEN My AS field is reserved AS 0 (RFC 7607)")
+            }
+            BgpValidationWarning::OpenHoldTimeUnacceptable { hold_time } => {
+                write!(
+                    f,
+                    "OPEN Hold Time is {hold_time} (RFC 4271: Unacceptable Hold Time)"
+                )
             }
             BgpValidationWarning::AsPathContainsAs0 => {
                 write!(f, "AS_PATH contains reserved AS 0 (RFC 7607)")

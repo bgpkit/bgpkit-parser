@@ -525,8 +525,13 @@ fn dissect_attr_value(
             }
         }
         7 | 18 => {
-            // AGGREGATOR: ASN (variable on the wire) + router ID (4)
-            if value.len() > 4 {
+            // AGGREGATOR: ASN (6 or 8 octets) + router ID (4); AS4_AGGREGATOR: 8 octets only.
+            let valid_len = match code {
+                7 => matches!(value.len(), 6 | 8),
+                18 => value.len() == 8,
+                _ => false,
+            };
+            if valid_len {
                 let asn_len_field = value.len() - 4;
                 let asn = if asn_len_field == 4 {
                     read_u32(value, 0).unwrap_or(0)

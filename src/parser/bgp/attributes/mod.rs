@@ -42,7 +42,9 @@ use crate::parser::bgp::attributes::attr_03_next_hop::{
 use crate::parser::bgp::attributes::attr_04_med::{encode_med, parse_med};
 use crate::parser::bgp::attributes::attr_05_local_pref::{encode_local_pref, parse_local_pref};
 pub(crate) use crate::parser::bgp::attributes::attr_07_18_aggregator::parse_aggregator as parse_aggregator_slice;
-use crate::parser::bgp::attributes::attr_07_18_aggregator::{encode_aggregator, parse_aggregator};
+use crate::parser::bgp::attributes::attr_07_18_aggregator::{
+    encode_aggregator, parse_aggregator, parse_as4_aggregator,
+};
 pub(crate) use crate::parser::bgp::attributes::attr_08_communities::{
     decode_regular_community, parse_regular_communities as parse_communities_attribute,
 };
@@ -143,8 +145,19 @@ fn validate_attribute_flags(
         | AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC => {
             AttrFlags::OPTIONAL | AttrFlags::TRANSITIVE
         }
-        // Unknown or development attributes
-        _ => return, // Don't validate unknown attributes
+        // Unrecognized attribute types: an Optional bit of zero marks a
+        // well-known attribute this implementation does not recognize
+        // (RFC 4271 §6.3 / RFC 7606 §3(e); RFC 4271bis §8.4.4).
+        AttrType::RESERVED | AttrType::Unknown(_) => {
+            if !flags.contains(AttrFlags::OPTIONAL) {
+                warnings.push(BgpValidationWarning::UnrecognizedWellKnownAttribute {
+                    attr_type_code: u8::from(attr_type),
+                });
+            }
+            return;
+        }
+        // Development attributes
+        _ => return, // Don't validate development attribute flags
     };
 
     // Check if flags match expected (ignoring EXTENDED and PARTIAL flags for this check)
@@ -493,7 +506,6 @@ fn validate_attribute_length(
         AttrType::AS_PATH
         | AttrType::AS4_PATH
         | AttrType::AGGREGATOR
-        | AttrType::AS4_AGGREGATOR
         | AttrType::COMMUNITIES
         | AttrType::EXTENDED_COMMUNITIES
         | AttrType::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES
@@ -805,7 +817,7 @@ pub fn parse_attributes(
                 AttrType::MP_UNREACHABLE_NLRI => {
                     parse_nlri(attr_data, &afi, &safi, &prefixes, false, add_path)
                 }
-                AttrType::AS4_AGGREGATOR => parse_aggregator(attr_data, &AsnLength::Bits32)
+                AttrType::AS4_AGGREGATOR => parse_as4_aggregator(attr_data)
                     .map(|(asn, id)| AttributeValue::As4Aggregator { asn, id }),
 
                 // communities

@@ -44,6 +44,19 @@ pub fn parse_aggregator(
     Ok((asn, identifier))
 }
 
+/// Parse an AS4_AGGREGATOR attribute (RFC 6793 §6): always 8 octets.
+pub fn parse_as4_aggregator(mut input: Bytes) -> Result<(Asn, BgpIdentifier), ParserError> {
+    if input.remaining() != 8 {
+        return Err(ParserError::ParseError(format!(
+            "AS4_AGGREGATOR attribute length is invalid: found {}, should 8",
+            input.remaining()
+        )));
+    }
+    let asn = input.read_asn(AsnLength::Bits32)?;
+    let identifier = input.read_ipv4_address()?;
+    Ok((asn, identifier))
+}
+
 pub fn encode_aggregator(
     asn: &Asn,
     addr: &IpAddr,
