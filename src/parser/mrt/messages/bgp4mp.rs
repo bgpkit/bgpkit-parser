@@ -217,52 +217,73 @@ pub fn parse_bgp4mp_message(
     })
 }
 
-/// Whether any route in this update carries an ADD-PATH identifier (RFC 7911).
-pub(crate) fn carries_path_ids(message: &BgpMessage) -> bool {
-    let BgpMessage::Update(update) = message else {
-        return false;
-    };
+/// The ADD-PATH identifier shape of the routes carried by an UPDATE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathIdPresence {
+    /// The update carries no routes in any family.
+    NoRoutes,
+    /// Routes are present and none carries an ADD-PATH identifier.
+    None,
+    /// Routes are present and only some carry an ADD-PATH identifier.
+    Mixed,
+    /// Routes are present and every one carries an ADD-PATH identifier.
+    All,
+}
 
-    update
+/// Classify the ADD-PATH identifier presence across every route in an UPDATE.
+fn path_id_presence(message: &BgpMessage) -> PathIdPresence {
+    let BgpMessage::Update(update) = message else {
+        return PathIdPresence::NoRoutes;
+    };
+    let mut total = 0usize;
+    let mut with_path_id = 0usize;
+
+    for prefix in update
         .announced_prefixes
         .iter()
         .chain(update.withdrawn_prefixes.iter())
-        .any(|prefix| prefix.path_id.is_some())
-        || update.attributes.iter().any(|attribute| {
-            let (AttributeValue::MpReachNlri(nlri) | AttributeValue::MpUnreachNlri(nlri)) =
-                attribute
-            else {
-                return false;
-            };
-            nlri.prefixes.iter().any(|prefix| prefix.path_id.is_some())
-                || nlri
-                    .labeled_prefixes
-                    .as_ref()
-                    .is_some_and(|prefixes| prefixes.iter().any(|p| p.path_id.is_some()))
-                || nlri
-                    .evpn_nlris
-                    .as_ref()
-                    .is_some_and(|routes| routes.iter().any(|r| r.path_id.is_some()))
-        })
+    {
+        total += 1;
+        with_path_id += usize::from(prefix.path_id.is_some());
+    }
+
+    for attribute in update.attributes.iter() {
+        let (AttributeValue::MpReachNlri(nlri) | AttributeValue::MpUnreachNlri(nlri)) = attribute
+        else {
+            continue;
+        };
+        for prefix in &nlri.prefixes {
+            total += 1;
+            with_path_id += usize::from(prefix.path_id.is_some());
+        }
+        for prefix in nlri.labeled_prefixes.iter().flatten() {
+            total += 1;
+            with_path_id += usize::from(prefix.path_id.is_some());
+        }
+        for route in nlri.evpn_nlris.iter().flatten() {
+            total += 1;
+            with_path_id += usize::from(route.path_id.is_some());
+        }
+    }
+
+    if total == 0 {
+        PathIdPresence::NoRoutes
+    } else if with_path_id == 0 {
+        PathIdPresence::None
+    } else if with_path_id == total {
+        PathIdPresence::All
+    } else {
+        PathIdPresence::Mixed
+    }
 }
 
-/// Whether the update carries any route at all, in any family.
-fn carries_routes(update: &BgpUpdateMessage) -> bool {
-    !update.announced_prefixes.is_empty()
-        || !update.withdrawn_prefixes.is_empty()
-        || update.attributes.iter().any(|attribute| {
-            let (AttributeValue::MpReachNlri(nlri) | AttributeValue::MpUnreachNlri(nlri)) =
-                attribute
-            else {
-                return false;
-            };
-            !nlri.prefixes.is_empty()
-                || nlri
-                    .labeled_prefixes
-                    .as_ref()
-                    .is_some_and(|p| !p.is_empty())
-                || nlri.evpn_nlris.as_ref().is_some_and(|r| !r.is_empty())
-        })
+/// Whether every route in this message carries an ADD-PATH identifier.
+///
+/// A BGP4MP subtype applies to the whole BGP message, so only an update whose
+/// routes all carry identifiers can be encoded under an ADD-PATH subtype;
+/// [`check_add_path_consistency`] rejects a mixed update under either subtype.
+pub(crate) fn carries_path_ids(message: &BgpMessage) -> bool {
+    path_id_presence(message) == PathIdPresence::All
 }
 
 /// ADD-PATH is a property of the record subtype (RFC 8050), not of the message,
@@ -272,10 +293,8 @@ fn check_add_path_consistency(
     msg_type: Bgp4MpType,
     message: &BgpMessage,
 ) -> Result<(), EncodingError> {
-    let BgpMessage::Update(update) = message else {
-        return Ok(());
-    };
-    if !carries_routes(update) {
+    let presence = path_id_presence(message);
+    if presence == PathIdPresence::NoRoutes {
         return Ok(());
     }
 
@@ -287,16 +306,27 @@ fn check_add_path_consistency(
             | Bgp4MpType::MessageLocalAs4Addpath
     );
 
-    if add_path_subtype != carries_path_ids(message) {
-        return Err(EncodingError::unencodable(
+    match (add_path_subtype, presence) {
+        (true, PathIdPresence::All) | (false, PathIdPresence::None) => Ok(()),
+        (_, PathIdPresence::Mixed) => Err(EncodingError::unencodable(
+            "BGP4MP message",
+            format!(
+                "subtype {msg_type:?} cannot encode an update mixing routes with and without ADD-PATH identifiers"
+            ),
+        )),
+        (true, _) => Err(EncodingError::unencodable(
+            "BGP4MP message",
+            format!(
+                "subtype {msg_type:?} is ADD-PATH but the update carries routes without ADD-PATH identifiers"
+            ),
+        )),
+        (false, _) => Err(EncodingError::unencodable(
             "BGP4MP message",
             format!(
                 "subtype {msg_type:?} does not match the ADD-PATH identifiers present in the update"
             ),
-        ));
+        )),
     }
-
-    Ok(())
 }
 
 impl Bgp4MpMessage {
@@ -505,6 +535,29 @@ mod tests {
         message(Bgp4MpType::MessageAs4, update)
             .encode(AsnLength::Bits32)
             .expect("a plain subtype accepts a plain payload");
+    }
+
+    #[test]
+    fn test_mixed_path_id_update_is_rejected_under_both_subtypes() {
+        let update = BgpUpdateMessage {
+            withdrawn_prefixes: vec![],
+            attributes: Attributes::default(),
+            announced_prefixes: vec![
+                NetworkPrefix::new("10.0.0.0/24".parse().unwrap(), Some(7)),
+                NetworkPrefix::new("10.1.0.0/24".parse().unwrap(), None),
+            ],
+        };
+        assert!(!carries_path_ids(&BgpMessage::Update(update.clone())));
+
+        for msg_type in [Bgp4MpType::MessageAs4, Bgp4MpType::MessageAs4Addpath] {
+            let err = message(msg_type, update.clone())
+                .encode(AsnLength::Bits32)
+                .expect_err("a mixed ADD-PATH update cannot be encoded under one subtype");
+            assert!(
+                format!("{err:?}").contains("mixing"),
+                "{msg_type:?}: {err:?}"
+            );
+        }
     }
 
     use std::net::IpAddr;

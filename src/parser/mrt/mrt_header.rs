@@ -211,7 +211,7 @@ pub(crate) fn frame_common_header_captured<'a, T: Read>(
     };
 
     let (microsecond_timestamp, body_length) = match &entry_type {
-        EntryType::BGP4MP_ET => {
+        EntryType::BGP4MP_ET | EntryType::ISIS_ET | EntryType::OSPFv3_ET => {
             // For ET records, the on-wire length includes the extra 4-byte microsecond timestamp
             // that lives in the header. Internally we store `length` as the message length only,
             // so subtract 4 after validating to avoid underflow.
@@ -336,6 +336,28 @@ mod tests {
         assert_eq!(result.header.length, 5); // adjusted length
         assert_eq!(result.header.microsecond_timestamp, Some(230_000));
         assert_eq!(result.raw_bytes, input);
+    }
+
+    #[test]
+    fn test_parse_common_header_with_bytes_et_for_isis_and_ospfv3() {
+        for (entry_type, type_code) in [(EntryType::ISIS_ET, 33u16), (EntryType::OSPFv3_ET, 49u16)]
+        {
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&1u32.to_be_bytes());
+            wire.extend_from_slice(&type_code.to_be_bytes());
+            wire.extend_from_slice(&0u16.to_be_bytes());
+            wire.extend_from_slice(&9u32.to_be_bytes());
+            wire.extend_from_slice(&230_000u32.to_be_bytes());
+
+            let mut reader = Bytes::from(wire.clone()).reader();
+            let result = parse_common_header_with_bytes(&mut reader).unwrap();
+
+            assert_eq!(result.header.entry_type, entry_type);
+            assert_eq!(result.header.entry_subtype, 0);
+            assert_eq!(result.header.length, 5);
+            assert_eq!(result.header.microsecond_timestamp, Some(230_000));
+            assert_eq!(result.raw_bytes.as_ref(), wire.as_slice());
+        }
     }
 
     /// Test that the length is not adjusted when the microsecond timestamp is not present.

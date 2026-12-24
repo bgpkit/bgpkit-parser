@@ -77,7 +77,10 @@ impl PeerIndexTable {
         match self.peer_ip_id_map.get(&peer.peer_ip) {
             Some(id) => Ok(*id),
             None => {
-                let next_id = self.peer_ip_id_map.len();
+                // Peer IDs are PEER_INDEX_TABLE positions (RFC 6396 §4.3.1), and a
+                // parsed table can contain several peers sharing one IP, so only
+                // `id_peer_map` counts every allocated index.
+                let next_id = self.id_peer_map.len();
                 check_max("PeerIndexTable peer count", next_id + 1, u16::MAX as usize)?;
                 let peer_id = next_id as u16;
                 self.peer_ip_id_map.insert(peer.peer_ip, peer_id);
@@ -272,6 +275,38 @@ mod tests {
                 Asn::new_32bit(12345),
             ))
         );
+    }
+
+    #[test]
+    fn test_add_peer_after_shared_peer_ip_entries_keeps_existing_peer() {
+        let shared_ip: IpAddr = IpAddr::from_str("0.0.0.0").unwrap();
+        let peer0 = Peer::new(Ipv4Addr::from(1), shared_ip, Asn::new_32bit(64512));
+        let peer1 = Peer::new(Ipv4Addr::from(2), shared_ip, Asn::new_32bit(64513));
+        let mut table = PeerIndexTable {
+            collector_bgp_id: Ipv4Addr::from(1234),
+            view_name: String::new(),
+            id_peer_map: HashMap::from([(0, peer0), (1, peer1)]),
+            peer_ip_id_map: HashMap::from([(shared_ip, 1)]),
+        };
+        // Reproduce the state of a table read from the wire: peer_ip_id_map has
+        // one entry for the shared IP while id_peer_map holds both peers.
+        let mut encoded = table.encode().unwrap();
+        table = parse_peer_index_table(&mut encoded).unwrap();
+
+        let added_ip: IpAddr = IpAddr::from_str("192.0.2.1").unwrap();
+        let added = Peer::new(Ipv4Addr::from(3), added_ip, Asn::new_32bit(64514));
+        let added_id = table.add_peer(added).unwrap();
+
+        assert_eq!(added_id, 2);
+        assert_eq!(table.id_peer_map.len(), 3);
+        assert_eq!(table.get_peer_by_id(&0), Some(&peer0));
+        assert_eq!(table.get_peer_by_id(&1), Some(&peer1));
+        assert_eq!(table.get_peer_by_id(&added_id), Some(&added));
+        assert_eq!(table.get_peer_id_by_addr(&shared_ip), Some(1));
+        assert_eq!(table.get_peer_id_by_addr(&added_ip), Some(2));
+
+        let mut encoded = table.encode().unwrap();
+        assert_eq!(parse_peer_index_table(&mut encoded).unwrap(), table);
     }
 
     #[test]

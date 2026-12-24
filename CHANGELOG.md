@@ -7,7 +7,6 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 * **RFC 4271bis high-priority validation gaps closed**: `BgpValidationWarning` gains `OpenHoldTimeUnacceptable { hold_time }` (`open_hold_time_unacceptable`, `SessionReset`) for OPEN Hold Time values 1 and 2 (RFC 4271 §4.2 / §6.2; RFC 4271bis §5.2 / §8.3), with a `bgp.open.hold_time` diagnostic span. Unknown and reserved (type 0) attributes with the Optional bit clear now emit `UnrecognizedWellKnownAttribute` (`TreatAsWithdraw`; RFC 4271 §6.3, RFC 7606 §3(e), RFC 4271bis §8.4.4). `AS4_AGGREGATOR` must be 8 octets (RFC 6793 §6); non-8-octet values stay as lossless `AttributeValue::Raw` with an `OptionalAttributeError` (`AttributeDiscard`) and no aggregator projection. Exhaustive `BgpValidationWarning` matches and `BgpValidationWarning.ts` consumers need the new arm; a malformed `AS4_AGGREGATOR` no longer decodes to a typed `As4Aggregator` ([#431](https://github.com/bgpkit/bgpkit-parser/pull/431) by @digizeph).
->>>>>>> f045db0 (docs(changelog): record #431 under Unreleased)
 
 ### Changed
 
@@ -15,6 +14,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+* **Extended-timestamp MRT headers are read for every `_ET` entry type**: `frame_common_header_captured` only consumed the 4-octet Microsecond Timestamp for `BGP4MP_ET`, so `ISIS_ET` and `OSPFv3_ET` records left the timestamp at the start of the record body. All three ET types now use the extended header and store the body length excluding the timestamp ([#432](https://github.com/bgpkit/bgpkit-parser/issues/432)).
+* **`PeerIndexTable::add_peer` no longer aliases peer IDs after shared-IP entries**: the next peer ID came from `peer_ip_id_map.len()`, which collapses peers sharing an IP (for example `0.0.0.0` in a parsed `PEER_INDEX_TABLE`), so adding a peer overwrote an existing `id_peer_map` entry. The next index now comes from `id_peer_map` ([#432](https://github.com/bgpkit/bgpkit-parser/issues/432)).
+* **ADD-PATH RIB and BGP4MP encoding rejects inconsistent path identifiers**: `RibAfiEntries::encode` now returns `EncodingError` when an ADD-PATH subtype entry has no path identifier or a non-ADD-PATH entry carries one, instead of emitting a record missing the 4-octet `Path Identifier`; `Bgp4MpMessage::encode` rejects an update that mixes routes with and without path identifiers under either subtype ([#432](https://github.com/bgpkit/bgpkit-parser/issues/432)).
 * **BMP version 4 Peer Up TLVs preserved**: version 4 Peer Up TLVs are now kept verbatim in `PeerUpNotification::raw_tlvs` (`serde(default)` keeps older serialized payloads deserializable) instead of being parsed and dropped. Serialized version 3 Peer Up JSON now includes an empty `raw_tlvs` field, and downstream struct literals need the new field ([#430](https://github.com/bgpkit/bgpkit-parser/pull/430) by @digizeph).
 * **Address and prefix errors are classified, not I/O failures**: `ReadUtils::read_address` now returns `Result<IpAddr, ParserError>` (`TruncatedMsg` instead of `io::Error`), and invalid prefix masks return `ParserError::InvalidPrefix`, which the record iterator skips (with core-dump logging) instead of stopping the stream ([#430](https://github.com/bgpkit/bgpkit-parser/pull/430) by @digizeph).
 
