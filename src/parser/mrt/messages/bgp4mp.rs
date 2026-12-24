@@ -264,6 +264,11 @@ fn path_id_presence(message: &BgpMessage) -> PathIdPresence {
             total += 1;
             with_path_id += usize::from(route.path_id.is_some());
         }
+        // BGP-LS and FlowSpec routes have no path identifier in this model, so
+        // they count as routes without one instead of being invisible to the
+        // subtype check; BGP-LS ADD-PATH is not encoded at all.
+        total += nlri.link_state_nlris.as_ref().map_or(0, Vec::len);
+        total += nlri.flowspec_nlris.as_ref().map_or(0, Vec::len);
     }
 
     if total == 0 {
@@ -553,6 +558,76 @@ mod tests {
             let err = message(msg_type, update.clone())
                 .encode(AsnLength::Bits32)
                 .expect_err("a mixed ADD-PATH update cannot be encoded under one subtype");
+            assert!(
+                format!("{err:?}").contains("mixing"),
+                "{msg_type:?}: {err:?}"
+            );
+        }
+    }
+
+    fn link_state_update() -> BgpUpdateMessage {
+        use crate::models::{LinkStateNlri, NodeDescriptor, ProtocolId};
+
+        let node_desc = NodeDescriptor {
+            autonomous_system: Some(65001),
+            igp_router_id: Some(vec![192, 0, 2, 1]),
+            ..Default::default()
+        };
+        let ls_nlri = LinkStateNlri::new_node_nlri(ProtocolId::Ospfv2, 123456, node_desc);
+        BgpUpdateMessage {
+            withdrawn_prefixes: vec![],
+            attributes: Attributes::from_iter(vec![AttributeValue::MpReachNlri(
+                Nlri::new_link_state_reachable(
+                    Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+                    Safi::LinkState,
+                    vec![ls_nlri],
+                ),
+            )]),
+            announced_prefixes: vec![],
+        }
+    }
+
+    fn flowspec_update() -> BgpUpdateMessage {
+        use crate::models::{FlowSpecComponent, FlowSpecNlri};
+
+        let component = FlowSpecComponent::DestinationPrefix("192.0.2.0/24".parse().unwrap());
+        BgpUpdateMessage {
+            withdrawn_prefixes: vec![],
+            attributes: Attributes::from_iter(vec![AttributeValue::MpReachNlri(
+                Nlri::new_flowspec_reachable(
+                    Afi::Ipv4,
+                    Safi::FlowSpec,
+                    Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+                    vec![FlowSpecNlri::new(vec![component])],
+                ),
+            )]),
+            announced_prefixes: vec![],
+        }
+    }
+
+    #[test]
+    fn test_add_path_subtype_rejects_routes_without_path_id_fields() {
+        for update in [link_state_update(), flowspec_update()] {
+            assert!(!carries_path_ids(&BgpMessage::Update(update.clone())));
+            let err = message(Bgp4MpType::MessageAs4Addpath, update.clone())
+                .encode(AsnLength::Bits32)
+                .expect_err("a route without a path identifier cannot use an ADD-PATH subtype");
+            assert!(format!("{err:?}").contains("ADD-PATH"), "{err:?}");
+            message(Bgp4MpType::MessageAs4, update)
+                .encode(AsnLength::Bits32)
+                .expect("a plain subtype encodes routes without path identifiers");
+        }
+
+        let mut mixed = link_state_update();
+        mixed.announced_prefixes.push(NetworkPrefix::new(
+            "203.0.113.0/24".parse().unwrap(),
+            Some(7),
+        ));
+        assert!(!carries_path_ids(&BgpMessage::Update(mixed.clone())));
+        for msg_type in [Bgp4MpType::MessageAs4, Bgp4MpType::MessageAs4Addpath] {
+            let err = message(msg_type, mixed.clone())
+                .encode(AsnLength::Bits32)
+                .expect_err("BGP-LS cannot be mixed with routes that carry path identifiers");
             assert!(
                 format!("{err:?}").contains("mixing"),
                 "{msg_type:?}: {err:?}"
