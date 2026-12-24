@@ -204,7 +204,6 @@ pub(crate) fn handle_record_parse_error<R>(
         | ParserError::TruncatedLabeledNlri
         | ParserError::TruncatedPrefix
         | ParserError::MaxLabelStackDepthExceeded
-        | ParserError::PeerMaxLabelsExceeded
         | ParserError::InvalidPrefix => {
             if parser.options.show_warnings {
                 warn!("parser warn: labeled NLRI parsing error: {:?}", error);

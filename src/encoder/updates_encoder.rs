@@ -10,14 +10,38 @@ use crate::utils::convert_timestamp;
 use crate::BgpElem;
 use bytes::{Bytes, BytesMut};
 
+/// Encodes [`BgpElem`] values into BGP4MP_ET MRT records.
+///
+/// BGP4MP records carry local ASN and local IP fields that an element does not.
+/// Without explicit values the encoder writes placeholders: local ASN 0 and the
+/// unspecified address of the element's address family (`0.0.0.0` or `::`). Set
+/// [`MrtUpdatesEncoder::with_local_asn`] and [`MrtUpdatesEncoder::with_local_ip`]
+/// when the real session metadata is known.
 #[derive(Debug, Default)]
 pub struct MrtUpdatesEncoder {
     cached_elems: Vec<BgpElem>,
+    local_asn: Option<Asn>,
+    local_ip: Option<IpAddr>,
 }
 
 impl MrtUpdatesEncoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Set the local ASN written into BGP4MP records (default: AS 0 placeholder).
+    pub fn with_local_asn(mut self, local_asn: Asn) -> Self {
+        self.local_asn = Some(local_asn);
+        self
+    }
+
+    /// Set the local IP written into BGP4MP records (default: unspecified address).
+    ///
+    /// BGP4MP writes one address family per record, so every element exported by
+    /// this encoder must have a peer IP in the same address family as `local_ip`.
+    pub fn with_local_ip(mut self, local_ip: IpAddr) -> Self {
+        self.local_ip = Some(local_ip);
+        self
     }
 
     pub fn reset(&mut self) {
@@ -34,11 +58,11 @@ impl MrtUpdatesEncoder {
         for elem in &self.cached_elems {
             let msg = BgpUpdateMessage::from(elem);
             let peer_asn = Asn::new_32bit(elem.peer_asn.to_u32());
-            let local_asn = Asn::new_32bit(0);
-            let local_ip = match elem.peer_ip {
+            let local_asn = self.local_asn.unwrap_or_else(|| Asn::new_32bit(0));
+            let local_ip = self.local_ip.unwrap_or_else(|| match elem.peer_ip {
                 IpAddr::V4(_) => IpAddr::from_str("0.0.0.0").unwrap(),
                 IpAddr::V6(_) => IpAddr::from_str("::").unwrap(),
-            };
+            });
             // An element's path identifier is part of the route identity, and
             // the BGP4MP subtype must agree with the NLRI encoding. Without
             // this, an ADD-PATH element fails the consistency check instead of
@@ -89,6 +113,47 @@ mod tests {
     use crate::parse_mrt_record;
     use bytes::Buf;
     use std::io::Cursor;
+
+    #[test]
+    fn test_explicit_local_authority() {
+        use crate::models::{AsPath, Origin};
+
+        let elem = BgpElem {
+            peer_ip: "192.0.2.1".parse().unwrap(),
+            peer_asn: Asn::from(65000),
+            prefix: NetworkPrefix::from_str("192.0.2.0/24").unwrap(),
+            next_hop: Some("192.0.2.2".parse().unwrap()),
+            as_path: Some(AsPath::from_sequence([65000u32])),
+            origin: Some(Origin::IGP),
+            ..Default::default()
+        };
+        let mut encoder = MrtUpdatesEncoder::new()
+            .with_local_asn(Asn::new_32bit(64512))
+            .with_local_ip("192.0.2.9".parse().unwrap());
+        encoder.process_elem(&elem);
+        let bytes = encoder.export_bytes().unwrap();
+        let mut cursor = Cursor::new(bytes);
+        let record = parse_mrt_record(&mut cursor).expect("exported record parses");
+        match record.message {
+            MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(message)) => {
+                assert_eq!(message.peer_asn.to_u32(), 65000);
+                assert_eq!(message.local_asn.to_u32(), 64512);
+                assert_eq!(message.peer_ip, "192.0.2.1".parse::<IpAddr>().unwrap());
+                assert_eq!(message.local_ip, "192.0.2.9".parse::<IpAddr>().unwrap());
+            }
+            other => panic!("expected BGP4MP message, got {other:?}"),
+        }
+
+        // A local IP whose family differs from the peer IP is rejected, not encoded corrupt.
+        let mut encoder = MrtUpdatesEncoder::new()
+            .with_local_asn(Asn::new_32bit(64512))
+            .with_local_ip("2001:db8::1".parse().unwrap());
+        encoder.process_elem(&elem);
+        assert!(matches!(
+            encoder.export_bytes(),
+            Err(EncodingError::Unencodable { .. })
+        ));
+    }
 
     #[test]
     fn test_update_preserves_atomic_aggregate() {

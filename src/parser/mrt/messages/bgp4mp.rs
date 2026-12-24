@@ -302,6 +302,12 @@ fn check_add_path_consistency(
 impl Bgp4MpMessage {
     pub fn encode(&self, asn_len: AsnLength) -> Result<Bytes, EncodingError> {
         check_add_path_consistency(self.msg_type, &self.bgp_message)?;
+        if address_family(&self.peer_ip) != address_family(&self.local_ip) {
+            return Err(EncodingError::unencodable(
+                "BGP4MP message",
+                "peer_ip and local_ip must have the same address family",
+            ));
+        }
         let mut bytes = BytesMut::new();
         bytes.extend(encode_asn(&self.peer_asn, &asn_len));
         bytes.extend(encode_asn(&self.local_asn, &asn_len));
@@ -570,6 +576,23 @@ mod tests {
             error,
             ParserError::ParseError(message)
                 if message == "Link-State AFI is invalid in a BGP4MP envelope"
+        ));
+    }
+
+    #[test]
+    fn test_bgp4mp_encode_rejects_mixed_ip_families() {
+        let msg = Bgp4MpMessage {
+            msg_type: Bgp4MpType::MessageAs4,
+            peer_asn: Asn::new_32bit(64512),
+            local_asn: Asn::new_32bit(64513),
+            interface_index: 0,
+            peer_ip: "192.0.2.1".parse().unwrap(),
+            local_ip: "2001:db8::1".parse().unwrap(),
+            bgp_message: BgpMessage::Update(BgpUpdateMessage::default()),
+        };
+        assert!(matches!(
+            msg.encode(AsnLength::Bits32),
+            Err(EncodingError::Unencodable { .. })
         ));
     }
 }

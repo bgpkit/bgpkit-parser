@@ -37,9 +37,6 @@ pub enum ParserError {
     TruncatedPrefix,
     /// Exceeded configured max_labels without finding Bottom-of-Stack bit
     MaxLabelStackDepthExceeded,
-    /// Exceeded peer-advertised max labels (Multiple Labels Capability)
-    /// Per RFC 8277 §2.1, this should be treated as a withdrawal
-    PeerMaxLabelsExceeded,
     /// Invalid prefix in NLRI
     InvalidPrefix,
 }
@@ -156,10 +153,6 @@ impl Display for ParserError {
             ParserError::MaxLabelStackDepthExceeded => write!(
                 f,
                 "Error: max label stack depth exceeded without finding BoS bit"
-            ),
-            ParserError::PeerMaxLabelsExceeded => write!(
-                f,
-                "Error: received more labels than peer advertised maximum"
             ),
             ParserError::InvalidPrefix => write!(f, "Error: invalid prefix in NLRI"),
         }

@@ -55,6 +55,10 @@ impl MrtRibEncoder {
     /// # Arguments
     ///
     /// * `elem` - A reference to a BgpElem that contains the information to be processed.
+    ///
+    /// The RIB entry uses `elem.timestamp` as `originated_time`. When `peer_bgp_id`
+    /// is absent, the peer index table falls back to the IPv4 peer address or
+    /// `0.0.0.0` for IPv6 peers; set `peer_bgp_id` when the real BGP Identifier is known.
     pub fn process_elem(&mut self, elem: &BgpElem) -> Result<(), EncodingError> {
         let path_id = elem.prefix.path_id;
         let prefix = elem.prefix.prefix;

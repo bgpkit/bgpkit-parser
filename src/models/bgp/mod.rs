@@ -2,13 +2,13 @@
 
 pub mod attributes;
 pub mod capabilities;
+pub use capabilities::BgpRole;
 pub mod community;
 pub mod elem;
 pub mod error;
 pub mod evpn;
 pub mod flowspec;
 pub mod linkstate;
-pub mod role;
 pub mod tunnel_encap;
 
 pub use attributes::*;
@@ -18,7 +18,6 @@ pub use error::*;
 pub use evpn::*;
 pub use flowspec::*;
 pub use linkstate::*;
-pub use role::*;
 pub use tunnel_encap::*;
 
 use crate::models::network::*;

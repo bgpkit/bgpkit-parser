@@ -1081,8 +1081,7 @@ impl AttributeValue {
             AttributeValue::As4Path(_) => Some(OptionalTransitive),
             AttributeValue::NextHop(_) => Some(WellKnownMandatory),
             AttributeValue::MultiExitDiscriminator(_) => Some(OptionalNonTransitive),
-            // If we receive this attribute we must be in IBGP so it is required
-            AttributeValue::LocalPreference(_) => Some(WellKnownMandatory),
+            AttributeValue::LocalPreference(_) => Some(WellKnownDiscretionary),
             AttributeValue::OnlyToCustomer(_) => Some(OptionalTransitive),
             AttributeValue::AtomicAggregate => Some(WellKnownDiscretionary),
             AttributeValue::Aggregator { .. } => Some(OptionalTransitive),
@@ -1351,11 +1350,6 @@ mod tests {
             next_hop_attr.attr_category(),
             Some(AttributeCategory::WellKnownMandatory)
         );
-        let local_preference_attr = AttributeValue::LocalPreference(1);
-        assert_eq!(
-            local_preference_attr.attr_category(),
-            Some(AttributeCategory::WellKnownMandatory)
-        );
     }
 
     #[test]
@@ -1363,6 +1357,12 @@ mod tests {
         let atomic_aggregate_attr = AttributeValue::AtomicAggregate;
         assert_eq!(
             atomic_aggregate_attr.attr_category(),
+            Some(AttributeCategory::WellKnownDiscretionary)
+        );
+        // RFC 4271 §5.1.5: LOCAL_PREF is well-known discretionary (not mandatory).
+        let local_preference_attr = AttributeValue::LocalPreference(1);
+        assert_eq!(
+            local_preference_attr.attr_category(),
             Some(AttributeCategory::WellKnownDiscretionary)
         );
     }

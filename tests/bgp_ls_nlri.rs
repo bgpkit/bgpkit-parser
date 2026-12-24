@@ -2451,68 +2451,14 @@ fn bgp4mp_add_path_subtype_conservatively_raw_retains_bgp_ls() {
 }
 
 #[test]
-fn bmp_session_add_path_for_an_unrelated_family_raw_retains_bgp_ls() {
-    use bgpkit_parser::models::capabilities::{
-        AddPathAddressFamily, AddPathCapability, AddPathSendReceive, BgpCapabilityType,
-    };
-    use bgpkit_parser::parser::bmp::messages::{
-        BmpMessageBody, BmpPerPeerHeader, PeerFlags, PeerUpNotification, PerPeerFlags,
-    };
-    use bgpkit_parser::parser::bmp::{parse_bmp_msg_with_session, BmpSession};
-
-    fn add_path_open(direction: AddPathSendReceive) -> BgpMessage {
-        BgpMessage::Open(BgpOpenMessage {
-            version: 4,
-            asn: Asn::new_32bit(65000),
-            hold_time: 90,
-            bgp_identifier: "10.0.0.1".parse().unwrap(),
-            extended_length: false,
-            opt_params: vec![OptParam {
-                param_type: 2,
-                param_value: ParamValue::Capacities(vec![Capability {
-                    ty: BgpCapabilityType::ADD_PATH_CAPABILITY,
-                    value: CapabilityValue::AddPath(AddPathCapability::new(vec![
-                        AddPathAddressFamily {
-                            afi: Afi::Ipv4,
-                            safi: Safi::Unicast,
-                            send_receive: direction,
-                        },
-                    ])),
-                }]),
-            }],
-        })
-    }
-
-    let header = BmpPerPeerHeader {
-        peer_type: bgpkit_parser::parser::bmp::messages::BmpPeerType::Global,
-        peer_flags: PerPeerFlags::PeerFlags(PeerFlags::empty()),
-        peer_distinguisher: 0,
-        peer_ip: "10.0.0.1".parse().unwrap(),
-        peer_asn: Asn::new_32bit(65000),
-        peer_bgp_id: "10.0.0.2".parse().unwrap(),
-        timestamp: 1_700_000_000.0,
-    };
-    let peer_up = PeerUpNotification {
-        local_addr: "10.0.0.2".parse().unwrap(),
-        local_port: 179,
-        remote_port: 12345,
-        sent_open: add_path_open(AddPathSendReceive::Receive),
-        received_open: add_path_open(AddPathSendReceive::Send),
-        tlvs: Vec::new(),
-    };
-    let mut session = BmpSession::new();
-    session.observe_peer_up(&header, &peer_up);
-    assert!(session.uses_add_path(&header));
-    assert_eq!(
-        session.add_path_families(&header),
-        &[(Afi::Ipv4, Safi::Unicast)],
-        "only an unrelated family negotiated ADD-PATH"
-    );
+fn bmp_route_monitoring_raw_retains_bgp_ls() {
+    use bgpkit_parser::parser::bmp::messages::BmpMessageBody;
+    use bgpkit_parser::parser::bmp::parse_bmp_msg_with_add_path;
 
     let update_wire = update(&mp_reach(&[10, 0, 0, 1], &bytes(GOBGP_NODE)));
     let mut frame = bmp_route_monitoring(&update_wire);
-    let bmp = parse_bmp_msg_with_session(&mut frame, &mut session)
-        .expect("BMP Route Monitoring parses with session state");
+    let bmp = parse_bmp_msg_with_add_path(&mut frame, true)
+        .expect("BMP Route Monitoring parses with explicit add_path");
     let BmpMessageBody::RouteMonitoring(monitoring) = bmp.message_body else {
         panic!("expected Route Monitoring");
     };

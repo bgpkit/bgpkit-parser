@@ -190,37 +190,23 @@ pub struct LabeledNlriConfig {
     /// RFC 8277 allows up to 254 (255 means unlimited).
     /// Range: 1..=254
     pub max_labels: u8,
-
-    /// Peer-negotiated maximum labels from Multiple Labels Capability.
-    /// If set and `mode` is MultiLabel, enforce this limit per RFC 8277 §2.1.
-    /// Receiving more labels than advertised produces a treat-as-withdraw error.
-    /// None means no peer limit (use local `max_labels` only).
-    pub peer_max_labels: Option<u8>,
 }
 
 impl LabeledNlriConfig {
     /// Create a new config with validation.
-    /// Returns Err if max_labels is 0 or >254, or if peer_max_labels is Some(0).
-    /// Note: per RFC 8277 §2.1, peer_max_labels of 1 is accepted (only 0 is forbidden).
+    /// Returns Err if max_labels is 0 or >254.
     pub fn try_new(
         add_path: bool,
         mode: LabeledNlriMode,
         max_labels: u8,
-        peer_max_labels: Option<u8>,
     ) -> Result<Self, LabeledNlriConfigError> {
         if max_labels == 0 || max_labels > 254 {
             return Err(LabeledNlriConfigError::InvalidMaxLabels(max_labels));
-        }
-        if let Some(peer) = peer_max_labels {
-            if peer == 0 {
-                return Err(LabeledNlriConfigError::InvalidPeerMaxLabels(peer));
-            }
         }
         Ok(Self {
             add_path,
             mode,
             max_labels,
-            peer_max_labels,
         })
     }
 }
@@ -231,7 +217,6 @@ impl Default for LabeledNlriConfig {
             add_path: false,
             mode: LabeledNlriMode::default(),
             max_labels: 16,
-            peer_max_labels: None,
         }
     }
 }
@@ -240,7 +225,6 @@ impl Default for LabeledNlriConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabeledNlriConfigError {
     InvalidMaxLabels(u8),
-    InvalidPeerMaxLabels(u8),
 }
 
 impl std::fmt::Display for LabeledNlriConfigError {
@@ -248,9 +232,6 @@ impl std::fmt::Display for LabeledNlriConfigError {
         match self {
             LabeledNlriConfigError::InvalidMaxLabels(v) => {
                 write!(f, "max_labels {} is invalid, must be 1-254", v)
-            }
-            LabeledNlriConfigError::InvalidPeerMaxLabels(v) => {
-                write!(f, "peer_max_labels {} is invalid, must be 2-254 or None", v)
             }
         }
     }
@@ -371,12 +352,10 @@ pub enum LabeledNlriEncodeError {
     SingleLabelModeWithMultipleLabels {
         label_count: usize,
     },
-    LabelCountExceedsPeerLimit {
-        actual: usize,
-        peer_max: u8,
-    },
-    /// ADD-PATH capability was not negotiated but path_id is present
-    AddPathNotNegotiated,
+    /// path_id is present but add_path is false
+    AddPathDisabled,
+    /// add_path is true but path_id is absent
+    MissingPathId,
 }
 
 impl std::fmt::Display for LabeledNlriEncodeError {
@@ -395,11 +374,11 @@ impl std::fmt::Display for LabeledNlriEncodeError {
             LabeledNlriEncodeError::SingleLabelModeWithMultipleLabels { label_count } => {
                 write!(f, "single-label mode cannot encode {} labels", label_count)
             }
-            LabeledNlriEncodeError::LabelCountExceedsPeerLimit { actual, peer_max } => {
-                write!(f, "label count {} exceeds peer limit {}", actual, peer_max)
+            LabeledNlriEncodeError::AddPathDisabled => {
+                write!(f, "path_id is present but add_path is false")
             }
-            LabeledNlriEncodeError::AddPathNotNegotiated => {
-                write!(f, "ADD-PATH not negotiated but path_id is present")
+            LabeledNlriEncodeError::MissingPathId => {
+                write!(f, "add_path is true but path_id is missing")
             }
         }
     }
@@ -479,13 +458,6 @@ pub fn parse_labeled_nlri(
                     // DoS protection: enforce max label stack depth
                     if labels.len() >= config.max_labels as usize {
                         return Err(ParserError::MaxLabelStackDepthExceeded);
-                    }
-
-                    // Check peer limit if configured
-                    if let Some(peer_max) = config.peer_max_labels {
-                        if labels.len() >= peer_max as usize {
-                            return Err(ParserError::PeerMaxLabelsExceeded);
-                        }
                     }
 
                     if nlri_input.remaining() < 3 {
@@ -716,8 +688,7 @@ pub fn parse_labeled_withdrawal_nlri(
 ///
 /// * `prefix` - The labeled prefix to encode
 /// * `mode` - The RFC 8277 encoding mode (SingleLabel or MultiLabel)
-/// * `add_path` - Whether ADD-PATH capability was negotiated (required for path_id encoding)
-/// * `peer_max_labels` - Optional peer-negotiated maximum labels
+/// * `add_path` - Whether path identifiers are present and should be encoded
 ///
 /// # Errors
 ///
@@ -725,27 +696,27 @@ pub fn parse_labeled_withdrawal_nlri(
 /// - Label stack is empty
 /// - Total NLRI length exceeds 255 bits
 /// - SingleLabel mode with multiple labels
-/// - ADD-PATH not negotiated but path_id is present
-/// - Label count exceeds peer_max_labels
+/// - path_id is present but add_path is false
+/// - add_path is true but path_id is absent
 pub fn encode_labeled_prefix(
     prefix: &LabeledNetworkPrefix,
     mode: LabeledNlriMode,
     add_path: bool,
-    peer_max_labels: Option<u8>,
 ) -> Result<Vec<u8>, LabeledNlriEncodeError> {
     // 1. Validate non-empty label stack
     if prefix.labels.is_empty() {
         return Err(LabeledNlriEncodeError::EmptyLabelStack);
     }
 
-    // Check ADD-PATH capability before encoding path_id
-    if prefix.path_id.is_some() && !add_path {
-        return Err(LabeledNlriEncodeError::AddPathNotNegotiated);
+    // ADD-PATH presence and path_id must agree.
+    match (add_path, prefix.path_id) {
+        (false, Some(_)) => return Err(LabeledNlriEncodeError::AddPathDisabled),
+        (true, None) => return Err(LabeledNlriEncodeError::MissingPathId),
+        _ => {}
     }
 
     let mut output = Vec::new();
 
-    // 2. Write path_id if present (only when ADD-PATH is negotiated)
     if let Some(path_id) = prefix.path_id {
         output.extend_from_slice(&path_id.to_be_bytes());
     }
@@ -795,16 +766,6 @@ pub fn encode_labeled_prefix(
 
         LabeledNlriMode::MultiLabel => {
             // RFC 8277 §2.3: Encode all labels with proper BoS bits
-            // Check peer limit if configured
-            if let Some(peer_max) = peer_max_labels {
-                if prefix.labels.len() > peer_max as usize {
-                    return Err(LabeledNlriEncodeError::LabelCountExceedsPeerLimit {
-                        actual: prefix.labels.len(),
-                        peer_max,
-                    });
-                }
-            }
-
             for (i, label) in prefix.labels.iter().enumerate() {
                 let is_bottom = i == prefix.labels.len() - 1;
                 let encoded = label.encode(is_bottom);
@@ -960,33 +921,22 @@ mod tests {
     #[test]
     fn test_labeled_nlri_config_validation() {
         // Valid config
-        let config = LabeledNlriConfig::try_new(false, LabeledNlriMode::SingleLabel, 16, None);
+        let config = LabeledNlriConfig::try_new(false, LabeledNlriMode::SingleLabel, 16);
         assert!(config.is_ok());
 
         // Invalid max_labels (0)
-        let result = LabeledNlriConfig::try_new(false, LabeledNlriMode::SingleLabel, 0, None);
+        let result = LabeledNlriConfig::try_new(false, LabeledNlriMode::SingleLabel, 0);
         assert!(matches!(
             result,
             Err(LabeledNlriConfigError::InvalidMaxLabels(0))
         ));
 
         // Invalid max_labels (255)
-        let result = LabeledNlriConfig::try_new(false, LabeledNlriMode::SingleLabel, 255, None);
+        let result = LabeledNlriConfig::try_new(false, LabeledNlriMode::SingleLabel, 255);
         assert!(matches!(
             result,
             Err(LabeledNlriConfigError::InvalidMaxLabels(255))
         ));
-
-        // Invalid peer_max_labels (0) - only 0 is rejected per RFC 8277 §2.1
-        let result = LabeledNlriConfig::try_new(false, LabeledNlriMode::MultiLabel, 16, Some(0));
-        assert!(matches!(
-            result,
-            Err(LabeledNlriConfigError::InvalidPeerMaxLabels(0))
-        ));
-
-        // Valid peer_max_labels (1) - RFC 8277 §2.1 allows this
-        let result = LabeledNlriConfig::try_new(false, LabeledNlriMode::MultiLabel, 16, Some(1));
-        assert!(result.is_ok());
     }
 
     #[test]
@@ -996,7 +946,7 @@ mod tests {
         let labeled = LabeledNetworkPrefix::try_new(prefix, labels, None).unwrap();
 
         // SingleLabel mode should succeed
-        let result = encode_labeled_prefix(&labeled, LabeledNlriMode::SingleLabel, false, None);
+        let result = encode_labeled_prefix(&labeled, LabeledNlriMode::SingleLabel, false);
         assert!(result.is_ok());
 
         // Should be: total_bits (48 = 0x30), label (0x05DC11), prefix (0xC00002)
@@ -1014,7 +964,7 @@ mod tests {
         let labeled = LabeledNetworkPrefix::try_new(prefix, labels, None).unwrap();
 
         // SingleLabel mode should fail with multiple labels
-        let result = encode_labeled_prefix(&labeled, LabeledNlriMode::SingleLabel, false, None);
+        let result = encode_labeled_prefix(&labeled, LabeledNlriMode::SingleLabel, false);
         assert!(matches!(
             result,
             Err(LabeledNlriEncodeError::SingleLabelModeWithMultipleLabels { label_count: 2 })
@@ -1031,7 +981,7 @@ mod tests {
         let labeled = LabeledNetworkPrefix::try_new(prefix, labels, None).unwrap();
 
         // MultiLabel mode should succeed
-        let result = encode_labeled_prefix(&labeled, LabeledNlriMode::MultiLabel, false, None);
+        let result = encode_labeled_prefix(&labeled, LabeledNlriMode::MultiLabel, false);
         assert!(result.is_ok());
 
         // Should be: total_bits (72 = 0x48),
@@ -1054,7 +1004,7 @@ mod tests {
         let labeled = LabeledNetworkPrefix::try_new(prefix, labels, Some(123)).unwrap();
 
         // MultiLabel mode with ADD-PATH enabled should succeed
-        let result = encode_labeled_prefix(&labeled, LabeledNlriMode::MultiLabel, true, None);
+        let result = encode_labeled_prefix(&labeled, LabeledNlriMode::MultiLabel, true);
         assert!(result.is_ok());
 
         // Should be: path_id (0x0000007B), total_bits (72 = 0x48),
@@ -1067,6 +1017,18 @@ mod tests {
                 0x00, 0x00, 0x00, 0x7B, 0x48, 0x05, 0xDC, 0x10, 0x05, 0xDC, 0x21, 0xC0, 0x00, 0x02
             ]
         );
+    }
+
+    #[test]
+    fn test_encode_labeled_prefix_add_path_requires_path_id() {
+        let prefix = IpNet::from_str("192.0.2.0/24").unwrap();
+        let labels = SmallVec::from_vec(vec![MplsLabel::try_new(24001).unwrap()]);
+        let labeled = LabeledNetworkPrefix::try_new(prefix, labels, None).unwrap();
+        assert!(matches!(
+            encode_labeled_prefix(&labeled, LabeledNlriMode::SingleLabel, true),
+            Err(LabeledNlriEncodeError::MissingPathId)
+        ));
+        assert!(encode_labeled_prefix(&labeled, LabeledNlriMode::SingleLabel, false).is_ok());
     }
 
     #[test]
@@ -1104,14 +1066,14 @@ mod tests {
         let labeled = LabeledNetworkPrefix::try_new(prefix, labels, Some(123)).unwrap();
 
         // Trying to encode with path_id but add_path=false should fail
-        let result = encode_labeled_prefix(&labeled, LabeledNlriMode::SingleLabel, false, None);
+        let result = encode_labeled_prefix(&labeled, LabeledNlriMode::SingleLabel, false);
         assert!(matches!(
             result,
-            Err(LabeledNlriEncodeError::AddPathNotNegotiated)
+            Err(LabeledNlriEncodeError::AddPathDisabled)
         ));
 
         // With add_path=true it should succeed
-        let result = encode_labeled_prefix(&labeled, LabeledNlriMode::SingleLabel, true, None);
+        let result = encode_labeled_prefix(&labeled, LabeledNlriMode::SingleLabel, true);
         assert!(result.is_ok());
     }
 }
