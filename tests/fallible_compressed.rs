@@ -237,10 +237,10 @@ fn truncated_compressed_streams_error_once() {
 }
 
 #[test]
-fn malformed_record_io_error_is_skippable() {
+fn malformed_record_invalid_prefix_is_skippable() {
     let valid = valid_record();
     let mut bad = valid.clone();
-    bad[20] = 33; // Invalid IPv4 mask: body parsing returns IoError, not a reader failure.
+    bad[20] = 33; // Invalid IPv4 mask: a parse error, not a reader failure.
     let stream = [valid.as_slice(), bad.as_slice(), valid.as_slice()].concat();
     for codec in [Codec::Bzip2, Codec::Gzip] {
         let (compressed, _, _) = codec.compress(&stream);
@@ -251,7 +251,7 @@ fn malformed_record_io_error_is_skippable() {
             assert!(matches!(
                 iter.next(),
                 Some(Err(ParserErrorWithBytes {
-                    error: ParserError::IoError(_),
+                    error: ParserError::InvalidPrefix,
                     ..
                 }))
             ));
@@ -259,6 +259,47 @@ fn malformed_record_io_error_is_skippable() {
             assert!(iter.next().is_none());
         }
     }
+}
+
+#[test]
+fn malformed_record_does_not_stop_default_iterators() {
+    let valid = valid_record();
+    let mut bad = valid.clone();
+    bad[20] = 33; // Invalid IPv4 mask in TABLE_DUMP v1.
+    let stream = [valid.as_slice(), bad.as_slice(), valid.as_slice()].concat();
+    let (compressed, _, _) = Codec::Gzip.compress(&stream);
+    let (file, _) = Codec::Gzip.parser(&compressed);
+    let path = file.path().to_str().unwrap().to_string();
+
+    let records: Vec<_> = BgpkitParser::new(&path)
+        .unwrap()
+        .into_record_iter()
+        .collect();
+    assert_eq!(
+        records.len(),
+        2,
+        "default record iterator skips the bad record"
+    );
+    let elems: Vec<_> = BgpkitParser::new(&path).unwrap().into_elem_iter().collect();
+    assert_eq!(elems.len(), 2, "default elem iterator skips the bad record");
+    let updates: Vec<_> = BgpkitParser::new(&path)
+        .unwrap()
+        .into_update_iter()
+        .collect();
+    assert_eq!(
+        updates.len(),
+        2,
+        "default update iterator skips the bad record"
+    );
+    let routes: Vec<_> = BgpkitParser::new(&path)
+        .unwrap()
+        .into_route_iter()
+        .collect();
+    assert_eq!(
+        routes.len(),
+        2,
+        "default route iterator skips the bad record"
+    );
 }
 
 #[test]

@@ -53,11 +53,12 @@ fn parse_bmp_msg_inner(data: &mut Bytes, add_path: bool) -> Result<BmpMessage, P
     let mut content = data.split_to(content_length);
 
     // Version 4 lets every message type carry TLVs. Route Monitoring frames them itself (the UPDATE
-    // sits inside the BGP Message TLV) and Statistics Report reads its counted stats and ignores the
-    // rest of the body, so those two are served. Everything else is refused: Peer Down's
-    // variable-length data field cannot be separated from a TLV block, and Peer Up, Initiation,
-    // Termination and Route Mirroring hand their TLV values to string-typed version 3 structures that
-    // assume UTF-8 text of a known type. Refusing beats folding TLVs into a field that misreads them.
+    // sits inside the BGP Message TLV), Peer Up keeps its TLV block raw in raw_tlvs, and Statistics
+    // Report reads its counted stats and ignores the rest of the body, so those three are served.
+    // Everything else is refused: Peer Down's variable-length data field cannot be separated from a
+    // TLV block, and Initiation, Termination and Route Mirroring hand their TLV values to string-typed
+    // version 3 structures that assume UTF-8 text of a known type. Refusing beats folding TLVs into
+    // a field that misreads them.
     if common_header.version >= 4
         && !matches!(
             common_header.msg_type,
@@ -223,6 +224,7 @@ mod tests {
             sent_open: open(vec![add_path_capability(AddPathSendReceive::Receive)]),
             received_open: open(vec![add_path_capability(AddPathSendReceive::Send)]),
             tlvs: vec![],
+            raw_tlvs: vec![],
         }
     }
 
@@ -336,8 +338,16 @@ mod tests {
         };
         assert!(
             peer_up.tlvs.is_empty(),
-            "the version 4 TLV block is walked, not decoded into the version 3 string list"
+            "the version 4 TLV block is not decoded into the version 3 string list"
         );
+        assert_eq!(
+            peer_up.raw_tlvs.len(),
+            1,
+            "all version 4 Peer Up TLVs are kept raw"
+        );
+        assert_eq!(peer_up.raw_tlvs[0].tlv_type, 999);
+        assert_eq!(peer_up.raw_tlvs[0].length, 2);
+        assert_eq!(&peer_up.raw_tlvs[0].value[..], &[0x80, 0xFF]);
 
         // A version 4 Route Monitoring with ADD-PATH path identifiers needs an explicit add_path.
         let update = add_path_update(&PATH_IDS);

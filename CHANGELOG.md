@@ -8,6 +8,11 @@ All notable changes to this project will be documented in this file.
 
 * **Session and speaker-side helpers removed from the parser** (breaking): `BmpSession` and `parse_bmp_msg_with_session` are removed; callers pass ADD-PATH explicitly with `parse_bmp_msg_with_add_path(data, add_path)` (and `parse_bmp_msg` still defaults to `false`). `models::role` and `validate_role_pairs` are removed; `models::BgpRole` is now the `models::capabilities::BgpRole` type re-exported at the same path with `From<BgpRole> for u8` (its `TryFrom<u8>` error is `ParserError`). MPLS peer-negotiated label limits are removed: `LabeledNlriConfig::peer_max_labels`, `LabeledNlriConfigError::InvalidPeerMaxLabels`, `LabeledNlriEncodeError::LabelCountExceedsPeerLimit`, and `ParserError::PeerMaxLabelsExceeded` are gone; `LabeledNlriConfig::try_new` and `encode_labeled_prefix` drop the `peer_max_labels` argument; `AddPathNotNegotiated` is renamed to `AddPathDisabled`, and `MissingPathId` is added for `add_path = true` with no path identifier. `AttributeValue::LocalPreference` is now classified as well-known discretionary (RFC 4271 §5.1.5). `Bgp4MpMessage::encode` rejects mixed peer/local IP address families instead of writing corrupt bytes. `MrtUpdatesEncoder` documents its placeholder local ASN/IP defaults and adds `with_local_asn` / `with_local_ip` ([#429](https://github.com/bgpkit/bgpkit-parser/pull/429) by @digizeph).
 
+### Fixed
+
+* **BMP version 4 Peer Up TLVs preserved**: version 4 Peer Up TLVs are now kept verbatim in `PeerUpNotification::raw_tlvs` (`serde(default)` keeps older serialized payloads deserializable) instead of being parsed and dropped. Serialized version 3 Peer Up JSON now includes an empty `raw_tlvs` field, and downstream struct literals need the new field ([#430](https://github.com/bgpkit/bgpkit-parser/pull/430) by @digizeph).
+* **Address and prefix errors are classified, not I/O failures**: `ReadUtils::read_address` now returns `Result<IpAddr, ParserError>` (`TruncatedMsg` instead of `io::Error`), and invalid prefix masks return `ParserError::InvalidPrefix`, which the record iterator skips (with core-dump logging) instead of stopping the stream ([#430](https://github.com/bgpkit/bgpkit-parser/pull/430) by @digizeph).
+
 ## v0.26.0 - 2026-12-23
 
 ### Added

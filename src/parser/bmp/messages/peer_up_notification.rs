@@ -2,6 +2,7 @@ use crate::bgp::parse_bgp_message;
 use crate::models::capabilities::BgpCapabilityType;
 use crate::models::*;
 use crate::parser::bmp::error::ParserBmpError;
+use crate::parser::bmp::messages::tlv::BmpTlv;
 use crate::parser::bmp::messages::BmpPeerType;
 use crate::parser::ReadUtils;
 use bytes::{Buf, Bytes};
@@ -17,7 +18,13 @@ pub struct PeerUpNotification {
     pub remote_port: u16,
     pub sent_open: BgpMessage,
     pub received_open: BgpMessage,
+    /// Version 3 Peer Up TLVs decoded into strings.
     pub tlvs: Vec<PeerUpNotificationTlv>,
+    /// Version 4 Peer Up TLVs kept as raw bytes. Empty for version 3.
+    ///
+    /// `serde(default)` keeps a payload serialized before this field existed deserializable.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub raw_tlvs: Vec<BmpTlv>,
 }
 
 /// BMP Peer Up Message TLV Type
@@ -57,7 +64,7 @@ enum TlvStyle {
     /// Version 3: type/length/value tuples this crate decodes into strings.
     Version3,
     /// Version 4: the same type/length/value framing, but the values are opaque and may be binary,
-    /// so they are walked and dropped rather than decoded.
+    /// so they are kept raw in `raw_tlvs` rather than decoded as text.
     Version4,
 }
 
@@ -73,9 +80,8 @@ pub fn parse_peer_up_notification(
 /// Parse a version 4 Peer Up: the fields up to the two OPENs are unchanged, and the TLV block that
 /// follows is walked by its declared lengths instead of being decoded into strings.
 ///
-/// The version 4 TLVs are walked and dropped: this struct has no version 4 TLV field yet, and a
-/// message that carried them reports an empty [`PeerUpNotification::tlvs`]. They can only be recovered
-/// by the caller that framed the message, since the OPENs in between are variable length.
+/// The version 4 TLVs are preserved verbatim in [`PeerUpNotification::raw_tlvs`]; the decoded-string
+/// [`PeerUpNotification::tlvs`] stays empty for version 4.
 pub fn parse_peer_up_notification_v4(
     data: &mut Bytes,
     afi: &Afi,
@@ -163,9 +169,9 @@ fn parse_peer_up_notification_inner(
     }
 
     if tlv_style == TlvStyle::Version4 {
-        // Walk the block by its own lengths so a binary value cannot be read as text, and drop it:
-        // this parser has no version 4 TLV type yet.
-        crate::parser::bmp::messages::tlv::parse_bmp_tlvs(data)?;
+        // Walk the block by its own lengths so a binary value cannot be read as text, and keep
+        // every TLV raw: version 4 Peer Up TLVs are opaque bytes.
+        let raw_tlvs = crate::parser::bmp::messages::tlv::parse_bmp_tlvs(data)?;
         return Ok(PeerUpNotification {
             local_addr,
             local_port,
@@ -173,6 +179,7 @@ fn parse_peer_up_notification_inner(
             sent_open,
             received_open,
             tlvs: Vec::new(),
+            raw_tlvs,
         });
     }
 
@@ -234,6 +241,7 @@ fn parse_peer_up_notification_inner(
         sent_open,
         received_open,
         tlvs,
+        raw_tlvs: Vec::new(),
     })
 }
 
