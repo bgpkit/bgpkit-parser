@@ -198,12 +198,26 @@ impl RibEntry {
         include_path_id: bool,
         bytes: &mut BytesMut,
     ) -> Result<(), EncodingError> {
+        let path_id = match (include_path_id, self.path_id) {
+            (true, Some(path_id)) => Some(path_id),
+            (true, None) => {
+                return Err(EncodingError::unencodable(
+                    "TABLE_DUMP_V2 RIB entry",
+                    "ADD-PATH RIB subtype requires a path identifier on every entry",
+                ))
+            }
+            (false, Some(_)) => {
+                return Err(EncodingError::unencodable(
+                    "TABLE_DUMP_V2 RIB entry",
+                    "path identifier present on a RIB entry whose subtype is not ADD-PATH",
+                ))
+            }
+            (false, None) => None,
+        };
         bytes.put_u16(self.peer_index);
         bytes.put_u32(self.originated_time);
-        if include_path_id {
-            if let Some(path_id) = self.path_id {
-                bytes.put_u32(path_id);
-            }
+        if let Some(path_id) = path_id {
+            bytes.put_u32(path_id);
         }
         with_u16_len(bytes, "RIB entry attribute length", |b| {
             self.attributes.encode_to(AsnLength::Bits32, b)
@@ -284,6 +298,70 @@ mod tests {
         assert_eq!(encoded.read_u32().unwrap(), 42);
         let attr_len = encoded.read_u16().unwrap() as usize;
         assert_eq!(encoded.remaining(), attr_len);
+    }
+
+    #[test]
+    fn test_rib_afi_entries_encode_rejects_missing_path_id_for_add_path_type() {
+        use crate::models::{AttributeValue, Attributes, Origin};
+
+        let mut attributes = Attributes::default();
+        attributes.add_attr(AttributeValue::Origin(Origin::IGP).into());
+
+        let rib = RibAfiEntries {
+            rib_type: TableDumpV2Type::RibIpv4UnicastAddPath,
+            sequence_number: 7,
+            prefix: NetworkPrefix::from_str("10.0.0.0/24").unwrap(),
+            rib_entries: vec![RibEntry {
+                peer_index: 3,
+                originated_time: 12345,
+                path_id: None,
+                attributes,
+            }],
+        };
+
+        let err = rib.encode().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EncodingError::Unencodable {
+                    field: "TABLE_DUMP_V2 RIB entry",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_rib_afi_entries_encode_rejects_path_id_for_non_add_path_type() {
+        use crate::models::{AttributeValue, Attributes, Origin};
+
+        let mut attributes = Attributes::default();
+        attributes.add_attr(AttributeValue::Origin(Origin::IGP).into());
+
+        let rib = RibAfiEntries {
+            rib_type: TableDumpV2Type::RibIpv4Unicast,
+            sequence_number: 7,
+            prefix: NetworkPrefix::from_str("10.0.0.0/24").unwrap(),
+            rib_entries: vec![RibEntry {
+                peer_index: 3,
+                originated_time: 12345,
+                path_id: Some(42),
+                attributes,
+            }],
+        };
+
+        let err = rib.encode().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EncodingError::Unencodable {
+                    field: "TABLE_DUMP_V2 RIB entry",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]
