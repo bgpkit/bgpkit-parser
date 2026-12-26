@@ -18,6 +18,10 @@ All notable changes to this project will be documented in this file.
 * **BMP version 4 Peer Up TLVs preserved**: version 4 Peer Up TLVs are now kept verbatim in `PeerUpNotification::raw_tlvs` (`serde(default)` keeps older serialized payloads deserializable) instead of being parsed and dropped. Serialized version 3 Peer Up JSON now includes an empty `raw_tlvs` field, and downstream struct literals need the new field ([#430](https://github.com/bgpkit/bgpkit-parser/pull/430) by @digizeph).
 * **Address and prefix errors are classified, not I/O failures**: `ReadUtils::read_address` now returns `Result<IpAddr, ParserError>` (`TruncatedMsg` instead of `io::Error`), and invalid prefix masks return `ParserError::InvalidPrefix`, which the record iterator skips (with core-dump logging) instead of stopping the stream ([#430](https://github.com/bgpkit/bgpkit-parser/pull/430) by @digizeph).
 
+### Dependencies
+
+* **Updated `oneio` dependency from 0.28 to 0.28.2** ([#434](https://github.com/bgpkit/bgpkit-parser/pull/434) by @digizeph): fixes multi-stream decompression in concatenated gzip, bzip2, xz and async zstd inputs (for example RouteViews `pbzip2` dumps made of many 900,000-byte bzip2 streams), where only the first member was read, and brings oneio's quick-xml, sha2 and hmac dependency updates.
+
 ## v0.26.0 - 2026-12-23
 
 ### Added
