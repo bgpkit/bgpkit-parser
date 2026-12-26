@@ -7,7 +7,6 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 * **RFC 4271bis high-priority validation gaps closed**: `BgpValidationWarning` gains `OpenHoldTimeUnacceptable { hold_time }` (`open_hold_time_unacceptable`, `SessionReset`) for OPEN Hold Time values 1 and 2 (RFC 4271 §4.2 / §6.2; RFC 4271bis §5.2 / §8.3), with a `bgp.open.hold_time` diagnostic span. Unknown and reserved (type 0) attributes with the Optional bit clear now emit `UnrecognizedWellKnownAttribute` (`TreatAsWithdraw`; RFC 4271 §6.3, RFC 7606 §3(e), RFC 4271bis §8.4.4). `AS4_AGGREGATOR` must be 8 octets (RFC 6793 §6); non-8-octet values stay as lossless `AttributeValue::Raw` with an `OptionalAttributeError` (`AttributeDiscard`) and no aggregator projection. Exhaustive `BgpValidationWarning` matches and `BgpValidationWarning.ts` consumers need the new arm; a malformed `AS4_AGGREGATOR` no longer decodes to a typed `As4Aggregator` ([#431](https://github.com/bgpkit/bgpkit-parser/pull/431) by @digizeph).
->>>>>>> f045db0 (docs(changelog): record #431 under Unreleased)
 
 ### Changed
 
