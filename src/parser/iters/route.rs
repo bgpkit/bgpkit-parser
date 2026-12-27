@@ -445,11 +445,7 @@ fn parse_bgp_message_routes(
     let msg_type = BgpMessageType::try_from(data.read_u8()?)
         .map_err(|_| ParserError::ParseError("Unknown BGP Message Type".to_string()))?;
 
-    if matches!(msg_type, BgpMessageType::OPEN | BgpMessageType::KEEPALIVE) && length > 4096 {
-        return Err(ParserError::ParseError(format!(
-            "BGP {msg_type:?} message length {length} exceeds maximum allowed 4096 bytes (RFC 8654)"
-        )));
-    }
+    crate::parser::bgp::messages::validate_bgp_message_length(msg_type, length)?;
 
     let bgp_msg_length = bgp_body_length(length, data.remaining());
     let msg_data = data.split_to(bgp_msg_length);
@@ -1739,19 +1735,16 @@ mod tests {
         )
         .is_err());
 
-        let routes = collect_route_record_iter(
-            parse_bgp_message_routes(
-                raw_bgp_message(30, BgpMessageType::KEEPALIVE, &[]),
-                false,
-                &AsnLength::Bits16,
-                1_700_000_000.0,
-                "192.0.2.1".parse().unwrap(),
-                Asn::new_16bit(64496),
-            )
-            .unwrap(),
+        // RFC 4271 section 4.4: a KEEPALIVE is the 19-octet header only.
+        assert!(parse_bgp_message_routes(
+            raw_bgp_message(30, BgpMessageType::KEEPALIVE, &[0; 11]),
+            false,
+            &AsnLength::Bits16,
+            1_700_000_000.0,
+            "192.0.2.1".parse().unwrap(),
+            Asn::new_16bit(64496),
         )
-        .unwrap();
-        assert!(routes.is_empty());
+        .is_err());
 
         let routes = collect_route_record_iter(
             parse_bgp_message_routes(

@@ -91,6 +91,28 @@ pub(crate) fn warn_on_body_length_mismatch(declared: usize, available: usize) {
     }
 }
 
+/// Validate a BGP message header's `length` against its message type's own limits.
+///
+/// Both the owned parser and the route iterator call this so they reject the same lengths with
+/// the same message. RFC 8654 raises the maximum to 65535 octets for UPDATE, NOTIFICATION and
+/// ROUTE-REFRESH only: OPEN stays at 4096 octets, and RFC 4271 section 4.4 fixes KEEPALIVE at the
+/// 19-octet header alone, so a longer KEEPALIVE has no body to decode and must not be accepted as
+/// an empty one.
+pub(crate) fn validate_bgp_message_length(
+    msg_type: BgpMessageType,
+    length: u16,
+) -> Result<(), ParserError> {
+    match msg_type {
+        BgpMessageType::OPEN if length > 4096 => Err(ParserError::ParseError(format!(
+            "BGP OPEN message length {length} exceeds maximum allowed 4096 bytes (RFC 8654)"
+        ))),
+        BgpMessageType::KEEPALIVE if length != 19 => Err(ParserError::ParseError(format!(
+            "BGP KEEPALIVE message length {length} must be 19 bytes (RFC 4271 §4.4)"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// BGP message
 ///
 /// Format:
@@ -153,26 +175,7 @@ pub fn parse_bgp_message(
     };
 
     // Additional validation for OPEN and KEEPALIVE messages per RFC 8654
-    // These message types cannot exceed 4096 bytes even with extended message capability
-    match msg_type {
-        BgpMessageType::OPEN | BgpMessageType::KEEPALIVE => {
-            if length > 4096 {
-                return Err(ParserError::ParseError(format!(
-                    "BGP {} message length {} exceeds maximum allowed 4096 bytes (RFC 8654)",
-                    match msg_type {
-                        BgpMessageType::OPEN => "OPEN",
-                        BgpMessageType::KEEPALIVE => "KEEPALIVE",
-                        _ => unreachable!("only OPEN and KEEPALIVE take this length check"),
-                    },
-                    length
-                )));
-            }
-        }
-        BgpMessageType::UPDATE | BgpMessageType::NOTIFICATION | BgpMessageType::ROUTE_REFRESH => {
-            // These can be extended messages up to 65535 bytes when capability is negotiated
-            // Since we're parsing MRT data, we allow extended lengths
-        }
-    }
+    validate_bgp_message_length(msg_type, length)?;
 
     let bgp_msg_length = bgp_body_length(length, data.remaining());
     let mut msg_data = data.split_to(bgp_msg_length);
@@ -1336,6 +1339,40 @@ mod tests {
     }
 
     #[test]
+    fn test_keepalive_message_length_must_be_19() {
+        // RFC 4271 section 4.4: a KEEPALIVE is the 19-octet header and nothing else.
+        let keepalive = |length: u16, body_len: usize| {
+            let mut bytes = BytesMut::new();
+            bytes.put_slice(&[0xFF; 16]);
+            bytes.put_u16(length);
+            bytes.put_u8(BgpMessageType::KEEPALIVE as u8);
+            bytes.put_slice(&vec![0u8; body_len]);
+            bytes.freeze()
+        };
+
+        let mut data = keepalive(19, 0);
+        assert_eq!(
+            parse_bgp_message(&mut data, false, &AsnLength::Bits16).unwrap(),
+            BgpMessage::KeepAlive
+        );
+
+        // A body is rejected instead of silently discarded, up to the old 4096-octet ceiling
+        // and past it (RFC 8654 leaves KEEPALIVE out of extended messages).
+        for (length, body_len) in [(20u16, 1usize), (30, 11), (4096, 4077), (4864, 4845)] {
+            let mut data = keepalive(length, body_len);
+            let err = parse_bgp_message(&mut data, false, &AsnLength::Bits16)
+                .expect_err("KEEPALIVE longer than 19 octets must be rejected");
+            match err {
+                ParserError::ParseError(msg) => {
+                    assert!(msg.contains("BGP KEEPALIVE message length"), "{msg}");
+                    assert!(msg.contains("must be 19 bytes"), "{msg}");
+                }
+                other => panic!("expected ParseError, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn test_attribute_length_overflow_protection() {
         // Test that large attribute length values are handled correctly
         // without causing overflow issues
@@ -1733,13 +1770,13 @@ mod tests {
             assert!(msg.contains("4096 bytes"));
         }
 
-        // Test KEEPALIVE message exceeding 4096 bytes (should fail)
+        // Test KEEPALIVE message longer than 19 octets (should fail)
         let bytes = Bytes::from_static(&[
             0x00, 0x00, 0x00, 0x00, // marker
             0x00, 0x00, 0x00, 0x00, // marker
             0x00, 0x00, 0x00, 0x00, // marker
             0x00, 0x00, 0x00, 0x00, // marker
-            0x13, 0x00, // length = 4864 (0x1300) (exceeds 4096 for KEEPALIVE)
+            0x13, 0x00, // length = 4864 (0x1300) (exceeds 19 for KEEPALIVE)
             0x04, // type = KEEPALIVE
         ]);
         let mut data = bytes.clone();
@@ -1747,7 +1784,7 @@ mod tests {
         assert!(result.is_err());
         if let Err(ParserError::ParseError(msg)) = result {
             assert!(msg.contains("BGP KEEPALIVE message length"));
-            assert!(msg.contains("4096 bytes"));
+            assert!(msg.contains("must be 19 bytes"));
         }
 
         // Test message exceeding 65535 bytes (maximum allowed)
@@ -1927,7 +1964,7 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, // marker
             0x00, 0x00, 0x00, 0x00, // marker
             0x00, 0x00, 0x00, 0x00, // marker
-            0x20, 0x01, // length = 8193 (exceeds 4096 for KEEPALIVE)
+            0x20, 0x01, // length = 8193 (exceeds 19 for KEEPALIVE)
             0x04, // type = KEEPALIVE
         ]);
         let mut data = bytes.clone();
@@ -1935,7 +1972,7 @@ mod tests {
         assert!(result.is_err());
         if let Err(ParserError::ParseError(msg)) = result {
             assert!(msg.contains("BGP KEEPALIVE message length"));
-            assert!(msg.contains("exceeds maximum allowed 4096 bytes"));
+            assert!(msg.contains("must be 19 bytes"));
         }
     }
 
