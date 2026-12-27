@@ -37,16 +37,6 @@ pub fn parse_table_dump_v2_message(
             // peer index table type
             TableDumpV2Message::PeerIndexTable(parse_peer_index_table(&mut input)?)
         }
-        TableDumpV2Type::RibIpv4Unicast
-        | TableDumpV2Type::RibIpv4Multicast
-        | TableDumpV2Type::RibIpv6Unicast
-        | TableDumpV2Type::RibIpv6Multicast
-        | TableDumpV2Type::RibIpv4UnicastAddPath
-        | TableDumpV2Type::RibIpv4MulticastAddPath
-        | TableDumpV2Type::RibIpv6UnicastAddPath
-        | TableDumpV2Type::RibIpv6MulticastAddPath => {
-            TableDumpV2Message::RibAfi(parse_rib_afi_entries(&mut input, v2_type)?)
-        }
         TableDumpV2Type::RibGeneric | TableDumpV2Type::RibGenericAddPath => {
             return Err(ParserError::Unsupported(
                 "TableDumpV2 RibGeneric is not currently supported".to_string(),
@@ -55,6 +45,8 @@ pub fn parse_table_dump_v2_message(
         TableDumpV2Type::GeoPeerTable => {
             TableDumpV2Message::GeoPeerTable(parse_geo_peer_table(&mut input)?)
         }
+        // The remaining subtypes are the eight RIB_AFI variants.
+        _ => TableDumpV2Message::RibAfi(parse_rib_afi_entries(&mut input, v2_type)?),
     };
 
     Ok(msg)

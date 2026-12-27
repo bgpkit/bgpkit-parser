@@ -1,5 +1,5 @@
 use crate::error::EncodingError;
-use crate::models::{AsnLength, Bgp4MpEnum, Bgp4MpType, MrtMessage, TableDumpV2Message};
+use crate::models::{Bgp4MpEnum, MrtMessage, TableDumpV2Message};
 use bytes::Bytes;
 
 pub(crate) mod bgp4mp;
@@ -28,34 +28,17 @@ impl MrtMessage {
                 TableDumpV2Message::GeoPeerTable(g) => g.encode()?,
             },
             MrtMessage::Bgp4Mp(m) => {
-                let msg_type = Bgp4MpType::try_from(sub_type).map_err(|_| {
-                    EncodingError::unencodable(
-                        "BGP4MP subtype",
-                        format!("invalid subtype {sub_type}"),
-                    )
-                })?;
+                let asn_len =
+                    crate::parser::mrt::frame::bgp4mp_asn_len(sub_type).ok_or_else(|| {
+                        EncodingError::unencodable(
+                            "BGP4MP subtype",
+                            format!("invalid subtype {sub_type}"),
+                        )
+                    })?;
 
                 match m {
-                    Bgp4MpEnum::StateChange(msg) => {
-                        let asn_len = match matches!(msg_type, Bgp4MpType::StateChangeAs4) {
-                            true => AsnLength::Bits32,
-                            false => AsnLength::Bits16,
-                        };
-                        msg.encode(asn_len)
-                    }
-                    Bgp4MpEnum::Message(msg) => {
-                        let asn_len = match matches!(
-                            msg_type,
-                            Bgp4MpType::MessageAs4
-                                | Bgp4MpType::MessageAs4Addpath
-                                | Bgp4MpType::MessageLocalAs4Addpath
-                                | Bgp4MpType::MessageAs4Local
-                        ) {
-                            true => AsnLength::Bits32,
-                            false => AsnLength::Bits16,
-                        };
-                        msg.encode(asn_len)?
-                    }
+                    Bgp4MpEnum::StateChange(msg) => msg.encode(asn_len),
+                    Bgp4MpEnum::Message(msg) => msg.encode(asn_len)?,
                 }
             }
             MrtMessage::LegacyBgp(m) => {
@@ -70,7 +53,9 @@ impl MrtMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Asn, Bgp4MpMessage, BgpMessage, GeoPeerTable, TableDumpV2Type};
+    use crate::models::{
+        Asn, Bgp4MpMessage, Bgp4MpType, BgpMessage, GeoPeerTable, TableDumpV2Type,
+    };
     use std::net::Ipv4Addr;
     use std::str::FromStr;
 

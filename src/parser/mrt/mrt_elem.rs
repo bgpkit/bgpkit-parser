@@ -976,24 +976,12 @@ impl From<&BgpElem> for Attributes {
             }
         }
 
-        attributes.extend(values.into_iter().map(|value| {
-            // Elements carry values without the original wire flags. Use the
-            // four-octet ASN width of MRT exports when sizing AS_PATH.
-            let len = match &value {
-                AttributeValue::Communities(v) => v.len() * 4,
-                AttributeValue::ExtendedCommunities(v) => v.len() * 8,
-                AttributeValue::LargeCommunities(v) => v.len() * 12,
-                AttributeValue::Ipv6AddressSpecificExtendedCommunities(v) => v.len() * 20,
-                AttributeValue::AsPath(path) => path.segments.iter().map(|s| 2 + 4 * s.len()).sum(),
-                AttributeValue::Unknown(raw) | AttributeValue::Deprecated(raw) => raw.bytes.len(),
-                _ => 0,
-            };
-            let mut attr = Attribute::from(value);
-            if len > u8::MAX as usize {
-                attr.flag.insert(AttrFlags::EXTENDED);
-            }
-            attr
-        }));
+        // Elements carry values without the original wire flags. MRT exports use
+        // the four-octet ASN width when sizing AS_PATH, and `promote_extended_flags`
+        // sets the EXTENDED length flag on every attribute whose value no longer
+        // fits in a one-octet length at that width.
+        attributes.extend(values.into_iter().map(Attribute::from));
+        attributes.promote_extended_flags(AsnLength::Bits32);
         attributes
     }
 }
@@ -1842,5 +1830,51 @@ mod tests {
             );
             assert_eq!(relevant.path().unwrap().to_string(), "3356 400644");
         }
+    }
+
+    #[test]
+    fn test_elem_to_attributes_promotes_extended_flag_for_long_as_path() {
+        // 64 four-octet ASNs encode to 2 + 64 * 4 = 258 octets, past the
+        // one-octet length field, so the AS_PATH attribute must carry EXTENDED.
+        let seq: Vec<u32> = (0..64).map(|i| 65000 + i).collect();
+        let elem = BgpElem {
+            timestamp: 0.0,
+            elem_type: ElemType::ANNOUNCE,
+            peer_ip: IpAddr::from_str("10.0.0.1").unwrap(),
+            peer_asn: Asn::new_32bit(65000),
+            peer_bgp_id: None,
+            prefix: NetworkPrefix::from_str("10.0.1.0/24").unwrap(),
+            next_hop: Some(IpAddr::from_str("10.0.0.2").unwrap()),
+            as_path: Some(AsPath::from_sequence(seq)),
+            origin: Some(Origin::IGP),
+            origin_asns: None,
+            local_pref: None,
+            med: None,
+            communities: None,
+            atomic: false,
+            aggr_asn: None,
+            aggr_ip: None,
+            only_to_customer: None,
+            unknown: None,
+            deprecated: None,
+        };
+
+        let attributes = Attributes::from(&elem);
+        let as_path = attributes
+            .get_attr(AttrType::AS_PATH)
+            .expect("AS_PATH attribute");
+        assert!(
+            as_path.is_extended(),
+            "AS_PATH must use the extended length flag"
+        );
+
+        // A short AS_PATH stays within one length octet and keeps the plain flag.
+        let mut short = elem;
+        short.as_path = Some(AsPath::from_sequence(vec![65000u32, 65001]));
+        let attributes = Attributes::from(&short);
+        let as_path = attributes
+            .get_attr(AttrType::AS_PATH)
+            .expect("AS_PATH attribute");
+        assert!(!as_path.is_extended());
     }
 }

@@ -9,44 +9,11 @@ use crate::ParserError;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use log::warn;
 
-fn extract_afi_safi_from_rib_type(rib_type: &TableDumpV2Type) -> Result<(Afi, Safi), ParserError> {
-    let afi: Afi;
-    let safi: Safi;
-    match rib_type {
-        TableDumpV2Type::RibIpv4Unicast | TableDumpV2Type::RibIpv4UnicastAddPath => {
-            afi = Afi::Ipv4;
-            safi = Safi::Unicast
-        }
-        TableDumpV2Type::RibIpv4Multicast | TableDumpV2Type::RibIpv4MulticastAddPath => {
-            afi = Afi::Ipv4;
-            safi = Safi::Multicast
-        }
-        TableDumpV2Type::RibIpv6Unicast | TableDumpV2Type::RibIpv6UnicastAddPath => {
-            afi = Afi::Ipv6;
-            safi = Safi::Unicast
-        }
-        TableDumpV2Type::RibIpv6Multicast | TableDumpV2Type::RibIpv6MulticastAddPath => {
-            afi = Afi::Ipv6;
-            safi = Safi::Multicast
-        }
-        _ => {
-            return Err(ParserError::ParseError(format!(
-                "wrong RIB type for parsing: {rib_type:?}"
-            )))
-        }
-    };
-
-    Ok((afi, safi))
-}
-
-fn is_add_path_rib_type(rib_type: TableDumpV2Type) -> bool {
-    matches!(
-        rib_type,
-        TableDumpV2Type::RibIpv4UnicastAddPath
-            | TableDumpV2Type::RibIpv4MulticastAddPath
-            | TableDumpV2Type::RibIpv6UnicastAddPath
-            | TableDumpV2Type::RibIpv6MulticastAddPath
-    )
+fn extract_afi_safi_from_rib_type(
+    rib_type: &TableDumpV2Type,
+) -> Result<(Afi, Safi, bool), ParserError> {
+    crate::parser::mrt::frame::rib_afi_safi(*rib_type)
+        .ok_or_else(|| ParserError::ParseError(format!("wrong RIB type for parsing: {rib_type:?}")))
 }
 
 pub(crate) const fn rib_entry_min_len(is_add_path: bool) -> usize {
@@ -60,8 +27,7 @@ pub fn parse_rib_afi_entries(
     data: &mut Bytes,
     rib_type: TableDumpV2Type,
 ) -> Result<RibAfiEntries, ParserError> {
-    let (afi, safi) = extract_afi_safi_from_rib_type(&rib_type)?;
-    let is_add_path = is_add_path_rib_type(rib_type);
+    let (afi, safi, is_add_path) = extract_afi_safi_from_rib_type(&rib_type)?;
 
     let sequence_number = data.read_u32()?;
 
@@ -169,7 +135,8 @@ pub fn parse_rib_entry(
 impl RibAfiEntries {
     pub fn encode(&self) -> Result<Bytes, EncodingError> {
         let mut bytes = BytesMut::new();
-        let is_add_path = is_add_path_rib_type(self.rib_type);
+        let is_add_path =
+            crate::parser::mrt::frame::rib_afi_safi(self.rib_type).is_some_and(|(_, _, a)| a);
 
         bytes.put_u32(self.sequence_number);
         bytes.extend(self.prefix.encode());
@@ -233,47 +200,26 @@ mod tests {
 
     #[test]
     fn test_extract_afi_safi_from_rib_type() {
-        let rib_type = TableDumpV2Type::RibIpv4Unicast;
-        let (afi, safi) = extract_afi_safi_from_rib_type(&rib_type).unwrap();
-        assert_eq!(afi, Afi::Ipv4);
-        assert_eq!(safi, Safi::Unicast);
+        use TableDumpV2Type::*;
+        let cases = [
+            (RibIpv4Unicast, Afi::Ipv4, Safi::Unicast, false),
+            (RibIpv4Multicast, Afi::Ipv4, Safi::Multicast, false),
+            (RibIpv6Unicast, Afi::Ipv6, Safi::Unicast, false),
+            (RibIpv6Multicast, Afi::Ipv6, Safi::Multicast, false),
+            (RibIpv4UnicastAddPath, Afi::Ipv4, Safi::Unicast, true),
+            (RibIpv4MulticastAddPath, Afi::Ipv4, Safi::Multicast, true),
+            (RibIpv6UnicastAddPath, Afi::Ipv6, Safi::Unicast, true),
+            (RibIpv6MulticastAddPath, Afi::Ipv6, Safi::Multicast, true),
+        ];
+        for (rib_type, afi, safi, add_path) in cases {
+            assert_eq!(
+                extract_afi_safi_from_rib_type(&rib_type).unwrap(),
+                (afi, safi, add_path),
+                "{rib_type:?}"
+            );
+        }
 
-        let rib_type = TableDumpV2Type::RibIpv4Multicast;
-        let (afi, safi) = extract_afi_safi_from_rib_type(&rib_type).unwrap();
-        assert_eq!(afi, Afi::Ipv4);
-        assert_eq!(safi, Safi::Multicast);
-
-        let rib_type = TableDumpV2Type::RibIpv6Unicast;
-        let (afi, safi) = extract_afi_safi_from_rib_type(&rib_type).unwrap();
-        assert_eq!(afi, Afi::Ipv6);
-        assert_eq!(safi, Safi::Unicast);
-
-        let rib_type = TableDumpV2Type::RibIpv6Multicast;
-        let (afi, safi) = extract_afi_safi_from_rib_type(&rib_type).unwrap();
-        assert_eq!(afi, Afi::Ipv6);
-        assert_eq!(safi, Safi::Multicast);
-
-        let rib_type = TableDumpV2Type::RibIpv4UnicastAddPath;
-        let (afi, safi) = extract_afi_safi_from_rib_type(&rib_type).unwrap();
-        assert_eq!(afi, Afi::Ipv4);
-        assert_eq!(safi, Safi::Unicast);
-
-        let rib_type = TableDumpV2Type::RibIpv4MulticastAddPath;
-        let (afi, safi) = extract_afi_safi_from_rib_type(&rib_type).unwrap();
-        assert_eq!(afi, Afi::Ipv4);
-        assert_eq!(safi, Safi::Multicast);
-
-        let rib_type = TableDumpV2Type::RibIpv6UnicastAddPath;
-        let (afi, safi) = extract_afi_safi_from_rib_type(&rib_type).unwrap();
-        assert_eq!(afi, Afi::Ipv6);
-        assert_eq!(safi, Safi::Unicast);
-
-        let rib_type = TableDumpV2Type::RibIpv6MulticastAddPath;
-        let (afi, safi) = extract_afi_safi_from_rib_type(&rib_type).unwrap();
-        assert_eq!(afi, Afi::Ipv6);
-        assert_eq!(safi, Safi::Multicast);
-
-        let rib_type = TableDumpV2Type::RibGeneric;
+        let rib_type = RibGeneric;
         let res = extract_afi_safi_from_rib_type(&rib_type);
         assert!(res.is_err());
     }

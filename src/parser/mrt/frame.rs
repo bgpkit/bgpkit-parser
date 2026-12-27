@@ -26,7 +26,7 @@
 
 use crate::error::ParserError;
 use crate::models::{
-    Afi, Asn, AsnLength, Bgp4MpType, CommonHeader, EntryType, NetworkPrefix, TableDumpV2Type,
+    Afi, Asn, AsnLength, Bgp4MpType, CommonHeader, EntryType, NetworkPrefix, Safi, TableDumpV2Type,
 };
 use crate::parser::mrt::mrt_header::{frame_common_header_captured, HeaderBuf};
 use crate::parser::ReadUtils;
@@ -291,25 +291,38 @@ pub(crate) const FLAG_AFI_IPV6: u8 = 1 << 0;
 pub(crate) const FLAG_SAFI_MULTICAST: u8 = 1 << 1;
 pub(crate) const FLAG_ADD_PATH: u8 = 1 << 2;
 
+/// AFI, SAFI and ADD-PATH state of a `TABLE_DUMP_V2` RIB subtype; `None` for
+/// the non-RIB subtypes.
+pub(crate) fn rib_afi_safi(v2_type: TableDumpV2Type) -> Option<(Afi, Safi, bool)> {
+    use TableDumpV2Type::*;
+    Some(match v2_type {
+        RibIpv4Unicast => (Afi::Ipv4, Safi::Unicast, false),
+        RibIpv4Multicast => (Afi::Ipv4, Safi::Multicast, false),
+        RibIpv6Unicast => (Afi::Ipv6, Safi::Unicast, false),
+        RibIpv6Multicast => (Afi::Ipv6, Safi::Multicast, false),
+        RibIpv4UnicastAddPath => (Afi::Ipv4, Safi::Unicast, true),
+        RibIpv4MulticastAddPath => (Afi::Ipv4, Safi::Multicast, true),
+        RibIpv6UnicastAddPath => (Afi::Ipv6, Safi::Unicast, true),
+        RibIpv6MulticastAddPath => (Afi::Ipv6, Safi::Multicast, true),
+        _ => return None,
+    })
+}
+
 /// AFI and flag byte for a RIB subtype. `None` for non-RIB subtypes.
 #[inline]
 pub(crate) fn rib_flags(v2_type: TableDumpV2Type) -> Option<(Afi, u8)> {
-    match v2_type {
-        TableDumpV2Type::RibIpv4Unicast => Some((Afi::Ipv4, 0)),
-        TableDumpV2Type::RibIpv4Multicast => Some((Afi::Ipv4, FLAG_SAFI_MULTICAST)),
-        TableDumpV2Type::RibIpv6Unicast => Some((Afi::Ipv6, FLAG_AFI_IPV6)),
-        TableDumpV2Type::RibIpv6Multicast => Some((Afi::Ipv6, FLAG_AFI_IPV6 | FLAG_SAFI_MULTICAST)),
-        TableDumpV2Type::RibIpv4UnicastAddPath => Some((Afi::Ipv4, FLAG_ADD_PATH)),
-        TableDumpV2Type::RibIpv4MulticastAddPath => {
-            Some((Afi::Ipv4, FLAG_SAFI_MULTICAST | FLAG_ADD_PATH))
-        }
-        TableDumpV2Type::RibIpv6UnicastAddPath => Some((Afi::Ipv6, FLAG_AFI_IPV6 | FLAG_ADD_PATH)),
-        TableDumpV2Type::RibIpv6MulticastAddPath => Some((
-            Afi::Ipv6,
-            FLAG_AFI_IPV6 | FLAG_SAFI_MULTICAST | FLAG_ADD_PATH,
-        )),
-        _ => None,
+    let (afi, safi, add_path) = rib_afi_safi(v2_type)?;
+    let mut flags = 0;
+    if afi == Afi::Ipv6 {
+        flags |= FLAG_AFI_IPV6;
     }
+    if safi == Safi::Multicast {
+        flags |= FLAG_SAFI_MULTICAST;
+    }
+    if add_path {
+        flags |= FLAG_ADD_PATH;
+    }
+    Some((afi, flags))
 }
 
 /// What a framed record is, with the fields a record-level consumer needs.
