@@ -391,19 +391,15 @@ impl AttributeValidationState {
         partial: bool,
         error: &ParserError,
     ) {
-        if partial {
-            self.warnings
-                .push(BgpValidationWarning::PartialAttributeError {
-                    attr_type,
-                    reason: error.to_string(),
-                });
-            debug!("PARTIAL attribute error: {}", error);
-        } else if let ParserError::MpReachNextHopLengthMismatch {
+        if let ParserError::MpReachNextHopLengthMismatch {
             afi,
             safi,
             next_hop_length,
         } = error
         {
+            // Reported before the PARTIAL branch: the next-hop length alone
+            // decides the session-reset finding, and a stray PARTIAL flag
+            // must not downgrade it.
             self.warnings
                 .push(BgpValidationWarning::MpReachNextHopLengthMismatch {
                     afi: *afi,
@@ -411,6 +407,13 @@ impl AttributeValidationState {
                     next_hop_length: *next_hop_length,
                 });
             debug!("MP_REACH_NLRI next hop length mismatch: {}", error);
+        } else if partial {
+            self.warnings
+                .push(BgpValidationWarning::PartialAttributeError {
+                    attr_type,
+                    reason: error.to_string(),
+                });
+            debug!("PARTIAL attribute error: {}", error);
         } else if is_well_known(attr_type) {
             self.warnings
                 .push(BgpValidationWarning::MalformedAttributeList {

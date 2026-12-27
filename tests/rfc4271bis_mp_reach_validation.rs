@@ -205,3 +205,68 @@ fn dissection_anchors_mismatch_to_mp_reach_attribute() {
         other => panic!("expected dissected record, got {other:?}"),
     }
 }
+
+#[test]
+fn undefined_next_hop_length_past_attribute_end_is_still_a_mismatch() {
+    // The length octet alone decides: an undefined length that also exceeds
+    // the bytes left in the attribute still leaves the NLRI unlocatable.
+    // AFI 1 / SAFI 1, declared next-hop length 20, only 4 next-hop bytes present.
+    let mut value = vec![0x00, 0x01, 0x01, 20, 0x0a, 0x00, 0x00, 0x01, 0x00];
+    value.extend_from_slice(&[24, 203, 0, 113]);
+    let mut attrs = vec![0x80, 0x0e, value.len() as u8];
+    attrs.extend_from_slice(&value);
+    attrs.extend_from_slice(&origin_as_path_attrs());
+    let msg = build_update(&[], &attrs, &[]);
+    let update = parse_bgp_update_message(msg, false, &AsnLength::Bits32).unwrap();
+
+    assert_eq!(
+        update.attributes.validation_warnings(),
+        &[BgpValidationWarning::MpReachNextHopLengthMismatch {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            next_hop_length: 20,
+        }]
+    );
+    assert_eq!(
+        update.attributes.aggregate_validation_action(),
+        ValidationAction::SessionReset
+    );
+}
+
+#[test]
+fn partial_flag_does_not_downgrade_next_hop_length_mismatch() {
+    // 0xa0 sets the illegal PARTIAL bit on MP_REACH_NLRI. The undefined
+    // next-hop length still decides the session-reset finding.
+    let mut value = Vec::new();
+    value.extend_from_slice(&1u16.to_be_bytes());
+    value.push(1);
+    value.push(5);
+    value.extend_from_slice(&[0x0a, 0x00, 0x00, 0x01, 0x02]);
+    value.push(0);
+    value.extend_from_slice(&[24, 203, 0, 113]);
+    let mut attrs = vec![0xa0, 0x0e, value.len() as u8];
+    attrs.extend_from_slice(&value);
+    attrs.extend_from_slice(&origin_as_path_attrs());
+    let msg = build_update(&[], &attrs, &[]);
+    let update = parse_bgp_update_message(msg, false, &AsnLength::Bits32).unwrap();
+
+    let warnings = update.attributes.validation_warnings();
+    assert!(
+        warnings.contains(&BgpValidationWarning::MpReachNextHopLengthMismatch {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            next_hop_length: 5,
+        }),
+        "{warnings:?}"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| matches!(w, BgpValidationWarning::PartialAttributeError { .. })),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        update.attributes.aggregate_validation_action(),
+        ValidationAction::SessionReset
+    );
+}

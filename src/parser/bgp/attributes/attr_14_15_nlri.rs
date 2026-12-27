@@ -63,26 +63,21 @@ pub fn parse_nlri(
     let mut next_hop = None;
     if reachable {
         let next_hop_length = input.read_u8()? as usize;
+        // Decide from the length octet alone, before the byte-availability
+        // check: an undefined length leaves no way to know where the next-hop
+        // field ends, so the NLRI after it cannot be reliably located even
+        // when the attribute is also short. RFC 4271bis §8.4.5.1 requires the
+        // session reset approach for an inconsistent next-hop length.
+        if is_inconsistent_mp_next_hop_length(afi, safi, next_hop_length) {
+            return Err(ParserError::MpReachNextHopLengthMismatch {
+                afi,
+                safi,
+                next_hop_length,
+            });
+        }
         input.has_n_remaining(next_hop_length)?;
         let next_hop_bytes = input.split_to(next_hop_length);
-        next_hop = match parse_mp_next_hop(next_hop_bytes) {
-            Ok(next_hop) => next_hop,
-            Err(error) => {
-                // A length that is not any defined next-hop encoding leaves no
-                // way to know where the next-hop field ends, so the NLRI after
-                // it cannot be reliably located. RFC 4271bis §8.4.5.1 requires
-                // the session reset approach for an inconsistent next-hop
-                // length.
-                if is_inconsistent_mp_next_hop_length(afi, safi, next_hop_length) {
-                    return Err(ParserError::MpReachNextHopLengthMismatch {
-                        afi,
-                        safi,
-                        next_hop_length,
-                    });
-                }
-                return Err(error);
-            }
-        };
+        next_hop = parse_mp_next_hop(next_hop_bytes)?;
     }
 
     // Handle different NLRI types based on AFI/SAFI
