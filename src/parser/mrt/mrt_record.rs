@@ -660,6 +660,42 @@ mod tests {
     }
 
     #[test]
+    fn test_try_from_bmp_message_rejects_mixed_path_ids() {
+        let update = BgpUpdateMessage {
+            withdrawn_prefixes: vec![],
+            attributes: Attributes::default(),
+            announced_prefixes: vec![
+                NetworkPrefix::new("203.0.113.0/24".parse().unwrap(), Some(7)),
+                NetworkPrefix::new("198.51.100.0/24".parse().unwrap(), None),
+            ],
+        };
+        let bmp_message = BmpMessage {
+            common_header: BmpCommonHeader {
+                version: 3,
+                msg_len: 0,
+                msg_type: BmpMsgType::RouteMonitoring,
+            },
+            per_peer_header: Some(BmpPerPeerHeader {
+                peer_asn: Asn::new_32bit(65000),
+                peer_ip: IpAddr::from_str("10.10.0.11").unwrap(),
+                peer_bgp_id: Ipv4Addr::from_str("10.10.0.11").unwrap(),
+                timestamp: 0.0,
+                peer_type: BmpPeerType::Global,
+                peer_flags: PerPeerFlags::PeerFlags(PeerFlags::empty()),
+                peer_distinguisher: 0,
+            }),
+            message_body: BmpMessageBody::RouteMonitoring(RouteMonitoring {
+                bgp_message: BgpMessage::Update(update),
+                tlvs: Vec::new(),
+            }),
+        };
+
+        let err = MrtRecord::try_from(&bmp_message)
+            .expect_err("a mixed ADD-PATH update cannot be converted to one subtype");
+        assert!(err.contains("mixing"), "{err}");
+    }
+
+    #[test]
     fn test_try_from_bmp_message_widens_a_long_as_path() {
         // A BMP session that uses 2-octet ASNs can carry an AS_PATH that fits one length octet.
         // The MRT output uses 4-octet ASNs, so the same path can cross 255 octets. The conversion

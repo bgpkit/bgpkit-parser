@@ -77,7 +77,17 @@ impl PeerIndexTable {
         match self.peer_ip_id_map.get(&peer.peer_ip) {
             Some(id) => Ok(*id),
             None => {
-                let next_id = self.peer_ip_id_map.len();
+                // Peer IDs are PEER_INDEX_TABLE positions (RFC 6396 §4.3.1), and a
+                // parsed table can contain several peers sharing one IP, so only
+                // `id_peer_map` counts every allocated index. Start after the
+                // highest existing index so a hand-built map with gaps cannot be
+                // overwritten either.
+                let next_id = self
+                    .id_peer_map
+                    .keys()
+                    .copied()
+                    .max()
+                    .map_or(0usize, |max| usize::from(max) + 1);
                 check_max("PeerIndexTable peer count", next_id + 1, u16::MAX as usize)?;
                 let peer_id = next_id as u16;
                 self.peer_ip_id_map.insert(peer.peer_ip, peer_id);
@@ -163,6 +173,18 @@ impl PeerIndexTable {
         // Encode peer_count
         let peer_count = self.id_peer_map.len();
         check_max("PeerIndexTable peer count", peer_count, u16::MAX as usize)?;
+        // The wire format indexes peers by position, so IDs that are not
+        // contiguous from 0 cannot be represented without renumbering.
+        if self
+            .id_peer_map
+            .keys()
+            .any(|id| usize::from(*id) >= peer_count)
+        {
+            return Err(EncodingError::unencodable(
+                "PeerIndexTable peer ids",
+                "peer IDs must be contiguous starting at 0",
+            ));
+        }
         buf.put_u16(peer_count as u16);
 
         // Encode peers
@@ -271,6 +293,73 @@ mod tests {
                 IpAddr::from_str("10.0.0.2").unwrap(),
                 Asn::new_32bit(12345),
             ))
+        );
+    }
+
+    #[test]
+    fn test_add_peer_after_shared_peer_ip_entries_keeps_existing_peer() {
+        let shared_ip: IpAddr = IpAddr::from_str("0.0.0.0").unwrap();
+        let peer0 = Peer::new(Ipv4Addr::from(1), shared_ip, Asn::new_32bit(64512));
+        let peer1 = Peer::new(Ipv4Addr::from(2), shared_ip, Asn::new_32bit(64513));
+        let mut table = PeerIndexTable {
+            collector_bgp_id: Ipv4Addr::from(1234),
+            view_name: String::new(),
+            id_peer_map: HashMap::from([(0, peer0), (1, peer1)]),
+            peer_ip_id_map: HashMap::from([(shared_ip, 1)]),
+        };
+        // Reproduce the state of a table read from the wire: peer_ip_id_map has
+        // one entry for the shared IP while id_peer_map holds both peers.
+        let mut encoded = table.encode().unwrap();
+        table = parse_peer_index_table(&mut encoded).unwrap();
+
+        let added_ip: IpAddr = IpAddr::from_str("192.0.2.1").unwrap();
+        let added = Peer::new(Ipv4Addr::from(3), added_ip, Asn::new_32bit(64514));
+        let added_id = table.add_peer(added).unwrap();
+
+        assert_eq!(added_id, 2);
+        assert_eq!(table.id_peer_map.len(), 3);
+        assert_eq!(table.get_peer_by_id(&0), Some(&peer0));
+        assert_eq!(table.get_peer_by_id(&1), Some(&peer1));
+        assert_eq!(table.get_peer_by_id(&added_id), Some(&added));
+        assert_eq!(table.get_peer_id_by_addr(&shared_ip), Some(1));
+        assert_eq!(table.get_peer_id_by_addr(&added_ip), Some(2));
+
+        let mut encoded = table.encode().unwrap();
+        assert_eq!(parse_peer_index_table(&mut encoded).unwrap(), table);
+    }
+
+    #[test]
+    fn test_add_peer_after_sparse_peer_ids_does_not_overwrite_or_encode() {
+        let ip0: IpAddr = IpAddr::from_str("192.0.2.1").unwrap();
+        let peer0 = Peer::new(Ipv4Addr::from(1), ip0, Asn::new_32bit(64512));
+        let peer1 = Peer::new(
+            Ipv4Addr::from(2),
+            IpAddr::from_str("192.0.2.2").unwrap(),
+            Asn::new_32bit(64513),
+        );
+        let mut table = PeerIndexTable {
+            collector_bgp_id: Ipv4Addr::from(1234),
+            view_name: String::new(),
+            id_peer_map: HashMap::from([(1u16, peer0)]),
+            peer_ip_id_map: HashMap::from([(ip0, 1u16)]),
+        };
+
+        let added_id = table.add_peer(peer1).unwrap();
+        assert_eq!(added_id, 2);
+        assert_eq!(table.get_peer_by_id(&1), Some(&peer0));
+        assert_eq!(table.get_peer_by_id(&2), Some(&peer1));
+
+        // A sparse map has no wire representation: positions are the IDs.
+        let err = table.encode().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EncodingError::Unencodable {
+                    field: "PeerIndexTable peer ids",
+                    ..
+                }
+            ),
+            "{err:?}"
         );
     }
 
