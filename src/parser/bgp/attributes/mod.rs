@@ -398,6 +398,19 @@ impl AttributeValidationState {
                     reason: error.to_string(),
                 });
             debug!("PARTIAL attribute error: {}", error);
+        } else if let ParserError::MpReachNextHopLengthMismatch {
+            afi,
+            safi,
+            next_hop_length,
+        } = error
+        {
+            self.warnings
+                .push(BgpValidationWarning::MpReachNextHopLengthMismatch {
+                    afi: *afi,
+                    safi: *safi,
+                    next_hop_length: *next_hop_length,
+                });
+            debug!("MP_REACH_NLRI next hop length mismatch: {}", error);
         } else if is_well_known(attr_type) {
             self.warnings
                 .push(BgpValidationWarning::MalformedAttributeList {

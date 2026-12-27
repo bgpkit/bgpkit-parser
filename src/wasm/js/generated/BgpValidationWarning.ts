@@ -37,7 +37,7 @@ nlri_type: string,
  * Zero-based occurrence of the carrying attribute among attributes of the same
  * type; always 0 for the classic withdrawn and announced NLRI sections.
  */
-attr_occurrence: number, affected_prefixes: number, } } | { "DuplicateRoleCapability": { role: number, } } | { "ConflictingRoleCapabilities": { roles: Array<number>, } } | "NextHopWithOnlyMpReach" | { "InvalidMpReachNextHop": { afi: Afi, safi: Safi, next_hop_length: number, } } | { "VpnNextHopNonZeroRd": { afi: Afi, safi: Safi, 
+attr_occurrence: number, affected_prefixes: number, } } | { "DuplicateRoleCapability": { role: number, } } | { "ConflictingRoleCapabilities": { roles: Array<number>, } } | "NextHopWithOnlyMpReach" | { "InvalidMpReachNextHop": { afi: Afi, safi: Safi, next_hop_length: number, } } | { "MpReachNextHopLengthMismatch": { afi: Afi, safi: Safi, next_hop_length: number, } } | { "VpnNextHopNonZeroRd": { afi: Afi, safi: Safi, 
 /**
  * True when the non-zero RD belongs to the link-local half of a
  * 48-octet next hop.

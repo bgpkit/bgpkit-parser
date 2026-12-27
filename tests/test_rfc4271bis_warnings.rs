@@ -1333,6 +1333,15 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             ValidationAction::AfiSafiDisable,
         ),
         (
+            BgpValidationWarning::MpReachNextHopLengthMismatch {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                next_hop_length: 5,
+            },
+            "mp_reach_next_hop_length_mismatch",
+            ValidationAction::SessionReset,
+        ),
+        (
             BgpValidationWarning::VpnNextHopNonZeroRd {
                 afi: Afi::Ipv4,
                 safi: Safi::MplsVpn,
@@ -1350,8 +1359,8 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         assert!(!warning.to_string().is_empty());
         seen_codes.insert(warning.code());
     }
-    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760).
-    assert_eq!(seen_codes.len(), 32);
+    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis).
+    assert_eq!(seen_codes.len(), 33);
 
     // Ordering: most severe to least severe.
     assert!(ValidationAction::SessionReset < ValidationAction::AfiSafiDisable);
