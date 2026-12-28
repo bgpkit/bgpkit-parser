@@ -369,6 +369,14 @@ pub enum BgpValidationWarning {
     /// §8.3: Unacceptable Hold Time). A conformant receiver rejects the OPEN
     /// with error code 2, subcode 6; the parser retains the parsed OPEN message.
     OpenHoldTimeUnacceptable { hold_time: u16 },
+    /// OPEN Version is not 4 (RFC 4271 §4.2 / §6.2: Unsupported Version
+    /// Number). A conformant receiver rejects the OPEN with error code 2,
+    /// subcode 1; the parser retains the parsed OPEN message.
+    OpenUnsupportedVersion { version: u8 },
+    /// OPEN BGP Identifier is 0.0.0.0 (RFC 4271 §6.2; RFC 6286 §2.2: Bad
+    /// BGP Identifier). A conformant receiver rejects the OPEN with error
+    /// code 2, subcode 3; the parser retains the parsed OPEN message.
+    OpenBgpIdentifierZero,
     /// AS 0 present in AS_PATH (RFC 7607 §2, RFC 7606 §7.2). Malformed;
     /// treat-as-withdraw. The path is still decoded losslessly.
     AsPathContainsAs0,
@@ -531,6 +539,8 @@ impl BgpValidationWarning {
             }
             BgpValidationWarning::OpenMyAsZero => "open_my_as_zero",
             BgpValidationWarning::OpenHoldTimeUnacceptable { .. } => "open_hold_time_unacceptable",
+            BgpValidationWarning::OpenUnsupportedVersion { .. } => "open_unsupported_version",
+            BgpValidationWarning::OpenBgpIdentifierZero => "open_bgp_identifier_zero",
             BgpValidationWarning::AsPathContainsAs0 => "as_path_contains_as0",
             BgpValidationWarning::As4PathContainsAs0 => "as4_path_contains_as0",
             BgpValidationWarning::AggregatorContainsAs0 { .. } => "aggregator_contains_as0",
@@ -601,6 +611,8 @@ impl BgpValidationWarning {
             | BgpValidationWarning::InvalidRouteRefreshLength { .. }
             | BgpValidationWarning::OpenMyAsZero
             | BgpValidationWarning::OpenHoldTimeUnacceptable { .. }
+            | BgpValidationWarning::OpenUnsupportedVersion { .. }
+            | BgpValidationWarning::OpenBgpIdentifierZero
             | BgpValidationWarning::ConflictingRoleCapabilities { .. } => {
                 ValidationAction::SessionReset
             }
@@ -690,6 +702,18 @@ impl Display for BgpValidationWarning {
                 write!(
                     f,
                     "OPEN Hold Time is {hold_time} (RFC 4271: Unacceptable Hold Time)"
+                )
+            }
+            BgpValidationWarning::OpenUnsupportedVersion { version } => {
+                write!(
+                    f,
+                    "OPEN version is {version}, expected 4 (RFC 4271: Unsupported Version Number)"
+                )
+            }
+            BgpValidationWarning::OpenBgpIdentifierZero => {
+                write!(
+                    f,
+                    "OPEN BGP Identifier is zero (RFC 4271: Bad BGP Identifier)"
                 )
             }
             BgpValidationWarning::AsPathContainsAs0 => {

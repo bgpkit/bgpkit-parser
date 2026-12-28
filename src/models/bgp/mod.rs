@@ -163,9 +163,13 @@ pub struct BgpOpenMessage {
 }
 
 impl BgpOpenMessage {
-    /// Validation findings for this OPEN message (RFC 7607 Section 2,
-    /// RFC 7911 Section 4, RFC 9234 Section 4, RFC 4271 §4.2 Hold Time).
+    /// Validation findings for this OPEN message (RFC 4271 §4.2 / §6.2,
+    /// RFC 7607 Section 2, RFC 7911 Section 4, RFC 9234 Section 4, RFC 6286
+    /// §2.2).
     ///
+    /// RFC 4271 §4.2 / §6.2: the Version field must be 4 (Unsupported Version
+    /// Number), and the BGP Identifier must not be zero (Bad BGP Identifier;
+    /// RFC 6286 §2.2 relaxes the identifier to any non-zero 4-octet value).
     /// RFC 7607 Section 2: receiving AS 0 as the 2-octet My AS field is an
     /// OPEN Message Error / Bad Peer AS for a conformant speaker. Hold Time
     /// values 1 and 2 are rejected as Unacceptable Hold Time (RFC 4271
@@ -182,6 +186,14 @@ impl BgpOpenMessage {
     pub fn validation_warnings(&self) -> Vec<crate::error::BgpValidationWarning> {
         use crate::error::BgpValidationWarning;
         let mut warnings = Vec::new();
+        if self.version != 4 {
+            warnings.push(BgpValidationWarning::OpenUnsupportedVersion {
+                version: self.version,
+            });
+        }
+        if self.bgp_identifier.is_unspecified() {
+            warnings.push(BgpValidationWarning::OpenBgpIdentifierZero);
+        }
         let mut peer_as_zero = self.asn.to_u32() == 0;
         for param in &self.opt_params {
             let ParamValue::Capacities(capabilities) = &param.param_value else {
@@ -318,6 +330,10 @@ pub struct BgpUpdateMessage {
     /// Instead, use [`Elementor::bgp_update_to_elems`](crate::Elementor::bgp_update_to_elems) to reliably extract all withdrawn prefixes from the update,
     /// or combine this field with prefixes found in the `MpUnreachNlri` attribute manually.
     ///
+    /// Note that the element projection applies RFC 4271 §4.3: a withdrawn prefix that the
+    /// same UPDATE also announces does not count as withdrawn and is omitted from the
+    /// elements, while this field keeps both lists exactly as sent.
+    ///
     /// See
     /// * RFC4271 Section 4.3: <https://datatracker.ietf.org/doc/html/rfc4271#section-4.3>
     /// * RFC4760 Section 4: <https://datatracker.ietf.org/doc/html/rfc4760#section-4>
@@ -335,6 +351,10 @@ pub struct BgpUpdateMessage {
     ///
     /// Instead, use [`Elementor::bgp_update_to_elems`](crate::Elementor::bgp_update_to_elems) to reliably extract all announced prefixes from the update,
     /// or combine this field with prefixes found in the `MpReachNlri` attribute manually.
+    ///
+    /// The element projection applies RFC 4271 §4.3 as well: a prefix the same UPDATE
+    /// withdraws and announces is reported as an announcement only, while this field keeps
+    /// both lists exactly as sent.
     ///
     /// See
     ///

@@ -344,6 +344,11 @@ pub fn parse_nlri_list(
 /// This is applied where an UPDATE is turned into elements, to the two classic fields the rule is
 /// written for. The parsed [`BgpUpdateMessage`] keeps both lists exactly as sent.
 ///
+/// RFC 4760 has no equivalent rule for a prefix carried in both `MP_REACH_NLRI` and
+/// `MP_UNREACH_NLRI`: those attributes are left as sent, so the element walk yields the MP
+/// announcement followed by the MP withdrawal. `NetworkPrefix` carries no SAFI, so the two
+/// attributes cannot be keyed the same way.
+///
 /// Two prefixes are the same when they name the same network, so the trailing bits a decoded
 /// prefix keeps do not count, and under ADD-PATH when they also carry the same path identifier: a
 /// different identifier is a different path (RFC 7911 §3).
@@ -791,6 +796,47 @@ mod tests {
             .map(|i| NetworkPrefix::from_str(&format!("10.{i}.0.0/16")).unwrap())
             .collect();
         assert_eq!(withdrawn, expected);
+    }
+
+    #[test]
+    fn test_drop_reannounced_withdrawals_large_lists_use_the_same_key() {
+        // Above the scan limit the HashSet branch must apply the same key:
+        // trailing host bits do not make a different network, but a distinct
+        // ADD-PATH identifier does.
+        let (dirty, _) = try_parse_prefix(&[0x14, 0x0A, 0x00, 0x0F], &Afi::Ipv4, false).unwrap();
+        let net = IpNet::from_str("192.0.2.0/24").unwrap();
+
+        let mut announced = prefixes(&[
+            "10.0.0.0/20",
+            "198.51.100.1/32",
+            "198.51.100.2/32",
+            "198.51.100.3/32",
+            "198.51.100.4/32",
+            "198.51.100.5/32",
+            "198.51.100.6/32",
+            "198.51.100.7/32",
+        ]);
+        announced.push(NetworkPrefix::new(net, Some(1)));
+
+        // 9 announced, 10 withdrawn: the product exceeds the scan limit, so
+        // the set branch runs.
+        let mut withdrawn = vec![
+            dirty,
+            NetworkPrefix::new(net, Some(1)),
+            NetworkPrefix::new(net, Some(2)),
+        ];
+        for i in 0..7u8 {
+            withdrawn.push(NetworkPrefix::from_str(&format!("203.0.113.{i}/32")).unwrap());
+        }
+
+        drop_reannounced_withdrawals(&mut withdrawn, &announced);
+
+        assert_eq!(withdrawn.len(), 8);
+        assert!(withdrawn.contains(&NetworkPrefix::new(net, Some(2))));
+        assert!(!withdrawn.contains(&NetworkPrefix::new(net, Some(1))));
+        assert!(!withdrawn
+            .iter()
+            .any(|p| p.prefix.trunc() == IpNet::from_str("10.0.0.0/20").unwrap()));
     }
 
     #[test]
