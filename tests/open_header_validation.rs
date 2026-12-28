@@ -105,6 +105,18 @@ fn nonextended_opt_params_len_must_match_remaining_bytes() {
 }
 
 #[test]
+fn extended_format_with_zero_nonextended_length_is_rejected() {
+    // RFC 9072: Non-Extended Opt Parm Len 0 with a type-255 first octet.
+    let mut body = open_header(4, [192, 0, 2, 1], 0);
+    body.extend_from_slice(&[0xff, 0x00, 0x00]);
+    let error = parse_open_error(&body);
+    assert!(
+        error.contains("RFC 9072 violation"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
 fn trailing_byte_in_optional_parameters_is_rejected() {
     let mut body = open_header(4, [192, 0, 2, 1], 1);
     body.push(0x02);
