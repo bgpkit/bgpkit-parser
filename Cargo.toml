@@ -63,7 +63,7 @@ jiff = { version = "1.1", default-features = false, features = ["std"], optional
 serde_json = { version = "1.0", optional = true } # RIS Live parsing
 wasm-bindgen = { version = "0.2", optional = true }
 ts-rs = { version = "12", optional = true, features = ["no-serde-warnings"] } # TypeScript type generation for the WASM package
-smallvec = { version = "1.13", features = ["serde"] } # MPLS label stack storage
+smallvec = { version = "2.0", features = ["serde"] } # MPLS label stack storage
 
 ####################
 # CLI dependencies #
