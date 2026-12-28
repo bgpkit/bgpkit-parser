@@ -886,6 +886,27 @@ Route types 1 and 4 are accepted and preserved as raw octets; they are not decod
 - [RFC 9085](https://datatracker.ietf.org/doc/html/rfc9085): BGP-LS Extensions for Segment Routing
 - [RFC 9294](https://datatracker.ietf.org/doc/html/rfc9294): BGP-LS Advertisement of Application-Specific Link Attributes
 
+# Testing and Coverage
+
+The test suite combines unit tests beside the code in `src/` with integration and wire-level tests in `tests/`:
+
+- **RFC conformance**: `tests/rfc*.rs` and `tests/test_rfc*.rs` cover RFC 4271bis (OPEN validation, MP_REACH next-hop length, unrecognized well-known attributes, 8-octet `AS4_AGGREGATOR`), RFC 4760 MP_REACH validation, RFC 7606 and RFC 7607 error handling and AS 0 processing, RFC 7911 ADD-PATH capability validation, RFC 8950 next-hop validation, RFC 9234 BGP Role capability validation, and the RFC 4271bis / 7606 / 7607 / 9774 warning codes and error actions.
+- **Parity and invariants**: `elem_ref_parity.rs`, `filtered_elem_parity.rs`, `peer_pushdown_parity.rs`, `prefix_pushdown_parity.rs`, `mixed_stream_elems.rs` and `psv_reference.rs` check that the borrowed element view, the owned iterators, filter pushdown and the PSV renderer agree element for element; `elem_ref_rss.rs` guards the memory bound of the borrowed path.
+- **Robustness and real captures**: `recovery.rs`, `torn_mrt_records.rs`, `fallible_compressed.rs`, `parse_error_logging.rs`, `raw_iter.rs` and `bgp_length_mismatch_warning.rs` cover malformed and truncated inputs; `legacy_ripe_2000.rs`, `quagga_bgp_states.rs`, `zebra_bgp4mp_compat.rs`, `rislive_frames.rs` and `evpn.rs` replay real captures.
+- **Encoding and types**: `test_encoding_errors.rs` covers encoder error paths, `test_wasm_type_fixtures.rs` covers the generated WASM TypeScript surface, and offline round trips live in the `src/encoder` and `src/models` unit tests (the network-backed `tests/test_encoding.rs` is `#[ignore]`).
+
+Run everything with:
+
+```bash
+cargo test --all-features
+```
+
+CI runs the full suite, formatting, `clippy -D warnings`, the MSRV build, documentation, the WASM type and fixture check, and a dependency security audit. Fuzz targets for MRT headers and records, BGP messages, attributes, NLRI, BMP, RIS Live, RTR PDUs and the full parser live in [`tests/fuzz`](https://github.com/bgpkit/bgpkit-parser/tree/main/tests/fuzz) and are run with `cargo fuzz` (see its README).
+
+Line coverage is measured with `cargo llvm-cov` on pushes and pull requests that change code and reported on [Codecov](https://codecov.io/gh/bgpkit/bgpkit-parser). At commit `a09c659` (2026-12-28) Codecov reports **93.74%** line coverage over the measured files (101 files, 30,062 lines, 28,183 hit, 1,879 missed). By area: BGP parser 94.1%, MRT parser 94.8%, BMP parser 97.1%, encoder 98.6%, models 91.8%, RIS Live 96.2%, with the remaining measured files at 93.1%; the six modules below 80% are, in ascending order: `src/models/bgp/evpn.rs` (0%), `src/parser/rislive/messages/client/ris_subscribe.rs` (62.3%), `src/models/bgp/linkstate.rs` (66.1%), `src/models/network/mpls.rs` (70.1%), `src/models/mrt/mod.rs` (77.1%) and `src/wasm.rs` (78.5%).
+
+Coverage is line coverage only; branch coverage is not collected. The denominator is the set of paths not listed under `ignore:` in `codecov.yml` (for example the `src/parser/iters` directory, `src/error.rs`, `src/parser/mrt/mrt_elem.rs`, `src/parser/bgp/attributes/mod.rs` and `src/parser/bmp/mod.rs` are excluded), so the percentage describes that measured subset rather than the whole crate, and the Codecov status checks are informational. Excluded paths are still exercised by the test suite (for example the iterator, element and attribute test modules, and the RFC validation tests that exercise `BgpValidationWarning`), but their lines do not count toward the reported figure. Line coverage says which code runs, not whether it is correct: protocol behaviour is pinned by wire-level tests written against RFC clauses.
+
 # See Also
 
 ## Related BGPKIT Projects
