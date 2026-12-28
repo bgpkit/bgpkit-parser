@@ -655,7 +655,6 @@ impl<R: Read> Iterator for FallibleRouteIterator<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::bgp::attributes::parse_attributes;
     use crate::parser::iters::write_mrt_core_dump_to_path;
     use bytes::{BufMut, BytesMut};
     use std::io::Cursor;
@@ -1212,7 +1211,7 @@ mod tests {
         attributes.add_attr(AttributeValue::AsPath(AsPath::from_sequence([23456, 64497])).into());
         attributes.add_attr(AttributeValue::As4Path(AsPath::from_sequence([65536, 64497])).into());
 
-        let attrs = parse_attributes(
+        let attrs = parse_route_attributes(
             attributes.encode(AsnLength::Bits16).unwrap(),
             &AsnLength::Bits16,
             false,
@@ -1224,7 +1223,8 @@ mod tests {
 
         assert_eq!(
             attrs
-                .effective_as_path()
+                .into_route_parts()
+                .0
                 .unwrap()
                 .to_u32_vec_opt(false)
                 .unwrap(),
@@ -1234,7 +1234,7 @@ mod tests {
 
     #[test]
     fn selective_attribute_parser_handles_as_path_without_as4_path() {
-        let attrs = parse_attributes(
+        let attrs = parse_route_attributes(
             route_attributes([64500, 64501])
                 .encode(AsnLength::Bits16)
                 .unwrap(),
@@ -1248,7 +1248,8 @@ mod tests {
 
         assert_eq!(
             attrs
-                .effective_as_path()
+                .into_route_parts()
+                .0
                 .unwrap()
                 .to_u32_vec_opt(false)
                 .unwrap(),
@@ -1261,7 +1262,7 @@ mod tests {
         let mut attributes = Attributes::default();
         attributes.add_attr(AttributeValue::As4Path(AsPath::from_sequence([65536, 64497])).into());
 
-        let attrs = parse_attributes(
+        let attrs = parse_route_attributes(
             attributes.encode(AsnLength::Bits16).unwrap(),
             &AsnLength::Bits16,
             false,
@@ -1273,7 +1274,8 @@ mod tests {
 
         assert_eq!(
             attrs
-                .effective_as_path()
+                .into_route_parts()
+                .0
                 .unwrap()
                 .to_u32_vec_opt(false)
                 .unwrap(),
@@ -1284,9 +1286,10 @@ mod tests {
     #[test]
     fn selective_attribute_parser_handles_no_as_path() {
         let attrs =
-            parse_attributes(Bytes::new(), &AsnLength::Bits16, false, None, None, None).unwrap();
+            parse_route_attributes(Bytes::new(), &AsnLength::Bits16, false, None, None, None)
+                .unwrap();
 
-        assert!(attrs.effective_as_path().is_none());
+        assert!(attrs.into_route_parts().0.is_none());
     }
 
     #[test]
@@ -1299,7 +1302,7 @@ mod tests {
         extended_as_path.put_u8(1);
         extended_as_path.put_u16(64500);
 
-        let attrs = parse_attributes(
+        let attrs = parse_route_attributes(
             extended_as_path.freeze(),
             &AsnLength::Bits16,
             false,
@@ -1310,14 +1313,15 @@ mod tests {
         .unwrap();
         assert_eq!(
             attrs
-                .effective_as_path()
+                .into_route_parts()
+                .0
                 .unwrap()
                 .to_u32_vec_opt(false)
                 .unwrap(),
             vec![64500]
         );
 
-        let attrs = parse_attributes(
+        let attrs = parse_route_attributes(
             Bytes::from_static(&[0x40, 2, 5, 0]),
             &AsnLength::Bits16,
             false,
@@ -1326,12 +1330,12 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(attrs.effective_as_path().is_none());
+        assert!(attrs.into_route_parts().0.is_none());
     }
 
     #[test]
     fn selective_attribute_parser_discards_malformed_as_path() {
-        let attrs = parse_attributes(
+        let attrs = parse_route_attributes(
             Bytes::from_static(&[0x40, 2, 1, 0]),
             &AsnLength::Bits16,
             false,
@@ -1341,7 +1345,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(attrs.effective_as_path().is_none());
+        assert!(attrs.into_route_parts().0.is_none());
     }
 
     /// Two MP_UNREACH_NLRI attributes: the first decodable copy is the value, as on the element

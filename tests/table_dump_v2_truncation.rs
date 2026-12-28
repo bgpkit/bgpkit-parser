@@ -197,3 +197,24 @@ fn truncated_rib_entry_attributes_reject_the_record_on_every_path() {
     ));
     assert_record_rejected(&wire);
 }
+
+#[test]
+fn unreadable_rib_entry_attribute_header_rejects_the_record_on_every_path() {
+    let mut wire = peer_table_record();
+    let entry = entry_bytes(0, 1_699_999_999, &attributes());
+    let mut entries = entry;
+    // Second entry: the 8-byte entry header and its 3-byte attribute block both fit in the
+    // record, but the block starts an extended-length attribute header that lacks the second
+    // length octet ([0x10, 0x01, 0x00]). The attribute walker cannot frame it.
+    entries.extend_from_slice(&0u16.to_be_bytes());
+    entries.extend_from_slice(&1_700_000_000u32.to_be_bytes());
+    entries.extend_from_slice(&3u16.to_be_bytes());
+    entries.extend_from_slice(&[0x10, 0x01, 0x00]);
+    let body = rib_v4_body(2, &entries);
+    wire.extend_from_slice(&mrt_record(
+        EntryType::TABLE_DUMP_V2 as u16,
+        TableDumpV2Type::RibIpv4Unicast as u16,
+        &body,
+    ));
+    assert_record_rejected(&wire);
+}
