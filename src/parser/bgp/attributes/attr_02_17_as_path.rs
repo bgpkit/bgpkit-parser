@@ -2,7 +2,9 @@ use crate::error::{check_max, EncodingError};
 use crate::models::*;
 use crate::parser::ReadUtils;
 use crate::ParserError;
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+#[cfg(test)]
+use bytes::Bytes;
+use bytes::{Buf, BufMut, BytesMut};
 use smallvec::SmallVec;
 
 const AS_PATH_AS_SET: u8 = 1;
@@ -11,6 +13,7 @@ const AS_PATH_AS_SEQUENCE: u8 = 2;
 const AS_PATH_CONFED_SEQUENCE: u8 = 3;
 const AS_PATH_CONFED_SET: u8 = 4;
 
+#[cfg(test)]
 pub fn parse_as_path(input: Bytes, asn_len: &AsnLength) -> Result<AsPath, ParserError> {
     parse_as_path_slice(input.as_ref(), asn_len)
 }

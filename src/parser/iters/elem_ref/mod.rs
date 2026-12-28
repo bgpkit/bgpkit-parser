@@ -29,6 +29,7 @@ use crate::models::{
 };
 use crate::parser::iters::handle_record_parse_error;
 use crate::parser::mrt::frame::{assemble_error_bytes, FrameError, Framer};
+use crate::parser::mrt::messages::table_dump_v2::validate_rib_afi_entry_frames;
 use crate::parser::mrt::mrt_header::HeaderBuf;
 use crate::parser::{BgpkitParser, ElemError, ReadUtils};
 use crate::BgpElem;
@@ -307,6 +308,22 @@ pub(crate) fn next_batch<R: Read>(parser: &mut BgpkitParser<R>) -> NextBatch<'_>
                     error!("{}", ElemError::MissingPeerTable);
                     continue;
                 }
+                let is_add_path = (flags & FLAG_ADD_PATH) != 0;
+                if validate_rib_afi_entry_frames(
+                    &parser.elem_view_state.body_buf[entries_offset..body_len],
+                    is_add_path,
+                    entry_count,
+                )
+                .is_err()
+                {
+                    // A truncated entry list is a record-level parse error: hand the record to the
+                    // owned path so it goes through the same error handling as any other bad record.
+                    return NextBatch::Other {
+                        header,
+                        raw_header,
+                        body_len,
+                    };
+                }
                 let state = &mut parser.elem_view_state;
                 let peers = state.peers.as_deref().expect("checked peers is_some");
                 let entries_bytes = &state.body_buf[entries_offset..body_len];
@@ -377,6 +394,29 @@ pub(crate) fn next_record_elems_impl<R: Read>(
             } => {
                 if parser.elem_view_state.peers.is_none() {
                     error!("{}", ElemError::MissingPeerTable);
+                    continue;
+                }
+                let is_add_path = (flags & FLAG_ADD_PATH) != 0;
+                if validate_rib_afi_entry_frames(
+                    &parser.elem_view_state.body_buf[entries_offset..body_len],
+                    is_add_path,
+                    entry_count,
+                )
+                .is_err()
+                {
+                    match parser.parse_framed_record(common_header, raw_header.as_slice(), body_len)
+                    {
+                        Ok(record) => {
+                            parser.elem_view_state.unserved_elems +=
+                                crate::Elementor::default().record_to_elems(record).len();
+                        }
+                        Err(failure) => {
+                            if !handle_record_parse_error(parser, failure.error, failure.bytes) {
+                                parser.elem_view_state.finished = true;
+                                return None;
+                            }
+                        }
+                    }
                     continue;
                 }
                 break Framed::Rib {

@@ -1,150 +1,25 @@
 use crate::error::{ParserError, ParserErrorWithBytes};
 use crate::models::*;
-use crate::parser::bgp::attributes::{parse_as_path, parse_nlri, AttributeValidationState};
-use crate::parser::bgp::messages::{bgp_body_length, read_and_validate_bgp_marker};
+use crate::parser::bgp::attributes::parse_route_attributes;
+use crate::parser::bgp::messages::{
+    parse_route_update_message, read_bgp_message_header, RouteUpdateMessage,
+};
 use crate::parser::iters::{handle_record_parse_error, write_mrt_core_dump};
 use crate::parser::mrt::messages::bgp4mp::{bgp4mp_message_payload_len, is_short_zebra_open};
 use crate::parser::mrt::messages::legacy_bgp::{
     BGP_KEEPALIVE, BGP_NOTIFY, BGP_OPEN, BGP_STATE_CHANGE, BGP_UPDATE,
 };
-use crate::parser::mrt::messages::table_dump_v2::rib_entry_min_len;
-use crate::parser::mrt::mrt_record::raw_record_uses_zebra_compat;
-use crate::parser::{
-    chunk_mrt_record, parse_legacy_bgp, parse_nlri_list, BgpkitParser, Filterable, ReadUtils,
+use crate::parser::mrt::messages::table_dump_v2::{
+    rib_entry_min_len, validate_rib_afi_entry_frames,
 };
+use crate::parser::mrt::mrt_record::raw_record_uses_zebra_compat;
+use crate::parser::{chunk_mrt_record, parse_legacy_bgp, BgpkitParser, Filterable, ReadUtils};
 use bytes::{Buf, Bytes};
 use ipnet::IpNet;
-use log::{error, warn};
+use log::error;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-
-#[derive(Default)]
-struct RouteAttributes {
-    as_path: Option<Arc<AsPath>>,
-    announced: Vec<NetworkPrefix>,
-    withdrawn: Vec<NetworkPrefix>,
-}
-
-struct RouteAttributeContext<'a> {
-    afi: Option<Afi>,
-    safi: Option<Safi>,
-    prefixes: Option<&'a [NetworkPrefix]>,
-    is_announcement: Option<bool>,
-    has_standard_nlri: bool,
-}
-
-fn merge_as_path(as_path: Option<AsPath>, as4_path: Option<AsPath>) -> Option<Arc<AsPath>> {
-    let path = match (as_path, as4_path) {
-        (None, None) => None,
-        (Some(path), None) | (None, Some(path)) => Some(path),
-        (Some(path), Some(as4_path)) => Some(AsPath::merge_aspath_as4path(&path, &as4_path)),
-    };
-    path.map(Arc::new)
-}
-
-fn parse_route_attributes(
-    mut data: Bytes,
-    asn_len: &AsnLength,
-    add_path: bool,
-    ctx: RouteAttributeContext<'_>,
-) -> Result<RouteAttributes, ParserError> {
-    let mut validation = AttributeValidationState::new();
-    let mut as_path = None;
-    let mut as4_path = None;
-    let mut announced = Vec::new();
-    let mut withdrawn = Vec::new();
-    // Duplicate attributes keep the first decodable copy, matching `get_relevant_attributes` and
-    // `ElemRef`; this path feeds `BgpRouteElem`, which must agree with them for the same record.
-    let mut seen_announced = false;
-    let mut seen_withdrawn = false;
-
-    while data.remaining() >= 3 {
-        let flags = AttrFlags::from_bits_retain(data.read_u8()?);
-        let raw_attr_type = data.read_u8()?;
-        let attr_length = if flags.contains(AttrFlags::EXTENDED) {
-            data.read_u16()? as usize
-        } else {
-            data.read_u8()? as usize
-        };
-        let attr_type = AttrType::from(raw_attr_type);
-        let partial = validation.observe_header(raw_attr_type, attr_type, flags, attr_length);
-
-        if data.remaining() < attr_length {
-            warn!(
-                "{:?} attribute encodes a length ({}) that is longer than the remaining attribute data ({}). Skipping remaining attribute data for BGP message",
-                attr_type,
-                attr_length,
-                data.remaining()
-            );
-            break;
-        }
-
-        // The value is present, so the mandatory-attribute check below must see it.
-        validation.mark_present(raw_attr_type);
-        let attr_data = data.split_to(attr_length);
-        let result = match attr_type {
-            AttrType::AS_PATH => parse_as_path(attr_data, asn_len).map(|path| {
-                if as_path.is_none() {
-                    as_path = Some(path);
-                }
-            }),
-            AttrType::AS4_PATH => parse_as_path(attr_data, &AsnLength::Bits32).map(|path| {
-                if as4_path.is_none() {
-                    as4_path = Some(path);
-                }
-            }),
-            AttrType::MP_REACHABLE_NLRI => parse_nlri(
-                attr_data,
-                &ctx.afi,
-                &ctx.safi,
-                &ctx.prefixes,
-                true,
-                add_path,
-            )
-            .map(|attr| {
-                if !seen_announced {
-                    if let AttributeValue::MpReachNlri(nlri) = attr {
-                        seen_announced = true;
-                        announced = nlri.prefixes;
-                    }
-                }
-            }),
-            AttrType::MP_UNREACHABLE_NLRI => parse_nlri(
-                attr_data,
-                &ctx.afi,
-                &ctx.safi,
-                &ctx.prefixes,
-                false,
-                add_path,
-            )
-            .map(|attr| {
-                if !seen_withdrawn {
-                    if let AttributeValue::MpUnreachNlri(nlri) = attr {
-                        seen_withdrawn = true;
-                        withdrawn = nlri.prefixes;
-                    }
-                }
-            }),
-            _ => Ok(()),
-        };
-
-        if let Err(err) = result {
-            validation.observe_parse_error(attr_type, partial, &err);
-        }
-    }
-
-    let is_announcement = ctx
-        .is_announcement
-        .unwrap_or(ctx.has_standard_nlri || validation.has_attr(AttrType::MP_REACHABLE_NLRI));
-    validation.check_mandatory_attributes(is_announcement, ctx.has_standard_nlri);
-    let _warnings = validation.finish();
-    Ok(RouteAttributes {
-        as_path: merge_as_path(as_path, as4_path),
-        announced,
-        withdrawn,
-    })
-}
 
 fn record_timestamp(common_header: &CommonHeader) -> f64 {
     match common_header.microsecond_timestamp {
@@ -285,17 +160,13 @@ impl RouteTableDumpIter {
         let peer_asn = Asn::new_16bit(self.data.read_u16()?);
         let attribute_length = self.data.read_u16()? as usize;
         self.data.has_n_remaining(attribute_length)?;
-        let attrs = parse_route_attributes(
+        let attributes = parse_route_attributes(
             self.data.split_to(attribute_length),
             &AsnLength::Bits16,
             false,
-            RouteAttributeContext {
-                afi: None,
-                safi: None,
-                prefixes: None,
-                is_announcement: Some(true),
-                has_standard_nlri: self.afi == Afi::Ipv4,
-            },
+            None,
+            None,
+            None,
         )?;
 
         Ok(Some(BgpRouteElem {
@@ -304,7 +175,7 @@ impl RouteTableDumpIter {
             peer_ip,
             peer_asn,
             prefix: NetworkPrefix::new(prefix, None),
-            as_path: attrs.as_path,
+            as_path: attributes.into_route_parts().0.map(Arc::new),
         }))
     }
 }
@@ -323,9 +194,9 @@ impl RouteRibAfiIter {
     fn next_route(&mut self) -> Result<Option<BgpRouteElem>, ParserError> {
         while self.remaining_entries > 0 {
             if self.data.remaining() < rib_entry_min_len(self.is_add_path) {
-                warn!("early break due to truncated msg while parsing RIB AFI entries");
-                self.remaining_entries = 0;
-                return Ok(None);
+                return Err(ParserError::TruncatedMsg(
+                    "truncated RIB entry header".to_string(),
+                ));
             }
 
             self.remaining_entries -= 1;
@@ -338,27 +209,19 @@ impl RouteRibAfiIter {
             };
             let attribute_length = self.data.read_u16()? as usize;
             if self.data.remaining() < attribute_length {
-                warn!(
-                    "early break due to truncated attribute payload while parsing RIB AFI entries: expected {} bytes, have {} bytes available",
-                    attribute_length,
-                    self.data.remaining()
-                );
-                self.remaining_entries = 0;
-                return Ok(None);
+                return Err(ParserError::TruncatedMsg(
+                    "truncated RIB entry attributes".to_string(),
+                ));
             }
 
             let prefixes = [self.prefix];
-            let attrs = parse_route_attributes(
+            let attributes = parse_route_attributes(
                 self.data.split_to(attribute_length),
                 &AsnLength::Bits32,
                 self.is_add_path,
-                RouteAttributeContext {
-                    afi: Some(self.afi),
-                    safi: Some(self.safi),
-                    prefixes: Some(&prefixes),
-                    is_announcement: Some(true),
-                    has_standard_nlri: self.afi == Afi::Ipv4,
-                },
+                Some(self.afi),
+                Some(self.safi),
+                Some(&prefixes),
             )?;
             let Some(peer) = self.peer_table.get_peer_by_id(peer_index) else {
                 error!("peer ID {} not found in peer_index table", peer_index);
@@ -371,7 +234,7 @@ impl RouteRibAfiIter {
                 peer_ip: peer.peer_ip,
                 peer_asn: peer.peer_asn,
                 prefix: self.prefix,
-                as_path: attrs.as_path,
+                as_path: attributes.into_route_parts().0.map(Arc::new),
             }));
         }
 
@@ -380,49 +243,46 @@ impl RouteRibAfiIter {
 }
 
 fn parse_bgp_update_routes(
-    mut input: Bytes,
+    data: Bytes,
     add_path: bool,
     asn_len: &AsnLength,
     timestamp: f64,
     peer_ip: IpAddr,
     peer_asn: Asn,
 ) -> Result<RouteUpdateIter, ParserError> {
-    let withdrawn_len = input.read_u16()? as usize;
-    input.has_n_remaining(withdrawn_len)?;
-    let mut withdrawn_prefixes =
-        parse_nlri_list(input.split_to(withdrawn_len), add_path, &Afi::Ipv4)?;
+    let update = parse_route_update_message(data, add_path, asn_len)?;
+    Ok(route_update_iter(update, timestamp, peer_ip, peer_asn))
+}
 
-    let attribute_length = input.read_u16()? as usize;
-    input.has_n_remaining(attribute_length)?;
-    let attribute_bytes = input.split_to(attribute_length);
-    let announced_prefixes = parse_nlri_list(input, add_path, &Afi::Ipv4)?;
+fn route_update_iter(
+    update: RouteUpdateMessage,
+    timestamp: f64,
+    peer_ip: IpAddr,
+    peer_asn: Asn,
+) -> RouteUpdateIter {
+    let RouteUpdateMessage {
+        mut withdrawn_prefixes,
+        attributes,
+        announced_prefixes,
+    } = update;
+
     // RFC 4271 §4.3: a prefix this UPDATE also announces counts as not withdrawn.
     crate::parser::utils::drop_reannounced_withdrawals(
         &mut withdrawn_prefixes,
         &announced_prefixes,
     );
-    let attributes = parse_route_attributes(
-        attribute_bytes,
-        asn_len,
-        add_path,
-        RouteAttributeContext {
-            afi: None,
-            safi: None,
-            prefixes: None,
-            is_announcement: None,
-            has_standard_nlri: !announced_prefixes.is_empty(),
-        },
-    )?;
 
-    Ok(RouteUpdateIter {
+    let (as_path, mp_announced, mp_withdrawn) = attributes.into_route_parts();
+
+    RouteUpdateIter {
         timestamp,
         peer_ip,
         peer_asn,
-        as_path: attributes.as_path,
-        announced: announced_prefixes.into_iter().chain(attributes.announced),
-        withdrawn: withdrawn_prefixes.into_iter().chain(attributes.withdrawn),
+        as_path: as_path.map(Arc::new),
+        announced: announced_prefixes.into_iter().chain(mp_announced),
+        withdrawn: withdrawn_prefixes.into_iter().chain(mp_withdrawn),
         in_withdrawn_phase: false,
-    })
+    }
 }
 
 fn parse_bgp_message_routes(
@@ -433,31 +293,15 @@ fn parse_bgp_message_routes(
     peer_ip: IpAddr,
     peer_asn: Asn,
 ) -> Result<RouteRecordIter, ParserError> {
-    data.has_n_remaining(19)?;
-    read_and_validate_bgp_marker(&mut data)?;
-    let length = data.read_u16()?;
-    if !(19..=65_535).contains(&length) {
-        return Err(ParserError::ParseError(format!(
-            "invalid BGP message length {length}"
-        )));
-    }
-
-    let msg_type = BgpMessageType::try_from(data.read_u8()?)
-        .map_err(|_| ParserError::ParseError("Unknown BGP Message Type".to_string()))?;
-
-    crate::parser::bgp::messages::validate_bgp_message_length(msg_type, length)?;
-
-    let bgp_msg_length = bgp_body_length(length, data.remaining());
-    let msg_data = data.split_to(bgp_msg_length);
-
+    let (msg_type, msg_data) = read_bgp_message_header(&mut data)?;
     match msg_type {
-        BgpMessageType::UPDATE => Ok(RouteRecordIter::Update(parse_bgp_update_routes(
-            msg_data, add_path, asn_len, timestamp, peer_ip, peer_asn,
-        )?)),
-        BgpMessageType::OPEN
-        | BgpMessageType::NOTIFICATION
-        | BgpMessageType::KEEPALIVE
-        | BgpMessageType::ROUTE_REFRESH => Ok(RouteRecordIter::Empty),
+        BgpMessageType::UPDATE => {
+            let update = parse_route_update_message(msg_data, add_path, asn_len)?;
+            Ok(RouteRecordIter::Update(route_update_iter(
+                update, timestamp, peer_ip, peer_asn,
+            )))
+        }
+        _ => Ok(RouteRecordIter::Empty),
     }
 }
 
@@ -590,6 +434,7 @@ fn parse_table_dump_v2_routes(
             let _sequence_number = data.read_u32()?;
             let prefix = data.read_nlri_prefix(&afi, false)?;
             let entry_count = data.read_u16()?;
+            validate_rib_afi_entry_frames(data.as_ref(), is_add_path, entry_count)?;
             let Some(peer_table) = peer_table.clone() else {
                 return Err(ParserError::ParseError(
                     "peer table not set for TableDumpV2 RIB entries".to_string(),
@@ -810,6 +655,7 @@ impl<R: Read> Iterator for FallibleRouteIterator<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser::bgp::attributes::parse_attributes;
     use crate::parser::iters::write_mrt_core_dump_to_path;
     use bytes::{BufMut, BytesMut};
     use std::io::Cursor;
@@ -1366,46 +1212,46 @@ mod tests {
         attributes.add_attr(AttributeValue::AsPath(AsPath::from_sequence([23456, 64497])).into());
         attributes.add_attr(AttributeValue::As4Path(AsPath::from_sequence([65536, 64497])).into());
 
-        let attrs = parse_route_attributes(
+        let attrs = parse_attributes(
             attributes.encode(AsnLength::Bits16).unwrap(),
             &AsnLength::Bits16,
             false,
-            RouteAttributeContext {
-                afi: None,
-                safi: None,
-                prefixes: None,
-                is_announcement: Some(true),
-                has_standard_nlri: true,
-            },
+            None,
+            None,
+            None,
         )
         .unwrap();
 
         assert_eq!(
-            attrs.as_path.unwrap().to_u32_vec_opt(false).unwrap(),
+            attrs
+                .effective_as_path()
+                .unwrap()
+                .to_u32_vec_opt(false)
+                .unwrap(),
             vec![65536, 64497]
         );
     }
 
     #[test]
     fn selective_attribute_parser_handles_as_path_without_as4_path() {
-        let attrs = parse_route_attributes(
+        let attrs = parse_attributes(
             route_attributes([64500, 64501])
                 .encode(AsnLength::Bits16)
                 .unwrap(),
             &AsnLength::Bits16,
             false,
-            RouteAttributeContext {
-                afi: None,
-                safi: None,
-                prefixes: None,
-                is_announcement: Some(true),
-                has_standard_nlri: true,
-            },
+            None,
+            None,
+            None,
         )
         .unwrap();
 
         assert_eq!(
-            attrs.as_path.unwrap().to_u32_vec_opt(false).unwrap(),
+            attrs
+                .effective_as_path()
+                .unwrap()
+                .to_u32_vec_opt(false)
+                .unwrap(),
             vec![64500, 64501]
         );
     }
@@ -1415,43 +1261,32 @@ mod tests {
         let mut attributes = Attributes::default();
         attributes.add_attr(AttributeValue::As4Path(AsPath::from_sequence([65536, 64497])).into());
 
-        let attrs = parse_route_attributes(
+        let attrs = parse_attributes(
             attributes.encode(AsnLength::Bits16).unwrap(),
             &AsnLength::Bits16,
             false,
-            RouteAttributeContext {
-                afi: None,
-                safi: None,
-                prefixes: None,
-                is_announcement: Some(false),
-                has_standard_nlri: false,
-            },
+            None,
+            None,
+            None,
         )
         .unwrap();
 
         assert_eq!(
-            attrs.as_path.unwrap().to_u32_vec_opt(false).unwrap(),
+            attrs
+                .effective_as_path()
+                .unwrap()
+                .to_u32_vec_opt(false)
+                .unwrap(),
             vec![65536, 64497]
         );
     }
 
     #[test]
     fn selective_attribute_parser_handles_no_as_path() {
-        let attrs = parse_route_attributes(
-            Bytes::new(),
-            &AsnLength::Bits16,
-            false,
-            RouteAttributeContext {
-                afi: None,
-                safi: None,
-                prefixes: None,
-                is_announcement: Some(false),
-                has_standard_nlri: false,
-            },
-        )
-        .unwrap();
+        let attrs =
+            parse_attributes(Bytes::new(), &AsnLength::Bits16, false, None, None, None).unwrap();
 
-        assert!(attrs.as_path.is_none());
+        assert!(attrs.effective_as_path().is_none());
     }
 
     #[test]
@@ -1464,85 +1299,75 @@ mod tests {
         extended_as_path.put_u8(1);
         extended_as_path.put_u16(64500);
 
-        let attrs = parse_route_attributes(
+        let attrs = parse_attributes(
             extended_as_path.freeze(),
             &AsnLength::Bits16,
             false,
-            RouteAttributeContext {
-                afi: None,
-                safi: None,
-                prefixes: None,
-                is_announcement: Some(false),
-                has_standard_nlri: false,
-            },
+            None,
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(
-            attrs.as_path.unwrap().to_u32_vec_opt(false).unwrap(),
+            attrs
+                .effective_as_path()
+                .unwrap()
+                .to_u32_vec_opt(false)
+                .unwrap(),
             vec![64500]
         );
 
-        let attrs = parse_route_attributes(
+        let attrs = parse_attributes(
             Bytes::from_static(&[0x40, 2, 5, 0]),
             &AsnLength::Bits16,
             false,
-            RouteAttributeContext {
-                afi: None,
-                safi: None,
-                prefixes: None,
-                is_announcement: Some(false),
-                has_standard_nlri: false,
-            },
+            None,
+            None,
+            None,
         )
         .unwrap();
-        assert!(attrs.as_path.is_none());
+        assert!(attrs.effective_as_path().is_none());
     }
 
     #[test]
     fn selective_attribute_parser_discards_malformed_as_path() {
-        let attrs = parse_route_attributes(
+        let attrs = parse_attributes(
             Bytes::from_static(&[0x40, 2, 1, 0]),
             &AsnLength::Bits16,
             false,
-            RouteAttributeContext {
-                afi: None,
-                safi: None,
-                prefixes: None,
-                is_announcement: Some(false),
-                has_standard_nlri: false,
-            },
+            None,
+            None,
+            None,
         )
         .unwrap();
 
-        assert!(attrs.as_path.is_none());
+        assert!(attrs.effective_as_path().is_none());
     }
 
     /// Two MP_UNREACH_NLRI attributes: the first decodable copy is the value, as on the element
     /// path. A last-wins read would report the second prefix for a withdrawal that only the first
     /// one covers.
     #[test]
-    fn selective_attribute_parser_keeps_the_first_mp_unreach_nlri() {
+    fn route_attributes_keep_the_first_mp_unreach_nlri() {
         let first = NetworkPrefix::from_str("203.0.113.0/24").unwrap();
         let second = NetworkPrefix::from_str("198.51.100.0/24").unwrap();
         let mut attributes = Attributes::default();
         attributes.add_attr(AttributeValue::MpUnreachNlri(Nlri::new_unreachable(first)).into());
         attributes.add_attr(AttributeValue::MpUnreachNlri(Nlri::new_unreachable(second)).into());
+        let bytes = attributes.encode(AsnLength::Bits32).unwrap();
 
-        let attrs = parse_route_attributes(
-            attributes.encode(AsnLength::Bits32).unwrap(),
+        let parts = crate::parser::bgp::attributes::parse_route_attributes(
+            bytes,
             &AsnLength::Bits32,
             false,
-            RouteAttributeContext {
-                afi: None,
-                safi: None,
-                prefixes: None,
-                is_announcement: Some(false),
-                has_standard_nlri: false,
-            },
+            None,
+            None,
+            None,
         )
         .unwrap();
+        let (_, _, withdrawn) = parts.into_route_parts();
 
-        assert_eq!(attrs.withdrawn, vec![first]);
+        assert_eq!(withdrawn, vec![first]);
     }
 
     #[test]
@@ -1797,16 +1622,14 @@ mod tests {
         truncated.extend(NetworkPrefix::from_str("203.0.113.0/24").unwrap().encode());
         truncated.put_u16(1);
         let mut empty_peer_table = Some(RoutePeerTable::default());
-        let routes = collect_route_record_iter(
+        assert!(matches!(
             parse_table_dump_v2_routes(
                 TableDumpV2Type::RibIpv4Unicast as u16,
                 truncated.freeze(),
                 &mut empty_peer_table,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(routes.is_empty());
+            ),
+            Err(ParserError::TruncatedMsg(_))
+        ));
 
         let peer = Peer::new(
             "192.0.2.10".parse().unwrap(),
@@ -1832,66 +1655,48 @@ mod tests {
         add_path_truncated.put_u32(5678);
 
         let mut peer_table = Some(route_peer_table_from_peer_index(peer_table));
-        let routes = collect_route_record_iter(
+        assert!(matches!(
             parse_table_dump_v2_routes(
                 TableDumpV2Type::RibIpv4UnicastAddPath as u16,
                 add_path_truncated.freeze(),
                 &mut peer_table,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(routes.len(), 1);
-        assert_eq!(
-            routes[0].prefix,
-            NetworkPrefix::from_str("203.0.113.0/24").unwrap()
-        );
+            ),
+            Err(ParserError::TruncatedMsg(_))
+        ));
     }
 
     #[test]
-    fn route_parser_preserves_table_dump_v2_routes_before_truncated_attribute_payload() {
+    fn route_parser_rejects_table_dump_v2_record_with_truncated_attribute_payload() {
         let (_bytes, rib_body, peer_table) = table_dump_v2_truncated_attribute_payload();
         let mut peer_table = Some(route_peer_table_from_peer_index(peer_table));
 
-        let routes = collect_route_record_iter(
+        assert!(matches!(
             parse_table_dump_v2_routes(
                 TableDumpV2Type::RibIpv4Unicast as u16,
                 rib_body,
                 &mut peer_table,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert_eq!(routes.len(), 1);
-        assert_eq!(
-            routes[0].prefix,
-            NetworkPrefix::from_str("203.0.113.0/24").unwrap()
-        );
-        assert_eq!(
-            routes[0].as_path.as_ref().unwrap().to_u32_vec_opt(false),
-            Some(vec![64500, 64501])
-        );
+            ),
+            Err(ParserError::TruncatedMsg(_))
+        ));
     }
 
     #[test]
-    fn route_iterators_preserve_table_dump_v2_routes_before_truncated_attribute_payload() {
+    fn route_iterators_skip_table_dump_v2_record_with_truncated_attribute_payload() {
         let (bytes, _rib_body, _peer_table) = table_dump_v2_truncated_attribute_payload();
 
         let routes = BgpkitParser::from_reader(Cursor::new(bytes.clone()))
             .into_route_iter()
             .collect::<Vec<_>>();
-        assert_eq!(routes.len(), 1);
-        assert_eq!(
-            routes[0].prefix,
-            NetworkPrefix::from_str("203.0.113.0/24").unwrap()
-        );
+        assert!(routes.is_empty());
 
         let fallible_routes = BgpkitParser::from_reader(Cursor::new(bytes))
             .into_fallible_route_iter()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(fallible_routes, routes);
+            .collect::<Vec<_>>();
+        assert_eq!(fallible_routes.len(), 1);
+        assert!(matches!(
+            &fallible_routes[0],
+            Err(e) if matches!(e.error, ParserError::TruncatedMsg(_))
+        ));
     }
 
     fn table_dump_v2_rib_without_peer_table_record() -> MrtRecord {

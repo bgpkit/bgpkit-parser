@@ -282,22 +282,52 @@ pub(crate) fn try_parse_prefix(
     Ok((NetworkPrefix::new(prefix, path_id), pos))
 }
 
-/// Decode an NLRI block with a known ADD-PATH setting.
+/// Decode an NLRI block from a borrowed slice with a known ADD-PATH setting.
 ///
 /// Every entry is decoded the same way, and an error discards the whole block: partially decoded
 /// prefixes must not escape to the caller.
-fn parse_nlri_list_exact(
-    mut input: Bytes,
+fn parse_nlri_list_slice_exact(
+    mut input: &[u8],
     add_path: bool,
     afi: &Afi,
 ) -> Result<Vec<NetworkPrefix>, ParserError> {
     let mut prefixes = Vec::new();
-    while input.remaining() > 0 {
-        let (prefix, consumed) = try_parse_prefix(input.as_ref(), afi, add_path)?;
-        input.advance(consumed);
+    while !input.is_empty() {
+        let (prefix, consumed) = try_parse_prefix(input, afi, add_path)?;
+        input = &input[consumed..];
         prefixes.push(prefix);
     }
     Ok(prefixes)
+}
+
+/// Decode an NLRI block with a known ADD-PATH setting.
+#[cfg(test)]
+fn parse_nlri_list_exact(
+    input: Bytes,
+    add_path: bool,
+    afi: &Afi,
+) -> Result<Vec<NetworkPrefix>, ParserError> {
+    parse_nlri_list_slice_exact(input.as_ref(), add_path, afi)
+}
+
+/// Parse an NLRI block from a borrowed slice, resolving a leading `0x00` byte the same way as
+/// [`parse_nlri_list`] without taking (or cloning) a `Bytes` handle.
+pub(crate) fn parse_nlri_list_slice(
+    input: &[u8],
+    add_path: bool,
+    afi: &Afi,
+) -> Result<Vec<NetworkPrefix>, ParserError> {
+    if add_path {
+        return parse_nlri_list_slice_exact(input, true, afi);
+    }
+    if input.first() == Some(&0) {
+        debug!("NLRI: block starts with 0x00, trying the ADD-PATH framing");
+        if let Ok(prefixes) = parse_nlri_list_slice_exact(input, true, afi) {
+            return Ok(prefixes);
+        }
+        debug!("NLRI: the ADD-PATH framing does not consume the block, decoding with the flag");
+    }
+    parse_nlri_list_slice_exact(input, false, afi)
 }
 
 /// Parse an NLRI block, resolving a leading `0x00` byte that the ADD-PATH flag cannot explain.
@@ -321,17 +351,7 @@ pub fn parse_nlri_list(
     add_path: bool,
     afi: &Afi,
 ) -> Result<Vec<NetworkPrefix>, ParserError> {
-    if add_path {
-        return parse_nlri_list_exact(input, true, afi);
-    }
-    if input.first() == Some(&0) {
-        debug!("NLRI: block starts with 0x00, trying the ADD-PATH framing");
-        if let Ok(prefixes) = parse_nlri_list_exact(input.clone(), true, afi) {
-            return Ok(prefixes);
-        }
-        debug!("NLRI: the ADD-PATH framing does not consume the block, decoding with the flag");
-    }
-    parse_nlri_list_exact(input, false, afi)
+    parse_nlri_list_slice(input.as_ref(), add_path, afi)
 }
 
 /// Drop from `withdrawn` every prefix that the same UPDATE also announces.
