@@ -7,7 +7,6 @@ use crate::models::{
 use crate::parser::ReadUtils;
 use crate::ParserError;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use log::warn;
 
 fn extract_afi_safi_from_rib_type(
     rib_type: &TableDumpV2Type,
@@ -18,6 +17,71 @@ fn extract_afi_safi_from_rib_type(
 
 pub(crate) const fn rib_entry_min_len(is_add_path: bool) -> usize {
     2 /*peer_index*/ + 4 /*time*/ + 2 /*attr_len*/ + if is_add_path { 4 } else { 0 }
+}
+
+/// The attribute flag bit that switches the length field to two octets.
+const ATTR_EXTENDED_FLAG: u8 = 0x10;
+
+/// Reject an attribute block whose header list the attribute walker cannot even frame.
+///
+/// [`parse_attributes`](crate::parser::bgp::attributes::parse_attributes) reads a 3-byte header
+/// through `read_u16` when the extended-length flag is set, so a block that starts such a header
+/// with only one byte left for its length returns `Err` instead of a validation warning (a length
+/// overrun is only a warning). Every other header shape the entry framing check accepts is either
+/// decoded or reported as a warning by the walker; this mirrors that one fatal shape so the
+/// borrowed and route views reject the same records as the owned decoder.
+fn validate_attribute_header_frames(mut block: &[u8]) -> Result<(), ParserError> {
+    while block.len() >= 3 {
+        let (header_len, attr_len) = if block[0] & ATTR_EXTENDED_FLAG != 0 {
+            if block.len() < 4 {
+                return Err(ParserError::TruncatedMsg(
+                    "truncated attribute header".to_string(),
+                ));
+            }
+            (4usize, u16::from_be_bytes([block[2], block[3]]) as usize)
+        } else {
+            (3usize, block[2] as usize)
+        };
+        let end = header_len + attr_len;
+        if end > block.len() {
+            break;
+        }
+        block = &block[end..];
+    }
+    Ok(())
+}
+
+/// Check that `data` frames `entry_count` RIB entries, header, attribute payload and readable
+/// attribute headers included.
+///
+/// RIB entries are self-delimiting through their attribute length; the record body has no other
+/// framing. Every iterator (owned record parse, borrowed RIB view, route iterator) asks this
+/// before it starts producing entries from the block, so a record whose entry list is cut short
+/// or whose attribute headers cannot be framed is a record-level [`ParserError::TruncatedMsg`]
+/// everywhere instead of silently yielding the entries that happened to fit.
+pub(crate) fn validate_rib_afi_entry_frames(
+    mut data: &[u8],
+    is_add_path: bool,
+    entry_count: u16,
+) -> Result<(), ParserError> {
+    let header_len = rib_entry_min_len(is_add_path);
+    for _ in 0..entry_count {
+        if data.len() < header_len {
+            return Err(ParserError::TruncatedMsg(
+                "truncated RIB entry header".to_string(),
+            ));
+        }
+        let attr_len = u16::from_be_bytes([data[header_len - 2], data[header_len - 1]]) as usize;
+        let end = header_len + attr_len;
+        if data.len() < end {
+            return Err(ParserError::TruncatedMsg(
+                "truncated RIB entry attributes".to_string(),
+            ));
+        }
+        validate_attribute_header_frames(&data[header_len..end])?;
+        data = &data[end..];
+    }
+    Ok(())
 }
 
 /// RIB AFI-specific entries
@@ -43,20 +107,10 @@ pub fn parse_rib_afi_entries(
     let reserve = (entry_count as usize).min(max_possible);
     let mut rib_entries = Vec::with_capacity(reserve);
 
-    // get the u8 slice of the rest of the data
-    // let attr_data_slice = &input.into_inner()[(input.position() as usize)..];
+    validate_rib_afi_entry_frames(data.as_ref(), is_add_path, entry_count)?;
 
     for _i in 0..entry_count {
-        let entry = match parse_rib_entry(data, is_add_path, &afi, &safi, prefix) {
-            Ok(entry) => entry,
-            Err(e) => {
-                warn!(
-                    "early break due to error {} while parsing RIB AFI entries",
-                    e
-                );
-                break;
-            }
-        };
+        let entry = parse_rib_entry(data, is_add_path, &afi, &safi, prefix)?;
         rib_entries.push(entry);
     }
 

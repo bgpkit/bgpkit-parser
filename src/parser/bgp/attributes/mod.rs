@@ -32,10 +32,8 @@ use crate::encoder::sink::{with_u16_len, with_u8_len};
 use crate::error::{BgpValidationWarning, EncodingError, ParserError};
 use crate::parser::bgp::attributes::attr_01_origin::{encode_origin, parse_origin};
 use crate::parser::bgp::attributes::attr_02_17_as_path::encode_as_path;
+pub(crate) use crate::parser::bgp::attributes::attr_02_17_as_path::parse_as_path_slice;
 pub(crate) use crate::parser::bgp::attributes::attr_02_17_as_path::validate_as_path_slice;
-pub(crate) use crate::parser::bgp::attributes::attr_02_17_as_path::{
-    parse_as_path, parse_as_path_slice,
-};
 use crate::parser::bgp::attributes::attr_03_next_hop::{
     encode_next_hop, parse_next_hop, validate_mp_next_hop,
 };
@@ -237,10 +235,6 @@ pub(crate) struct AttributeValidationState {
 }
 
 impl AttributeValidationState {
-    pub(crate) fn new() -> Self {
-        Self::new_for_context(true)
-    }
-
     pub(crate) fn new_for_context(is_update: bool) -> Self {
         Self {
             warnings: Vec::new(),
@@ -251,16 +245,8 @@ impl AttributeValidationState {
         }
     }
 
-    fn has_raw_attr(&self, attr: u8) -> bool {
-        (self.attr_mask[(attr / 64) as usize] & (1u64 << (attr % 64))) != 0
-    }
-
     fn has_seen_attr(&self, attr: u8) -> bool {
         (self.seen_mask[(attr / 64) as usize] & (1u64 << (attr % 64))) != 0
-    }
-
-    pub(crate) fn has_attr(&self, attr_type: AttrType) -> bool {
-        self.has_raw_attr(u8::from(attr_type))
     }
 
     fn set_attr(&mut self, attr: u8) {
@@ -379,8 +365,7 @@ impl AttributeValidationState {
     /// Record that the attribute's value is present in the section.
     ///
     /// Called only after the length check, so a header whose declared length runs past the end
-    /// of the attribute section does not make [`Self::has_attr`] report an attribute that was
-    /// never decoded.
+    /// of the attribute section does not report an attribute that was never decoded.
     pub(crate) fn mark_present(&mut self, raw_attr_type: u8) {
         self.set_attr(raw_attr_type);
     }
@@ -465,38 +450,6 @@ impl AttributeValidationState {
                 ),
             });
         debug!("{remaining} trailing attribute-section byte(s)");
-    }
-
-    pub(crate) fn check_mandatory_attributes(
-        &mut self,
-        is_announcement: bool,
-        has_standard_nlri: bool,
-    ) {
-        if !is_announcement {
-            return;
-        }
-
-        if !self.has_attr(AttrType::ORIGIN) {
-            self.warnings
-                .push(BgpValidationWarning::MissingWellKnownAttribute {
-                    attr_type: AttrType::ORIGIN,
-                });
-        }
-
-        if !self.has_attr(AttrType::AS_PATH) {
-            self.warnings
-                .push(BgpValidationWarning::MissingWellKnownAttribute {
-                    attr_type: AttrType::AS_PATH,
-                });
-        }
-
-        let has_mp_reach = self.has_attr(AttrType::MP_REACHABLE_NLRI);
-        if (has_standard_nlri || !has_mp_reach) && !self.has_attr(AttrType::NEXT_HOP) {
-            self.warnings
-                .push(BgpValidationWarning::MissingWellKnownAttribute {
-                    attr_type: AttrType::NEXT_HOP,
-                });
-        }
     }
 
     pub(crate) fn finish(self) -> (Vec<BgpValidationWarning>, [u64; 4]) {
@@ -673,12 +626,44 @@ fn domain_path_family_warning(families: DomainPathFamilies) -> Option<BgpValidat
     })
 }
 
+/// Attribute types a route-only consumer needs: the effective AS path and the MP-REACH /
+/// MP-UNREACH prefixes. Everything else is skipped by the shared attribute walker without
+/// decoding its value.
+///
+/// Bit mask over the attribute type code (AS_PATH 2, MP_REACH_NLRI 14, MP_UNREACH_NLRI 15,
+/// AS4_PATH 17), one bit per code across four 64-bit words like the validation masks.
+const ROUTE_ATTRIBUTE_MASK: [u64; 4] = [(1 << 2) | (1 << 14) | (1 << 15) | (1 << 17), 0, 0, 0];
+
+/// The attribute values a route projection keeps: the first decodable AS_PATH, AS4_PATH,
+/// MP_REACH_NLRI and MP_UNREACH_NLRI.
+#[derive(Default)]
+pub(crate) struct RouteAttributeParts {
+    as_path: Option<AsPath>,
+    as4_path: Option<AsPath>,
+    announced: Vec<NetworkPrefix>,
+    withdrawn: Vec<NetworkPrefix>,
+}
+
+impl RouteAttributeParts {
+    /// Merge AS_PATH and AS4_PATH per RFC 6793 and return the path together with the MP prefixes.
+    pub(crate) fn into_route_parts(
+        self,
+    ) -> (Option<AsPath>, Vec<NetworkPrefix>, Vec<NetworkPrefix>) {
+        let as_path = match (self.as_path, self.as4_path) {
+            (None, None) => None,
+            (Some(path), None) | (None, Some(path)) => Some(path),
+            (Some(path), Some(as4_path)) => Some(AsPath::merge_aspath_as4path(&path, &as4_path)),
+        };
+        (as_path, self.announced, self.withdrawn)
+    }
+}
+
 /// Parse BGP attributes given a slice of u8 and some options.
 ///
 /// The `data: &[u8]` contains the entirety of the attributes bytes, therefore the size of
 /// the slice is the total byte length of the attributes section of the message.
 pub fn parse_attributes(
-    mut data: Bytes,
+    data: Bytes,
     asn_len: &AsnLength,
     add_path: bool,
     afi: Option<Afi>,
@@ -695,7 +680,108 @@ pub fn parse_attributes(
     } else {
         (data.remaining() / 16).clamp(8, 32)
     };
-    let mut attributes: Vec<Attribute> = Vec::with_capacity(estimated_attrs);
+    let mut inner: Vec<Attribute> = Vec::with_capacity(estimated_attrs);
+    let (mut validation_warnings, attr_mask) = parse_attributes_with(
+        data,
+        AttributeParseContext {
+            asn_len,
+            add_path,
+            afi,
+            safi,
+            prefixes,
+        },
+        None,
+        |value, flag| inner.push(Attribute { value, flag }),
+    )?;
+    if inner
+        .iter()
+        .any(|attribute| matches!(attribute.value, AttributeValue::DomainPath(_)))
+    {
+        let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
+        let families = DomainPathFamilies::from_attributes(&inner, declared);
+        if let Some(warning) = domain_path_family_warning(families) {
+            validation_warnings.push(warning);
+        }
+    }
+
+    Ok(Attributes {
+        inner,
+        validation_warnings,
+        attr_mask,
+    })
+}
+
+/// Parse only the attributes a route projection reads, skipping every other attribute value.
+///
+/// Runs the same header validation and decoding as [`parse_attributes`]; the kept attributes
+/// decode exactly as they would there, and no `Attributes` list is built.
+pub(crate) fn parse_route_attributes(
+    data: Bytes,
+    asn_len: &AsnLength,
+    add_path: bool,
+    afi: Option<Afi>,
+    safi: Option<Safi>,
+    prefixes: Option<&[NetworkPrefix]>,
+) -> Result<RouteAttributeParts, ParserError> {
+    let mut parts = RouteAttributeParts::default();
+    let mut seen_announced = false;
+    let mut seen_withdrawn = false;
+    parse_attributes_with(
+        data,
+        AttributeParseContext {
+            asn_len,
+            add_path,
+            afi,
+            safi,
+            prefixes,
+        },
+        Some(ROUTE_ATTRIBUTE_MASK),
+        |value, _flag| match value {
+            AttributeValue::AsPath(path) if parts.as_path.is_none() => parts.as_path = Some(path),
+            AttributeValue::As4Path(path) if parts.as4_path.is_none() => {
+                parts.as4_path = Some(path)
+            }
+            AttributeValue::MpReachNlri(nlri) if !seen_announced => {
+                seen_announced = true;
+                parts.announced = nlri.prefixes;
+            }
+            AttributeValue::MpUnreachNlri(nlri) if !seen_withdrawn => {
+                seen_withdrawn = true;
+                parts.withdrawn = nlri.prefixes;
+            }
+            _ => {}
+        },
+    )?;
+    Ok(parts)
+}
+
+/// The single attribute-section walker: header framing, length checks, validation findings and
+/// per-type decoding live here. Callers choose which attribute types to decode (`keep`) and what
+/// to do with each decoded [`Attribute`] (`emit`).
+pub(crate) struct AttributeParseContext<'a> {
+    asn_len: &'a AsnLength,
+    add_path: bool,
+    afi: Option<Afi>,
+    safi: Option<Safi>,
+    prefixes: Option<&'a [NetworkPrefix]>,
+}
+
+pub(crate) fn parse_attributes_with<F>(
+    mut data: Bytes,
+    ctx: AttributeParseContext<'_>,
+    keep_mask: Option<[u64; 4]>,
+    mut emit: F,
+) -> Result<(Vec<BgpValidationWarning>, [u64; 4]), ParserError>
+where
+    F: FnMut(AttributeValue, AttrFlags),
+{
+    let AttributeParseContext {
+        asn_len,
+        add_path,
+        afi,
+        safi,
+        prefixes,
+    } = ctx;
     // MRT TABLE_DUMP and TABLE_DUMP_V2 RIB entries pass explicit AFI/SAFI/prefix
     // context; BGP UPDATE attribute sections pass `(None, None, None)`.
     let is_update = afi.is_none() && safi.is_none() && prefixes.is_none();
@@ -713,7 +799,7 @@ pub fn parse_attributes(
 
         // has content to read
         let flag = AttrFlags::from_bits_retain(data.read_u8()?);
-        let attr_type = data.read_u8()?;
+        let raw_attr_type = data.read_u8()?;
         let attr_length = match flag.contains(AttrFlags::EXTENDED) {
             false => data.read_u8()? as usize,
             true => data.read_u16()? as usize,
@@ -721,12 +807,12 @@ pub fn parse_attributes(
 
         debug!(
             "reading attribute: type -- {:?}, length -- {}",
-            attr_type, attr_length
+            raw_attr_type, attr_length
         );
 
-        let attr_type = AttrType::from(attr_type);
+        let attr_type = AttrType::from(raw_attr_type);
 
-        let partial = validation.observe_header(attr_type.into(), attr_type, flag, attr_length);
+        let partial = validation.observe_header(raw_attr_type, attr_type, flag, attr_length);
 
         let bytes_left = data.remaining();
 
@@ -747,6 +833,13 @@ pub fn parse_attributes(
         // the mandatory-attribute check. A header whose length overruns the section returned
         // above and must not leave a bit set that reports a value which was never decoded.
         validation.mark_present(attr_type.into());
+        if let Some(keep_mask) = keep_mask {
+            let code = raw_attr_type as usize;
+            if keep_mask[code / 64] & (1u64 << (code % 64)) == 0 {
+                data.advance(attr_length);
+                continue;
+            }
+        }
         let value_start = section.len() - data.len();
         let raw_code = u8::from(attr_type);
 
@@ -786,37 +879,37 @@ pub fn parse_attributes(
 
             if let Some(t) = get_deprecated_attr_type(raw_code) {
                 debug!("deprecated attribute type: {} - {}", raw_code, t);
-                attributes.push(Attribute {
-                    value: AttributeValue::Deprecated(AttrRaw {
+                emit(
+                    AttributeValue::Deprecated(AttrRaw {
                         code: raw_code,
                         bytes: attr_data,
                     }),
                     flag,
-                });
+                );
                 continue;
             }
 
             if matches!(attr_type, AttrType::Unknown(_)) {
                 debug!("unknown attribute type: {}", raw_code);
-                attributes.push(Attribute {
-                    value: AttributeValue::Unknown(AttrRaw {
+                emit(
+                    AttributeValue::Unknown(AttrRaw {
                         code: raw_code,
                         bytes: attr_data,
                     }),
                     flag,
-                });
+                );
                 continue;
             }
 
             if is_raw_retained_attr(attr_type) {
                 debug!("raw-retained attribute type: {}", raw_code);
-                attributes.push(Attribute {
-                    value: AttributeValue::Raw(AttrRaw {
+                emit(
+                    AttributeValue::Raw(AttrRaw {
                         code: raw_code,
                         bytes: attr_data,
                     }),
                     flag,
-                });
+                );
                 continue;
             }
 
@@ -869,36 +962,40 @@ pub fn parse_attributes(
 
         match attr {
             Ok(value) => {
-                assert_eq!(attr_type, value.attr_type());
-                match &value {
-                    AttributeValue::AsPath(path) => {
-                        validation.observe_as_path(AttrType::AS_PATH, path);
+                // A selective consumer (the route projection) discards validation findings, so
+                // it does not pay for the value-level observations or the type self-check either.
+                if keep_mask.is_none() {
+                    assert_eq!(attr_type, value.attr_type());
+                    match &value {
+                        AttributeValue::AsPath(path) => {
+                            validation.observe_as_path(AttrType::AS_PATH, path);
+                        }
+                        AttributeValue::As4Path(path) => {
+                            validation.observe_as_path(AttrType::AS4_PATH, path);
+                        }
+                        AttributeValue::Aggregator { asn, .. } => {
+                            validation.observe_aggregator(AttrType::AGGREGATOR, *asn);
+                        }
+                        AttributeValue::As4Aggregator { asn, .. } => {
+                            validation.observe_aggregator(AttrType::AS4_AGGREGATOR, *asn);
+                        }
+                        AttributeValue::MpReachNlri(nlri) => {
+                            validation.observe_mp_reach_next_hop(nlri);
+                        }
+                        _ => {}
                     }
-                    AttributeValue::As4Path(path) => {
-                        validation.observe_as_path(AttrType::AS4_PATH, path);
-                    }
-                    AttributeValue::Aggregator { asn, .. } => {
-                        validation.observe_aggregator(AttrType::AGGREGATOR, *asn);
-                    }
-                    AttributeValue::As4Aggregator { asn, .. } => {
-                        validation.observe_aggregator(AttrType::AS4_AGGREGATOR, *asn);
-                    }
-                    AttributeValue::MpReachNlri(nlri) => {
-                        validation.observe_mp_reach_next_hop(nlri);
-                    }
-                    _ => {}
                 }
-                attributes.push(Attribute { value, flag });
+                emit(value, flag);
             }
             Err(e) => {
                 validation.observe_parse_error(attr_type, partial, &e);
-                attributes.push(Attribute {
-                    value: AttributeValue::Raw(AttrRaw {
+                emit(
+                    AttributeValue::Raw(AttrRaw {
                         code: raw_code,
                         bytes: section.slice(value_start..value_start + attr_length),
                     }),
                     flag,
-                });
+                );
                 continue;
             }
         };
@@ -911,23 +1008,8 @@ pub fn parse_attributes(
         validation.observe_trailing_header_fragment(data.remaining());
     }
 
-    let (mut validation_warnings, attr_mask) = validation.finish();
-    if attributes
-        .iter()
-        .any(|attribute| matches!(attribute.value, AttributeValue::DomainPath(_)))
-    {
-        let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
-        let families = DomainPathFamilies::from_attributes(&attributes, declared);
-        if let Some(warning) = domain_path_family_warning(families) {
-            validation_warnings.push(warning);
-        }
-    }
-
-    Ok(Attributes {
-        inner: attributes,
-        validation_warnings,
-        attr_mask,
-    })
+    let (validation_warnings, attr_mask) = validation.finish();
+    Ok((validation_warnings, attr_mask))
 }
 
 /// Whether any route in this NLRI carries an ADD-PATH identifier (RFC 7911).

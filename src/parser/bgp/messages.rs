@@ -11,8 +11,10 @@ use crate::models::capabilities::{
     MultiprotocolExtensionsCapability, RouteRefreshCapability,
 };
 use crate::models::error::BgpError;
-use crate::parser::bgp::attributes::parse_attributes;
-use crate::parser::{encode_nlri_prefixes, parse_nlri_list, ReadUtils};
+use crate::parser::bgp::attributes::{
+    parse_attributes, parse_route_attributes, RouteAttributeParts,
+};
+use crate::parser::{encode_nlri_prefixes, parse_nlri_list_slice, ReadUtils};
 use log::warn;
 use zerocopy::big_endian::{U16, U32};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -136,6 +138,29 @@ pub fn parse_bgp_message(
     add_path: bool,
     asn_len: &AsnLength,
 ) -> Result<BgpMessage, ParserError> {
+    let (msg_type, mut msg_data) = read_bgp_message_header(data)?;
+    Ok(match msg_type {
+        BgpMessageType::OPEN => BgpMessage::Open(parse_bgp_open_message(&mut msg_data)?),
+        BgpMessageType::UPDATE => {
+            BgpMessage::Update(parse_bgp_update_message(msg_data, add_path, asn_len)?)
+        }
+        BgpMessageType::NOTIFICATION => {
+            BgpMessage::Notification(parse_bgp_notification_message(msg_data)?)
+        }
+        BgpMessageType::KEEPALIVE => BgpMessage::KeepAlive,
+        BgpMessageType::ROUTE_REFRESH => {
+            BgpMessage::RouteRefresh(parse_bgp_route_refresh_message(&mut msg_data)?)
+        }
+    })
+}
+
+/// Read and validate the BGP message header and split off the message body.
+///
+/// This is the single framing check for both the full message parser and the route-only
+/// projection: marker, length range, message type, per-type length limits and body split.
+pub(crate) fn read_bgp_message_header(
+    data: &mut Bytes,
+) -> Result<(BgpMessageType, Bytes), ParserError> {
     data.has_n_remaining(19)?;
     read_and_validate_bgp_marker(data)?;
 
@@ -178,21 +203,8 @@ pub fn parse_bgp_message(
     validate_bgp_message_length(msg_type, length)?;
 
     let bgp_msg_length = bgp_body_length(length, data.remaining());
-    let mut msg_data = data.split_to(bgp_msg_length);
-
-    Ok(match msg_type {
-        BgpMessageType::OPEN => BgpMessage::Open(parse_bgp_open_message(&mut msg_data)?),
-        BgpMessageType::UPDATE => {
-            BgpMessage::Update(parse_bgp_update_message(msg_data, add_path, asn_len)?)
-        }
-        BgpMessageType::NOTIFICATION => {
-            BgpMessage::Notification(parse_bgp_notification_message(msg_data)?)
-        }
-        BgpMessageType::KEEPALIVE => BgpMessage::KeepAlive,
-        BgpMessageType::ROUTE_REFRESH => {
-            BgpMessage::RouteRefresh(parse_bgp_route_refresh_message(&mut msg_data)?)
-        }
-    })
+    let msg_data = data.split_to(bgp_msg_length);
+    Ok((msg_type, msg_data))
 }
 
 /// Parse BGP ROUTE-REFRESH message.
@@ -591,7 +603,7 @@ impl BgpOpenMessage {
 /// Returns `Ok(vec![])` for empty NLRI. Returns `Err` for malformed NLRI
 /// (invalid prefix lengths, truncated data), so that the caller
 /// in `parse_bgp_update_message` can convert it to a `MalformedNlri` warning.
-fn read_nlri(input: Bytes, afi: &Afi, add_path: bool) -> Result<Vec<NetworkPrefix>, ParserError> {
+fn read_nlri(input: &[u8], afi: &Afi, add_path: bool) -> Result<Vec<NetworkPrefix>, ParserError> {
     let length = input.len();
     if length == 0 {
         return Ok(vec![]);
@@ -605,7 +617,7 @@ fn read_nlri(input: Bytes, afi: &Afi, add_path: bool) -> Result<Vec<NetworkPrefi
         ));
     }
 
-    parse_nlri_list(input, add_path, afi)
+    parse_nlri_list_slice(input, add_path, afi)
 }
 
 /// read bgp update message.
@@ -618,57 +630,20 @@ fn read_nlri(input: Bytes, afi: &Afi, add_path: bool) -> Result<Vec<NetworkPrefi
 /// semantics can inspect the warnings and act accordingly. Attribute-section
 /// framing errors (wrong length fields, truncated data) remain fatal.
 pub fn parse_bgp_update_message(
-    mut input: Bytes,
+    input: Bytes,
     add_path: bool,
     asn_len: &AsnLength,
 ) -> Result<BgpUpdateMessage, ParserError> {
-    // NOTE: AFI for routes outside attributes are IPv4 ONLY.
-    let afi = Afi::Ipv4;
-
-    // parse withdrawn prefixes NLRI
-    let withdrawn_bytes_length_raw = input.read_u16()?;
-    let withdrawn_bytes_length = withdrawn_bytes_length_raw as usize;
-    input.has_n_remaining(withdrawn_bytes_length)?;
-    let withdrawn_bytes = input.split_to(withdrawn_bytes_length);
-    let (withdrawn_prefixes, withdrawn_nlri_error) =
-        match read_nlri(withdrawn_bytes.clone(), &afi, add_path) {
-            Ok(pfxs) => (pfxs, None),
-            Err(e) => (
-                Vec::new(),
-                Some(BgpValidationWarning::MalformedNlri {
-                    nlri_type: "withdrawn",
-                    reason: e.to_string(),
-                    raw_bytes: withdrawn_bytes.to_vec(),
-                }),
-            ),
-        };
-
-    // parse attributes
-    let attribute_length_raw = input.read_u16()?;
-    // Defensive check: ensure attribute_length fits in usize
-    // u16 to usize conversion is always safe on 32/64-bit platforms,
-    // but this check ensures safety on all architectures
-    let attribute_length = attribute_length_raw as usize;
-
-    input.has_n_remaining(attribute_length)?;
-    let attr_data_slice = input.split_to(attribute_length);
-    let mut attributes = parse_attributes(attr_data_slice, asn_len, add_path, None, None, None)?;
-
-    // parse announced prefixes nlri.
-    // the remaining bytes are announced prefixes.
-    let announced_bytes_present = !input.is_empty();
-    let (announced_prefixes, announced_nlri_error) = match read_nlri(input.clone(), &afi, add_path)
-    {
-        Ok(pfxs) => (pfxs, None),
-        Err(e) => (
-            Vec::new(),
-            Some(BgpValidationWarning::MalformedNlri {
-                nlri_type: "announced",
-                reason: e.to_string(),
-                raw_bytes: input.to_vec(),
-            }),
-        ),
-    };
+    let BgpUpdateSections {
+        withdrawn_prefixes,
+        withdrawn_nlri_error,
+        withdrawn_bytes_length,
+        attribute_bytes,
+        announced_prefixes,
+        announced_nlri_error,
+        announced_bytes_present,
+    } = split_bgp_update_sections(input, add_path)?;
+    let mut attributes = parse_attributes(attribute_bytes, asn_len, add_path, None, None, None)?;
 
     // validate mandatory attributes.
     // Use `announced_bytes_present` (wire-level) rather than
@@ -792,6 +767,109 @@ pub fn parse_bgp_update_message(
         withdrawn_prefixes,
         attributes,
         announced_prefixes,
+    })
+}
+
+/// The three byte sections of a BGP UPDATE body.
+struct BgpUpdateSections {
+    withdrawn_prefixes: Vec<NetworkPrefix>,
+    withdrawn_nlri_error: Option<BgpValidationWarning>,
+    withdrawn_bytes_length: usize,
+    attribute_bytes: Bytes,
+    announced_prefixes: Vec<NetworkPrefix>,
+    announced_nlri_error: Option<BgpValidationWarning>,
+    announced_bytes_present: bool,
+}
+
+/// Split a BGP UPDATE body into its withdrawn NLRI, attribute and announced NLRI sections and
+/// decode the classic IPv4 NLRI. Malformed NLRI is reported through the returned warnings and
+/// leaves an empty prefix list, per RFC 7606.
+fn split_bgp_update_sections(
+    mut input: Bytes,
+    add_path: bool,
+) -> Result<BgpUpdateSections, ParserError> {
+    // NOTE: AFI for routes outside attributes are IPv4 ONLY.
+    let afi = Afi::Ipv4;
+
+    // parse withdrawn prefixes NLRI
+    let withdrawn_bytes_length = input.read_u16()? as usize;
+    input.has_n_remaining(withdrawn_bytes_length)?;
+    let withdrawn_bytes = input.split_to(withdrawn_bytes_length);
+    let (withdrawn_prefixes, withdrawn_nlri_error) =
+        match read_nlri(withdrawn_bytes.as_ref(), &afi, add_path) {
+            Ok(pfxs) => (pfxs, None),
+            Err(e) => (
+                Vec::new(),
+                Some(BgpValidationWarning::MalformedNlri {
+                    nlri_type: "withdrawn",
+                    reason: e.to_string(),
+                    raw_bytes: withdrawn_bytes.to_vec(),
+                }),
+            ),
+        };
+
+    // parse attributes
+    let attribute_length = input.read_u16()? as usize;
+    input.has_n_remaining(attribute_length)?;
+    let attribute_bytes = input.split_to(attribute_length);
+
+    // parse announced prefixes NLRI: the remaining bytes are announced prefixes.
+    let announced_bytes_present = !input.is_empty();
+    let (announced_prefixes, announced_nlri_error) = match read_nlri(input.as_ref(), &afi, add_path)
+    {
+        Ok(pfxs) => (pfxs, None),
+        Err(e) => (
+            Vec::new(),
+            Some(BgpValidationWarning::MalformedNlri {
+                nlri_type: "announced",
+                reason: e.to_string(),
+                raw_bytes: input.to_vec(),
+            }),
+        ),
+    };
+
+    Ok(BgpUpdateSections {
+        withdrawn_prefixes,
+        withdrawn_nlri_error,
+        withdrawn_bytes_length,
+        attribute_bytes,
+        announced_prefixes,
+        announced_nlri_error,
+        announced_bytes_present,
+    })
+}
+
+/// A BGP UPDATE body decoded for a route-only consumer: the classic NLRI and only the attribute
+/// values a route projection reads.
+pub(crate) struct RouteUpdateMessage {
+    pub withdrawn_prefixes: Vec<NetworkPrefix>,
+    pub announced_prefixes: Vec<NetworkPrefix>,
+    pub attributes: RouteAttributeParts,
+}
+
+/// Parse a BGP UPDATE body for a route-only consumer.
+///
+/// The body framing and classic NLRI decoding are shared with [`parse_bgp_update_message`];
+/// malformed NLRI is treated the same way (no prefixes); attribute values other than the ones a
+/// route projection needs are skipped without decoding.
+pub(crate) fn parse_route_update_message(
+    input: Bytes,
+    add_path: bool,
+    asn_len: &AsnLength,
+) -> Result<RouteUpdateMessage, ParserError> {
+    let sections = split_bgp_update_sections(input, add_path)?;
+    let attributes = parse_route_attributes(
+        sections.attribute_bytes,
+        asn_len,
+        add_path,
+        None,
+        None,
+        None,
+    )?;
+    Ok(RouteUpdateMessage {
+        withdrawn_prefixes: sections.withdrawn_prefixes,
+        announced_prefixes: sections.announced_prefixes,
+        attributes,
     })
 }
 
