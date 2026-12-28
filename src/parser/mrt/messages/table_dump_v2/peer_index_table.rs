@@ -191,7 +191,9 @@ impl PeerIndexTable {
         let mut peer_ids: Vec<_> = self.id_peer_map.keys().collect();
         peer_ids.sort();
         for id in peer_ids {
-            let peer = self.id_peer_map.get(id).unwrap();
+            let Some(peer) = self.id_peer_map.get(id) else {
+                continue;
+            };
             // Encode PeerType
             buf.put_u8(peer.peer_type.bits());
 

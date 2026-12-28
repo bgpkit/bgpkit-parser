@@ -189,8 +189,15 @@ pub(crate) fn frame_common_header_captured<'a, T: Read>(
     }
 
     // Single bounds check via zerocopy instead of four sequential cursor reads.
-    let raw = RawMrtCommonHeader::ref_from_bytes(&header.bytes[..12])
-        .expect("base_bytes is exactly 12 bytes with no alignment requirement");
+    let raw = match RawMrtCommonHeader::ref_from_bytes(&header.bytes[..12]) {
+        Ok(raw) => raw,
+        Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "MRT header does not frame as 12 bytes",
+            ))
+        }
+    };
 
     let timestamp = raw.timestamp.get();
     let entry_subtype = raw.entry_subtype.get();
@@ -231,12 +238,9 @@ pub(crate) fn frame_common_header_captured<'a, T: Read>(
                     "failed to fill whole buffer",
                 ));
             }
-            (
-                Some(u32::from_be_bytes(
-                    header.bytes[12..16].try_into().expect("four bytes"),
-                )),
-                length - 4,
-            )
+            let mut microsecond_bytes = [0u8; 4];
+            microsecond_bytes.copy_from_slice(&header.bytes[12..16]);
+            (Some(u32::from_be_bytes(microsecond_bytes)), length - 4)
         }
         _ => (None, length),
     };

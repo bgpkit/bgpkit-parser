@@ -15,7 +15,7 @@ pub trait RisLiveClientMessage: Serialize {
             "type": self.msg_type(),
             "data": self
         }))
-        .unwrap()
+        .unwrap_or_default()
     }
 }
 

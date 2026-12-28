@@ -219,8 +219,14 @@ pub fn parse_bgp_route_refresh_message(
     let mut header_bytes = [0u8; 4];
     input.copy_to_slice(&mut header_bytes);
     // Single bounds check via zerocopy instead of three sequential cursor reads.
-    let raw = RawRouteRefreshHeader::ref_from_bytes(&header_bytes)
-        .expect("header_bytes is exactly 4 bytes with no alignment requirement");
+    let raw = match RawRouteRefreshHeader::ref_from_bytes(&header_bytes) {
+        Ok(raw) => raw,
+        Err(_) => {
+            return Err(ParserError::ParseError(
+                "ROUTE-REFRESH header does not frame as four bytes".to_string(),
+            ))
+        }
+    };
 
     Ok(BgpRouteRefreshMessage {
         afi: raw.afi.get(),
@@ -308,8 +314,14 @@ pub fn parse_bgp_open_message(input: &mut Bytes) -> Result<BgpOpenMessage, Parse
     let mut header_bytes = [0u8; 10];
     input.copy_to_slice(&mut header_bytes);
     // Single bounds check via zerocopy instead of five sequential cursor reads.
-    let raw = RawBgpOpenHeader::ref_from_bytes(&header_bytes)
-        .expect("header_bytes is exactly 10 bytes with no alignment requirement");
+    let raw = match RawBgpOpenHeader::ref_from_bytes(&header_bytes) {
+        Ok(raw) => raw,
+        Err(_) => {
+            return Err(ParserError::ParseError(
+                "OPEN header does not frame as ten bytes".to_string(),
+            ))
+        }
+    };
 
     let version = raw.version;
     let asn = Asn::new_16bit(raw.asn.get());
@@ -939,13 +951,15 @@ impl BgpUpdateMessage {
         }
 
         // has only one attribute, check if it is withdrawal attribute
-        if let AttributeValue::MpUnreachNlri(nlri) = &self.attributes.inner.first().unwrap().value {
-            // Every family's collection has to be empty: an EVPN withdrawal
-            // carries its routes in `evpn_nlris`, not in `prefixes`.
-            if nlri.is_empty() {
-                // the only attribute is MP_UNREACH_NLRI with no prefixes:
-                // case 2 end-of-rib
-                return true;
+        if let Some(first) = self.attributes.inner.first() {
+            if let AttributeValue::MpUnreachNlri(nlri) = &first.value {
+                // Every family's collection has to be empty: an EVPN withdrawal
+                // carries its routes in `evpn_nlris`, not in `prefixes`.
+                if nlri.is_empty() {
+                    // the only attribute is MP_UNREACH_NLRI with no prefixes:
+                    // case 2 end-of-rib
+                    return true;
+                }
             }
         }
 

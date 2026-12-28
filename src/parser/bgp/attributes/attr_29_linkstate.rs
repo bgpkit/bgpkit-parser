@@ -830,22 +830,28 @@ pub fn encode_link_state_nlri(
         match nlri.nlri_type {
             NlriType::Node => {}
             NlriType::Link => {
-                let remote = nlri
-                    .remote_node_descriptors
-                    .as_ref()
-                    .expect("Link descriptor check above");
+                let remote = nlri.remote_node_descriptors.as_ref().ok_or_else(|| {
+                    EncodingError::unencodable(
+                        "BGP-LS Link NLRI",
+                        "Link NLRI requires remote node descriptors",
+                    )
+                })?;
                 encode_node_descriptor_container(257, remote, nlri.protocol_id, b)?;
-                let link = nlri
-                    .link_descriptors
-                    .as_ref()
-                    .expect("Link descriptor check above");
+                let link = nlri.link_descriptors.as_ref().ok_or_else(|| {
+                    EncodingError::unencodable(
+                        "BGP-LS Link NLRI",
+                        "Link NLRI requires link descriptors",
+                    )
+                })?;
                 encode_link_descriptor_sequence(link, nlri.protocol_id, b)?;
             }
             NlriType::Ipv4TopologyPrefix | NlriType::Ipv6TopologyPrefix => {
-                let prefix = nlri
-                    .prefix_descriptors
-                    .as_ref()
-                    .expect("Prefix descriptor check above");
+                let prefix = nlri.prefix_descriptors.as_ref().ok_or_else(|| {
+                    EncodingError::unencodable(
+                        "BGP-LS Prefix NLRI",
+                        "Prefix NLRI requires prefix descriptors",
+                    )
+                })?;
                 let is_ipv6 = nlri.nlri_type == NlriType::Ipv6TopologyPrefix;
                 encode_prefix_descriptor_sequence(prefix, is_ipv6, nlri.protocol_id, b)?;
             }

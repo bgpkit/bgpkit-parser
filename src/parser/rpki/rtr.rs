@@ -548,39 +548,39 @@ impl<R: Read> RtrPduReader<R> {
     ///
     /// Any I/O error from the reader, a truncated stream, or an invalid PDU.
     pub fn read_pdu(&mut self) -> Result<RtrPdu, RtrError> {
-        if self.length.is_none() {
-            self.fill_to(RTR_HEADER_LEN)?;
-            let (length, pdu_type) = {
-                let header = &self.buffer[..RTR_HEADER_LEN];
-                (
-                    u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize,
-                    header[1],
-                )
-            };
-            if length < RTR_HEADER_LEN {
-                // Keep the octets: the next call reports the same framing error instead of
-                // reframing from the middle of a PDU whose end is unknown.
-                return Err(RtrError::InvalidLength {
-                    expected: RTR_HEADER_LEN as u32,
-                    actual: length as u32,
-                    pdu_type,
-                });
+        let length = match self.length {
+            Some(length) => length,
+            None => {
+                self.fill_to(RTR_HEADER_LEN)?;
+                let (length, pdu_type) = {
+                    let header = &self.buffer[..RTR_HEADER_LEN];
+                    (
+                        u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize,
+                        header[1],
+                    )
+                };
+                if length < RTR_HEADER_LEN {
+                    // Keep the octets: the next call reports the same framing error instead of
+                    // reframing from the middle of a PDU whose end is unknown.
+                    return Err(RtrError::InvalidLength {
+                        expected: RTR_HEADER_LEN as u32,
+                        actual: length as u32,
+                        pdu_type,
+                    });
+                }
+                // Reject implausibly large PDUs before allocating, so a crafted header cannot drive a
+                // multi-gigabyte allocation (memory-exhaustion DoS).
+                if length > RTR_MAX_ERROR_REPORT_LEN {
+                    return Err(RtrError::InvalidLength {
+                        expected: RTR_MAX_ERROR_REPORT_LEN as u32,
+                        actual: length as u32,
+                        pdu_type,
+                    });
+                }
+                self.length = Some(length);
+                length
             }
-            // Reject implausibly large PDUs before allocating, so a crafted header cannot drive a
-            // multi-gigabyte allocation (memory-exhaustion DoS).
-            if length > RTR_MAX_ERROR_REPORT_LEN {
-                return Err(RtrError::InvalidLength {
-                    expected: RTR_MAX_ERROR_REPORT_LEN as u32,
-                    actual: length as u32,
-                    pdu_type,
-                });
-            }
-            self.length = Some(length);
-        }
-
-        let length = self
-            .length
-            .expect("length is set once the header has been read");
+        };
         self.fill_to(length)?;
         let (pdu, _) = parse_rtr_pdu(&self.buffer[..length])?;
         self.buffer.clear();
