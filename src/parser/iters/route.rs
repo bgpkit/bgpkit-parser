@@ -516,36 +516,6 @@ fn parse_bgp4mp_routes(
     parse_bgp_message_routes(data, add_path, &asn_len, timestamp, peer_ip, peer_asn)
 }
 
-fn table_dump_v2_afi_safi(rib_type: TableDumpV2Type) -> Result<(Afi, Safi), ParserError> {
-    match rib_type {
-        TableDumpV2Type::RibIpv4Unicast | TableDumpV2Type::RibIpv4UnicastAddPath => {
-            Ok((Afi::Ipv4, Safi::Unicast))
-        }
-        TableDumpV2Type::RibIpv4Multicast | TableDumpV2Type::RibIpv4MulticastAddPath => {
-            Ok((Afi::Ipv4, Safi::Multicast))
-        }
-        TableDumpV2Type::RibIpv6Unicast | TableDumpV2Type::RibIpv6UnicastAddPath => {
-            Ok((Afi::Ipv6, Safi::Unicast))
-        }
-        TableDumpV2Type::RibIpv6Multicast | TableDumpV2Type::RibIpv6MulticastAddPath => {
-            Ok((Afi::Ipv6, Safi::Multicast))
-        }
-        _ => Err(ParserError::ParseError(format!(
-            "wrong RIB type for parsing: {rib_type:?}"
-        ))),
-    }
-}
-
-fn is_add_path_rib_type(rib_type: TableDumpV2Type) -> bool {
-    matches!(
-        rib_type,
-        TableDumpV2Type::RibIpv4UnicastAddPath
-            | TableDumpV2Type::RibIpv4MulticastAddPath
-            | TableDumpV2Type::RibIpv6UnicastAddPath
-            | TableDumpV2Type::RibIpv6MulticastAddPath
-    )
-}
-
 fn parse_table_dump_routes(sub_type: u16, mut data: Bytes) -> Result<RouteRecordIter, ParserError> {
     let afi = match sub_type {
         1 => Afi::Ipv4,
@@ -613,8 +583,10 @@ fn parse_table_dump_v2_routes(
             ParserError::Unsupported("TableDumpV2 RibGeneric is not currently supported".into()),
         ),
         rib_type => {
-            let (afi, safi) = table_dump_v2_afi_safi(rib_type)?;
-            let is_add_path = is_add_path_rib_type(rib_type);
+            let (afi, safi, is_add_path) = crate::parser::mrt::frame::rib_afi_safi(rib_type)
+                .ok_or_else(|| {
+                    ParserError::ParseError(format!("wrong RIB type for parsing: {rib_type:?}"))
+                })?;
             let _sequence_number = data.read_u32()?;
             let prefix = data.read_nlri_prefix(&afi, false)?;
             let entry_count = data.read_u16()?;

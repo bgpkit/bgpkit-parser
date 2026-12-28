@@ -47,7 +47,6 @@ for announcement in parser.into_update_iter() {
 use crate::models::*;
 use crate::parser::iters::handle_record_parse_error;
 use crate::parser::BgpkitParser;
-use crate::Elementor;
 use std::io::Read;
 use std::net::IpAddr;
 
@@ -148,7 +147,6 @@ impl MrtUpdate {
 /// the raw message structures.
 pub struct UpdateIterator<R> {
     parser: BgpkitParser<R>,
-    elementor: Elementor,
     pending_table_dump: Vec<TableDumpMessage>,
 }
 
@@ -156,7 +154,6 @@ impl<R> UpdateIterator<R> {
     pub(crate) fn new(parser: BgpkitParser<R>) -> Self {
         UpdateIterator {
             parser,
-            elementor: Elementor::new(),
             pending_table_dump: Vec::new(),
         }
     }
@@ -226,9 +223,8 @@ impl<R: Read> Iterator for UpdateIterator<R> {
                 MrtMessage::LegacyBgp(LegacyBgp::StateChange(_)) => continue,
                 MrtMessage::TableDumpV2Message(msg) => {
                     match msg {
-                        TableDumpV2Message::PeerIndexTable(p) => {
-                            // Store peer table for later use and continue
-                            self.elementor.peer_table = Some(p);
+                        TableDumpV2Message::PeerIndexTable(_) => {
+                            // Peer table records carry no update data; skip and continue.
                             continue;
                         }
                         TableDumpV2Message::RibAfi(entries) => {
@@ -269,7 +265,6 @@ impl<R: Read> Iterator for UpdateIterator<R> {
 /// allowing users to handle parsing errors explicitly instead of having them logged and skipped.
 pub struct FallibleUpdateIterator<R> {
     parser: BgpkitParser<R>,
-    elementor: Elementor,
     pending_table_dump: Vec<TableDumpMessage>,
     finished: bool,
 }
@@ -278,7 +273,6 @@ impl<R> FallibleUpdateIterator<R> {
     pub(crate) fn new(parser: BgpkitParser<R>) -> Self {
         FallibleUpdateIterator {
             parser,
-            elementor: Elementor::new(),
             pending_table_dump: Vec::new(),
             finished: false,
         }
@@ -338,8 +332,7 @@ impl<R: Read> Iterator for FallibleUpdateIterator<R> {
                         }
                         MrtMessage::LegacyBgp(LegacyBgp::StateChange(_)) => continue,
                         MrtMessage::TableDumpV2Message(msg) => match msg {
-                            TableDumpV2Message::PeerIndexTable(p) => {
-                                self.elementor.peer_table = Some(p);
+                            TableDumpV2Message::PeerIndexTable(_) => {
                                 continue;
                             }
                             TableDumpV2Message::RibAfi(entries) => {
