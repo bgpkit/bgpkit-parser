@@ -1,0 +1,84 @@
+name: fuzz
+
+on:
+  schedule:
+    # Weekly: Monday 06:17 UTC
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds to fuzz each target"
+        default: "60"
+  pull_request:
+    branches: [ main ]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_attributes
+          - fuzz_bgp_message
+          - fuzz_bmp
+          - fuzz_mrt_header
+          - fuzz_mrt_record
+          - fuzz_nlri
+          - fuzz_parser
+          - fuzz_rislive
+          - fuzz_rtr
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz ${{ matrix.target }}
+        run: >-
+          cargo +nightly fuzz run --fuzz-dir tests/fuzz ${{ matrix.target }}
+          -- -max_total_time=${{ github.event.inputs.seconds || '60' }}
+
+  replay:
+    name: Replay MRT fixtures through fuzz_parser
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Seed the corpus from the MRT fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          corpus=tests/fuzz/corpus/fuzz_parser
+          mkdir -p "$corpus"
+          while IFS= read -r f; do
+            name="${f#tests/fixtures/}"
+            name="${name//\//_}"
+            gzip -dc "$f" > "$corpus/$name"
+          done < <(find tests/fixtures -name '*.gz' | sort)
+          ls -l "$corpus"
+      - name: Replay the corpus once per input
+        run: cargo +nightly fuzz run --fuzz-dir tests/fuzz fuzz_parser -- -runs=0
