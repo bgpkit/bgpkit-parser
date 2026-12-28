@@ -15,17 +15,22 @@ proptest! {
 
     #[test]
     fn arbitrary_mrt_bodies_never_panic_in_the_iterators(
-        entry_type in prop::sample::select(vec![5u16, 11, 12, 13, 16, 32, 48]),
-        subtype in any::<u16>(),
+        pair in prop::sample::select(VALID_MRT_HEADERS.to_vec()),
         body in prop::collection::vec(any::<u8>(), 0..256),
     ) {
-        // A well-formed MRT common header whose body length matches the generated body, so the
-        // framing layer accepts the record and the body decoder actually runs.
-        let mut wire = Vec::with_capacity(12 + body.len());
+        let (entry_type, subtype) = pair;
+        // A well-formed MRT common header whose body length matches the generated body and a
+        // subtype the body dispatcher accepts, so the framing layer and the body decoder run.
+        let extended = matches!(entry_type, 17 | 33 | 49);
+        let mut wire = Vec::with_capacity(16 + body.len());
         wire.extend_from_slice(&1_700_000_000u32.to_be_bytes());
         wire.extend_from_slice(&entry_type.to_be_bytes());
         wire.extend_from_slice(&subtype.to_be_bytes());
-        wire.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let wire_length = if extended { 4 + body.len() } else { body.len() };
+        wire.extend_from_slice(&(wire_length as u32).to_be_bytes());
+        if extended {
+            wire.extend_from_slice(&[0, 0, 0, 0]);
+        }
         wire.extend_from_slice(&body);
 
         let parser = BgpkitParser::from_reader(Cursor::new(wire.clone()));
@@ -88,6 +93,49 @@ proptest! {
         prop_assert_eq!(encoded, reencoded);
     }
 }
+
+/// (entry_type, subtype) pairs the MRT body dispatcher accepts, plus the ET framing-only types.
+const VALID_MRT_HEADERS: &[(u16, u16)] = &[
+    (5, 1), // BGP UPDATE
+    (5, 3),
+    (5, 5),
+    (5, 6),
+    (5, 7),
+    (12, 1), // TABLE_DUMP
+    (12, 2),
+    (13, 1), // TABLE_DUMP_V2: PEER_INDEX_TABLE, the eight RIB subtypes and GEO_PEER_TABLE
+    (13, 2),
+    (13, 3),
+    (13, 4),
+    (13, 5),
+    (13, 7),
+    (13, 8),
+    (13, 9),
+    (13, 10),
+    (13, 11),
+    (16, 0), // BGP4MP
+    (16, 1),
+    (16, 4),
+    (16, 5),
+    (16, 6),
+    (16, 7),
+    (16, 8),
+    (16, 9),
+    (16, 10),
+    (16, 11),
+    (17, 0), // BGP4MP_ET (same subtypes)
+    (17, 1),
+    (17, 4),
+    (17, 5),
+    (17, 6),
+    (17, 7),
+    (17, 8),
+    (17, 9),
+    (17, 10),
+    (17, 11),
+    (33, 0), // ISIS_ET / OSPFv3_ET exercise the extended header and reach the unsupported arm
+    (49, 0),
+];
 
 fn arb_attribute_value() -> impl Strategy<Value = AttributeValue> {
     prop_oneof![
