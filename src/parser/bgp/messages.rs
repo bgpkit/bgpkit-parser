@@ -308,15 +308,28 @@ pub fn parse_bgp_open_message(input: &mut Bytes) -> Result<BgpOpenMessage, Parse
     let mut extended_length = false;
     let mut first = true;
 
+    // RFC 4271 §4.2: in a standard OPEN the Opt Parm Len field is the exact
+    // length of the Optional Parameters field that follows the fixed header.
+    // Extended framing (RFC 9072) is signalled by Opt Parm Len 255 and a
+    // leading type-255 octet, and carries its own 2-octet length inside the
+    // loop. Bytes beyond the declared field used to be parsed as parameters.
+    if opt_params_len == 0 && input.first() == Some(&u8::MAX) {
+        return Err(ParserError::ParseError(
+            "RFC 9072 violation: Non-Extended Optional Parameters Length must not be 0 when using extended format".to_string()
+        ));
+    }
+    let extended_framing = opt_params_len != 0 && input.first() == Some(&u8::MAX);
+    if !extended_framing && opt_params_len as usize != input.remaining() {
+        return Err(ParserError::ParseError(format!(
+            "BGP OPEN optional parameters length {opt_params_len} does not match the remaining {} bytes",
+            input.remaining()
+        )));
+    }
+
     let mut params: Vec<OptParam> = vec![];
     while input.remaining() >= 2 {
         let mut param_type = input.read_u8()?;
         if first {
-            if opt_params_len == 0 && param_type == 255 {
-                return Err(ParserError::ParseError(
-                    "RFC 9072 violation: Non-Extended Optional Parameters Length must not be 0 when using extended format".to_string()
-                ));
-            }
             // first parameter, check if it is extended length message
             if opt_params_len != 0 && param_type == 255 {
                 // RFC 9072: https://datatracker.ietf.org/doc/rfc9072/
@@ -434,6 +447,12 @@ pub fn parse_bgp_open_message(input: &mut Bytes) -> Result<BgpOpenMessage, Parse
                         value: capability_value,
                     });
                 }
+                if param_data.remaining() != 0 {
+                    return Err(ParserError::ParseError(format!(
+                        "BGP OPEN capability parameter has {} trailing byte(s)",
+                        param_data.remaining()
+                    )));
+                }
 
                 ParamValue::Capacities(capacities)
             }
@@ -447,6 +466,12 @@ pub fn parse_bgp_open_message(input: &mut Bytes) -> Result<BgpOpenMessage, Parse
             param_type,
             param_value,
         });
+    }
+    if input.remaining() != 0 {
+        return Err(ParserError::ParseError(format!(
+            "BGP OPEN has {} trailing byte(s) after the optional parameters",
+            input.remaining()
+        )));
     }
 
     Ok(BgpOpenMessage {

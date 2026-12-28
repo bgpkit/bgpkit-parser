@@ -1242,6 +1242,16 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             ValidationAction::SessionReset,
         ),
         (
+            BgpValidationWarning::OpenUnsupportedVersion { version: 5 },
+            "open_unsupported_version",
+            ValidationAction::SessionReset,
+        ),
+        (
+            BgpValidationWarning::OpenBgpIdentifierZero,
+            "open_bgp_identifier_zero",
+            ValidationAction::SessionReset,
+        ),
+        (
             BgpValidationWarning::AsPathContainsAs0,
             "as_path_contains_as0",
             ValidationAction::TreatAsWithdraw,
@@ -1360,7 +1370,7 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         seen_codes.insert(warning.code());
     }
     // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis).
-    assert_eq!(seen_codes.len(), 33);
+    assert_eq!(seen_codes.len(), 35);
 
     // Ordering: most severe to least severe.
     assert!(ValidationAction::SessionReset < ValidationAction::AfiSafiDisable);

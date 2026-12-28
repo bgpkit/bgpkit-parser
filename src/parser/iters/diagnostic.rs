@@ -375,6 +375,12 @@ fn locate_warning_span(
         W::OpenHoldTimeUnacceptable { .. } => index
             .nth("bgp.open.hold_time", 0)
             .or_else(|| section_span("bgp.open")),
+        W::OpenUnsupportedVersion { .. } => index
+            .nth("bgp.open.version", 0)
+            .or_else(|| section_span("bgp.open")),
+        W::OpenBgpIdentifierZero => index
+            .nth("bgp.open.bgp_identifier", 0)
+            .or_else(|| section_span("bgp.open")),
         W::UnknownRouteRefreshSubtype { .. } | W::InvalidRouteRefreshLength { .. } => {
             section_span("bgp.route_refresh")
         }
