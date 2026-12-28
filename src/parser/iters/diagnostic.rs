@@ -331,7 +331,9 @@ fn locate_warning_span(
         }
         W::InvalidOriginAttribute { .. } => current_attr_span(1),
         W::InvalidNextHopAttribute { .. } | W::NextHopWithOnlyMpReach => current_attr_span(3),
-        W::InvalidMpReachNextHop { .. } | W::VpnNextHopNonZeroRd { .. } => {
+        W::InvalidMpReachNextHop { .. }
+        | W::VpnNextHopNonZeroRd { .. }
+        | W::MpReachNextHopLengthMismatch { .. } => {
             current_attr_span(14).or_else(|| section_span("bgp.update.path_attributes"))
         }
         W::MalformedAsPath { .. } | W::AsPathContainsAs0 => current_attr_span(2),

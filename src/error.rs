@@ -39,6 +39,14 @@ pub enum ParserError {
     MaxLabelStackDepthExceeded,
     /// Invalid prefix in NLRI
     InvalidPrefix,
+    /// The MP_REACH_NLRI Length of Next Hop Address field is not a defined
+    /// next-hop encoding, so the NLRI after it cannot be located
+    /// (RFC 4271bis §8.4.5.1).
+    MpReachNextHopLengthMismatch {
+        afi: Afi,
+        safi: Safi,
+        next_hop_length: usize,
+    },
 }
 
 impl Error for ParserError {}
@@ -155,6 +163,14 @@ impl Display for ParserError {
                 "Error: max label stack depth exceeded without finding BoS bit"
             ),
             ParserError::InvalidPrefix => write!(f, "Error: invalid prefix in NLRI"),
+            ParserError::MpReachNextHopLengthMismatch {
+                afi,
+                safi,
+                next_hop_length,
+            } => write!(
+                f,
+                "Error: MP_REACH_NLRI next hop length {next_hop_length} is inconsistent with AFI {afi:?}/SAFI {safi:?}"
+            ),
         }
     }
 }
@@ -419,8 +435,19 @@ pub enum BgpValidationWarning {
     /// length of 24 or 48 is VPN-IPv6, while a plain 16/32-octet IPv6 next
     /// hop is the superseded RFC 5549 encoding. The next hop is still decoded
     /// by its length; RFC 7606 §7.11 calls for session reset or AFI/SAFI
-    /// disable.
+    /// disable. A length that matches no next-hop encoding at all is reported
+    /// as [`BgpValidationWarning::MpReachNextHopLengthMismatch`] instead.
     InvalidMpReachNextHop {
+        afi: Afi,
+        safi: Safi,
+        next_hop_length: usize,
+    },
+    /// MP_REACH_NLRI next-hop length is not any defined next-hop encoding, so
+    /// the NLRI that follows the next-hop field cannot be reliably located
+    /// (RFC 4271bis §8.4.5.1). The attribute is malformed and the session
+    /// reset approach MUST be used; the attribute stays raw and the next hop
+    /// is not decoded.
+    MpReachNextHopLengthMismatch {
         afi: Afi,
         safi: Safi,
         next_hop_length: usize,
@@ -522,6 +549,9 @@ impl BgpValidationWarning {
             }
             BgpValidationWarning::NextHopWithOnlyMpReach => "next_hop_with_only_mp_reach",
             BgpValidationWarning::InvalidMpReachNextHop { .. } => "invalid_mp_reach_next_hop",
+            BgpValidationWarning::MpReachNextHopLengthMismatch { .. } => {
+                "mp_reach_next_hop_length_mismatch"
+            }
             BgpValidationWarning::VpnNextHopNonZeroRd { .. } => "vpn_next_hop_nonzero_rd",
         }
     }
@@ -586,12 +616,18 @@ impl BgpValidationWarning {
             | BgpValidationWarning::ReservedAttributeFlags { .. }
             | BgpValidationWarning::TrailingBitsNonZero { .. }
             | BgpValidationWarning::NextHopWithOnlyMpReach => ValidationAction::None,
-            // RFC 7606 §7.11: a malformed MP_REACH_NLRI next hop (inconsistent
-            // length, or an invalid encoding for the family) requires session
-            // reset or AFI/SAFI disable; classify as the weaker allowed action,
-            // matching the parser's other MP_REACH findings.
+            // RFC 7606 §7.11: a malformed MP_REACH_NLRI next hop whose length
+            // still decodes (an encoding the family does not allow) requires
+            // session reset or AFI/SAFI disable; classify as the weaker
+            // allowed action, matching the parser's other MP_REACH findings.
             BgpValidationWarning::InvalidMpReachNextHop { .. }
             | BgpValidationWarning::VpnNextHopNonZeroRd { .. } => ValidationAction::AfiSafiDisable,
+            // RFC 4271bis §8.4.5.1: a next-hop length that matches no next-hop
+            // encoding leaves the NLRI after it unlocatable, so the attribute
+            // is malformed and the session reset approach MUST be used.
+            BgpValidationWarning::MpReachNextHopLengthMismatch { .. } => {
+                ValidationAction::SessionReset
+            }
         }
     }
 }
@@ -722,6 +758,16 @@ impl Display for BgpValidationWarning {
                 write!(
                     f,
                     "Invalid MP_REACH_NLRI next hop length {next_hop_length} for AFI {afi:?}/SAFI {safi:?} (RFC 8950 §3)"
+                )
+            }
+            BgpValidationWarning::MpReachNextHopLengthMismatch {
+                afi,
+                safi,
+                next_hop_length,
+            } => {
+                write!(
+                    f,
+                    "Inconsistent MP_REACH_NLRI next hop length {next_hop_length} for AFI {afi:?}/SAFI {safi:?}; the NLRI cannot be located (RFC 4271bis §8.4.5.1)"
                 )
             }
             BgpValidationWarning::VpnNextHopNonZeroRd {
