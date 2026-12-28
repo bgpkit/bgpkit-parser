@@ -188,12 +188,13 @@ impl PeerIndexTable {
         buf.put_u16(peer_count as u16);
 
         // Encode peers
-        let mut peer_ids: Vec<_> = self.id_peer_map.keys().collect();
-        peer_ids.sort();
-        for id in peer_ids {
-            let Some(peer) = self.id_peer_map.get(id) else {
-                continue;
-            };
+        let mut peers: Vec<(u16, &Peer)> = self
+            .id_peer_map
+            .iter()
+            .map(|(id, peer)| (*id, peer))
+            .collect();
+        peers.sort_unstable_by_key(|(id, _)| *id);
+        for (_, peer) in peers {
             // Encode PeerType
             buf.put_u8(peer.peer_type.bits());
 

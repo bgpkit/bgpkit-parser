@@ -757,6 +757,19 @@ fn parse_ip_prefix_from_bytes(data: &[u8], is_ipv6: bool) -> Result<NetworkPrefi
 
 /// Encode one RFC 9552 base NLRI (types 1-4).
 ///
+/// Descriptor bindings validated for one BGP-LS NLRI body before it is written.
+enum BgpLsBody<'a> {
+    Node,
+    Link {
+        remote: &'a NodeDescriptor,
+        link: &'a LinkDescriptor,
+    },
+    Prefix {
+        prefix: &'a PrefixDescriptor,
+        is_ipv6: bool,
+    },
+}
+
 /// The caller writes the MP reserved octet and the AFI/SAFI/next-hop header;
 /// this function writes the NLRI Type, Total NLRI Length, and payload.
 pub fn encode_link_state_nlri(
@@ -777,8 +790,9 @@ pub fn encode_link_state_nlri(
     };
     ensure_encodable_protocol_id(nlri.protocol_id)?;
 
-    // Reject descriptor combinations that would be silently dropped.
-    match nlri.nlri_type {
+    // Reject descriptor combinations that would be silently dropped, and bind the descriptors
+    // this NLRI type encodes so the body match below is exhaustive without re-checking.
+    let body = match nlri.nlri_type {
         NlriType::Node => {
             if nlri.remote_node_descriptors.is_some()
                 || nlri.link_descriptors.is_some()
@@ -789,37 +803,50 @@ pub fn encode_link_state_nlri(
                     "Node NLRI cannot carry remote/link/prefix descriptors",
                 ));
             }
+            BgpLsBody::Node
         }
         NlriType::Link => {
-            if nlri.remote_node_descriptors.is_none() || nlri.link_descriptors.is_none() {
-                return Err(EncodingError::unencodable(
-                    "BGP-LS Link NLRI",
-                    "Link NLRI requires local, remote, and link descriptors",
-                ));
-            }
             if nlri.prefix_descriptors.is_some() {
                 return Err(EncodingError::unencodable(
                     "BGP-LS Link NLRI",
                     "Link NLRI cannot carry prefix descriptors",
                 ));
             }
+            match (
+                nlri.remote_node_descriptors.as_ref(),
+                nlri.link_descriptors.as_ref(),
+            ) {
+                (Some(remote), Some(link)) => BgpLsBody::Link { remote, link },
+                _ => {
+                    return Err(EncodingError::unencodable(
+                        "BGP-LS Link NLRI",
+                        "Link NLRI requires local, remote, and link descriptors",
+                    ))
+                }
+            }
         }
         NlriType::Ipv4TopologyPrefix | NlriType::Ipv6TopologyPrefix => {
-            if nlri.prefix_descriptors.is_none() {
-                return Err(EncodingError::unencodable(
-                    "BGP-LS Prefix NLRI",
-                    "Prefix NLRI requires prefix descriptors",
-                ));
-            }
             if nlri.remote_node_descriptors.is_some() || nlri.link_descriptors.is_some() {
                 return Err(EncodingError::unencodable(
                     "BGP-LS Prefix NLRI",
                     "Prefix NLRI cannot carry remote/link descriptors",
                 ));
             }
+            match nlri.prefix_descriptors.as_ref() {
+                Some(prefix) => BgpLsBody::Prefix {
+                    prefix,
+                    is_ipv6: nlri.nlri_type == NlriType::Ipv6TopologyPrefix,
+                },
+                None => {
+                    return Err(EncodingError::unencodable(
+                        "BGP-LS Prefix NLRI",
+                        "Prefix NLRI requires prefix descriptors",
+                    ))
+                }
+            }
         }
         _ => unreachable!("base BGP-LS NLRI type match"),
-    }
+    };
 
     bytes.put_u16(nlri_type);
     with_u16_len(bytes, "BGP-LS NLRI length", |b| {
@@ -827,35 +854,15 @@ pub fn encode_link_state_nlri(
         b.put_u64(nlri.identifier);
         encode_node_descriptor_container(256, &nlri.local_node_descriptors, nlri.protocol_id, b)?;
 
-        match nlri.nlri_type {
-            NlriType::Node => {}
-            NlriType::Link => {
-                let remote = nlri.remote_node_descriptors.as_ref().ok_or_else(|| {
-                    EncodingError::unencodable(
-                        "BGP-LS Link NLRI",
-                        "Link NLRI requires remote node descriptors",
-                    )
-                })?;
+        match body {
+            BgpLsBody::Node => {}
+            BgpLsBody::Link { remote, link } => {
                 encode_node_descriptor_container(257, remote, nlri.protocol_id, b)?;
-                let link = nlri.link_descriptors.as_ref().ok_or_else(|| {
-                    EncodingError::unencodable(
-                        "BGP-LS Link NLRI",
-                        "Link NLRI requires link descriptors",
-                    )
-                })?;
                 encode_link_descriptor_sequence(link, nlri.protocol_id, b)?;
             }
-            NlriType::Ipv4TopologyPrefix | NlriType::Ipv6TopologyPrefix => {
-                let prefix = nlri.prefix_descriptors.as_ref().ok_or_else(|| {
-                    EncodingError::unencodable(
-                        "BGP-LS Prefix NLRI",
-                        "Prefix NLRI requires prefix descriptors",
-                    )
-                })?;
-                let is_ipv6 = nlri.nlri_type == NlriType::Ipv6TopologyPrefix;
+            BgpLsBody::Prefix { prefix, is_ipv6 } => {
                 encode_prefix_descriptor_sequence(prefix, is_ipv6, nlri.protocol_id, b)?;
             }
-            _ => unreachable!("base BGP-LS NLRI type match"),
         }
         Ok(())
     })
@@ -1680,5 +1687,88 @@ mod tests {
                 other => panic!("{protocol_id:?}: expected Unsupported, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn encode_link_state_nlri_bodies_and_descriptor_checks() {
+        use std::str::FromStr;
+
+        let local = NodeDescriptor {
+            autonomous_system: Some(65001),
+            igp_router_id: Some(vec![0, 0, 0, 0, 0, 1]),
+            ..Default::default()
+        };
+        let remote = NodeDescriptor {
+            autonomous_system: Some(65002),
+            igp_router_id: Some(vec![0, 0, 0, 0, 0, 2]),
+            ..Default::default()
+        };
+        let mut node = LinkStateNlri::new_node_nlri(ProtocolId::IsisL2, 1, local.clone());
+        assert!(encode_link_state_nlri(&node, &mut BytesMut::new()).is_ok());
+
+        let link = LinkStateNlri::new_link_nlri(
+            ProtocolId::IsisL2,
+            2,
+            local.clone(),
+            remote,
+            LinkDescriptor {
+                link_local_remote_identifiers: Some((1, 2)),
+                ..Default::default()
+            },
+        );
+        assert!(encode_link_state_nlri(&link, &mut BytesMut::new()).is_ok());
+
+        let prefix4 = LinkStateNlri::new_prefix_nlri(
+            NlriType::Ipv4TopologyPrefix,
+            ProtocolId::IsisL2,
+            3,
+            local.clone(),
+            PrefixDescriptor {
+                ip_reachability_information: Some(NetworkPrefix::from_str("10.0.0.0/24").unwrap()),
+                ..Default::default()
+            },
+        );
+        assert!(encode_link_state_nlri(&prefix4, &mut BytesMut::new()).is_ok());
+
+        let prefix6 = LinkStateNlri::new_prefix_nlri(
+            NlriType::Ipv6TopologyPrefix,
+            ProtocolId::IsisL2,
+            4,
+            local,
+            PrefixDescriptor {
+                ip_reachability_information: Some(
+                    NetworkPrefix::from_str("2001:db8::/32").unwrap(),
+                ),
+                ..Default::default()
+            },
+        );
+        assert!(encode_link_state_nlri(&prefix6, &mut BytesMut::new()).is_ok());
+
+        let rejected = |nlri: &LinkStateNlri| {
+            matches!(
+                encode_link_state_nlri(nlri, &mut BytesMut::new()),
+                Err(EncodingError::Unencodable { .. })
+            )
+        };
+
+        let mut bad = link.clone();
+        bad.remote_node_descriptors = None;
+        assert!(rejected(&bad));
+        let mut bad = link.clone();
+        bad.link_descriptors = None;
+        assert!(rejected(&bad));
+        let mut bad = link.clone();
+        bad.prefix_descriptors = Some(PrefixDescriptor::default());
+        assert!(rejected(&bad));
+
+        let mut bad = prefix4.clone();
+        bad.prefix_descriptors = None;
+        assert!(rejected(&bad));
+        let mut bad = prefix4;
+        bad.link_descriptors = Some(LinkDescriptor::default());
+        assert!(rejected(&bad));
+
+        node.prefix_descriptors = Some(PrefixDescriptor::default());
+        assert!(rejected(&node));
     }
 }

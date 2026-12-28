@@ -160,6 +160,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Baseline on the git base of this change: the gate reports API breaks the change itself
+          # introduces. A release-tag baseline would flag breaks already merged in an unreleased
+          # 0.x cycle (and a second breaking PR compares equal versions), so it is not used here.
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             base="${{ github.event.pull_request.base.sha }}"
           else
