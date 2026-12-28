@@ -51,7 +51,8 @@ jobs:
           tool: cargo-fuzz
       - name: Fuzz ${{ matrix.target }}
         run: >-
-          cargo +nightly fuzz run --fuzz-dir tests/fuzz ${{ matrix.target }}
+          cargo +nightly fuzz run --fuzz-dir tests/fuzz
+          --target x86_64-unknown-linux-gnu ${{ matrix.target }}
           -- -max_total_time=${{ github.event.inputs.seconds || '60' }}
 
   replay:
@@ -81,4 +82,6 @@ jobs:
           done < <(find tests/fixtures -name '*.gz' | sort)
           ls -l "$corpus"
       - name: Replay the corpus once per input
-        run: cargo +nightly fuzz run --fuzz-dir tests/fuzz fuzz_parser -- -runs=0
+        run: >-
+          cargo +nightly fuzz run --fuzz-dir tests/fuzz
+          --target x86_64-unknown-linux-gnu fuzz_parser -- -runs=0
