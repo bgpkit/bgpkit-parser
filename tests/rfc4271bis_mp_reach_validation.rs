@@ -163,6 +163,12 @@ fn twelve_octet_vpn_ipv4_next_hop_is_not_a_length_mismatch() {
             warnings[0]
         );
         assert_eq!(warnings[0].action(), ValidationAction::AfiSafiDisable);
+        // No NLRI bytes follow the next-hop and reserved octets: the missing
+        // NLRI escalation applies (the Raw attribute is not reachable NLRI).
+        assert_eq!(
+            update.aggregate_validation_action(),
+            ValidationAction::SessionReset
+        );
     }
 }
 

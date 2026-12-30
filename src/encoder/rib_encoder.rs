@@ -265,6 +265,30 @@ mod tests {
     }
 
     #[test]
+    fn test_rib_encoder_abbreviates_ipv6_add_path_mp_reach() {
+        let mut encoder = MrtRibEncoder::new();
+        let mut elem = BgpElem {
+            peer_ip: IpAddr::V6("2001:db8:ffff::1".parse().unwrap()),
+            peer_asn: Asn::from(65000),
+            next_hop: Some(IpAddr::V6("2001:db8::1".parse().unwrap())),
+            ..Default::default()
+        };
+        elem.prefix = NetworkPrefix::new("2001:db8:1::/48".parse().unwrap(), Some(7));
+        encoder.process_elem(&elem).unwrap();
+        let bytes = encoder.export_bytes().unwrap();
+        let nh: [u8; 16] = "2001:db8::1"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets();
+        let mut expected = vec![0x80, 0x0e, 0x11, 0x10];
+        expected.extend_from_slice(&nh);
+        assert!(
+            bytes.windows(expected.len()).any(|w| w == expected),
+            "exported RIB entry must carry abbreviated MP_REACH (next-hop length + next hop only)"
+        );
+    }
+
+    #[test]
     fn test_rib_encoder_keeps_distinct_path_ids_for_same_peer() {
         let mut encoder = MrtRibEncoder::new();
         let mut elem = BgpElem {

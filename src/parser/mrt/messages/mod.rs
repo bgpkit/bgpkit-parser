@@ -48,7 +48,18 @@ impl MrtMessage {
 
                 match m {
                     Bgp4MpEnum::StateChange(msg) => msg.encode(asn_len),
-                    Bgp4MpEnum::Message(msg) => msg.encode(asn_len)?,
+                    Bgp4MpEnum::Message(msg) => {
+                        let expected = msg.msg_type as u16;
+                        if sub_type != expected {
+                            return Err(EncodingError::unencodable(
+                                "BGP4MP subtype",
+                                format!(
+                                    "entry subtype {sub_type} does not match the message subtype {expected}"
+                                ),
+                            ));
+                        }
+                        msg.encode(asn_len)?
+                    }
                 }
             }
             MrtMessage::LegacyBgp(m) => {

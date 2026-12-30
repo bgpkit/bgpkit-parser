@@ -1661,11 +1661,31 @@ fn has_path_id(nlri: &Nlri) -> bool {
             .is_some_and(|rules| rules.iter().any(|r| r.path_id.is_some()))
 }
 
+/// The record context a TABLE_DUMP_V2 RIB entry provides to decide whether an
+/// `MP_REACH_NLRI` attribute can be written in the abbreviated RFC 6396 §4.3.4
+/// form (next-hop length + next hop only) without losing decoded content.
+#[derive(Clone, Copy)]
+pub(crate) struct RibMpReachOuter<'a> {
+    pub afi: Afi,
+    pub safi: Safi,
+    pub prefix: &'a NetworkPrefix,
+    pub entry_path_id: Option<u32>,
+}
+
 /// Whether a decoded `MP_REACH_NLRI` inside a TABLE_DUMP_V2 RIB entry can be
-/// written in the abbreviated RFC 6396 §4.3.4 form: it must carry only the
-/// outer prefix (or nothing) and no inner Path Identifier that differs from the
-/// record header, otherwise the full UPDATE form preserves the decoded value.
-fn rib_mp_reach_is_abbreviated(nlri: &Nlri, outer_prefix: Option<&NetworkPrefix>) -> bool {
+/// written in the abbreviated RFC 6396 §4.3.4 form.
+///
+/// It must carry the same family as the record, no other NLRI collection, and
+/// exactly the outer prefix with the path identifier the record header (or RIB
+/// entry header, for the AFI-specific ADD-PATH subtypes) carries. Anything
+/// else is written in full UPDATE form so the decoded value round-trips.
+fn rib_mp_reach_is_abbreviated(nlri: &Nlri, outer: Option<&RibMpReachOuter<'_>>) -> bool {
+    let Some(outer) = outer else {
+        return false;
+    };
+    if nlri.afi != outer.afi || nlri.safi != outer.safi {
+        return false;
+    }
     let only_prefixes = nlri.labeled_prefixes.as_ref().is_none_or(|v| v.is_empty())
         && nlri.link_state_nlris.as_ref().is_none_or(|v| v.is_empty())
         && nlri.flowspec_nlris.as_ref().is_none_or(|v| v.is_empty())
@@ -1674,12 +1694,11 @@ fn rib_mp_reach_is_abbreviated(nlri: &Nlri, outer_prefix: Option<&NetworkPrefix>
     if !only_prefixes {
         return false;
     }
-    match (outer_prefix, nlri.prefixes.as_slice()) {
-        (_, []) => true,
-        (Some(outer), [prefix]) => prefix.prefix == outer.prefix && prefix.path_id == outer.path_id,
-        (None, [_]) => true,
-        _ => false,
-    }
+    let [prefix] = nlri.prefixes.as_slice() else {
+        return false;
+    };
+    let expected_path_id = outer.prefix.path_id.or(outer.entry_path_id);
+    prefix.prefix == outer.prefix.prefix && prefix.path_id == expected_path_id
 }
 
 impl Attribute {
@@ -1708,9 +1727,9 @@ impl Attribute {
         &self,
         asn_len: AsnLength,
         buf: &mut BytesMut,
-        outer_prefix: Option<&NetworkPrefix>,
+        outer: Option<RibMpReachOuter<'_>>,
     ) -> Result<(), EncodingError> {
-        self.encode_to_impl(asn_len, buf, true, outer_prefix)
+        self.encode_to_impl(asn_len, buf, true, outer)
     }
 
     fn encode_to_impl(
@@ -1718,7 +1737,7 @@ impl Attribute {
         asn_len: AsnLength,
         buf: &mut BytesMut,
         rib_form: bool,
-        outer_prefix: Option<&NetworkPrefix>,
+        outer: Option<RibMpReachOuter<'_>>,
     ) -> Result<(), EncodingError> {
         buf.put_u8(self.flag.bits());
         buf.put_u8(self.value.attr_code());
@@ -1763,7 +1782,7 @@ impl Attribute {
                 }
                 AttributeValue::Clusters(v) => b.put_slice(&encode_clusters(v)),
                 AttributeValue::MpReachNlri(v) => {
-                    if rib_form && rib_mp_reach_is_abbreviated(v, outer_prefix) {
+                    if rib_form && rib_mp_reach_is_abbreviated(v, outer.as_ref()) {
                         encode_rib_mp_reach(v, b)?;
                     } else {
                         encode_nlri(v, true, has_path_id(v), b)?;
@@ -1834,10 +1853,10 @@ impl Attributes {
         &self,
         asn_len: AsnLength,
         buf: &mut BytesMut,
-        outer_prefix: Option<&NetworkPrefix>,
+        outer: Option<RibMpReachOuter<'_>>,
     ) -> Result<(), EncodingError> {
         for attr in &self.inner {
-            attr.encode_to_rib(asn_len, buf, outer_prefix)?;
+            attr.encode_to_rib(asn_len, buf, outer)?;
         }
         Ok(())
     }

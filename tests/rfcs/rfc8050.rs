@@ -376,3 +376,65 @@ fn rfc8050_4_2_rib_generic_full_form_mp_reach_preserves_inner_path_id() {
     };
     assert_eq!(entries.encode().unwrap(), Bytes::from(body));
 }
+
+#[test]
+fn rfc8050_4_2_rib_generic_preserves_full_form_empty_and_other_family_mp_reach() {
+    let nh: [u8; 16] = "2001:db8::1"
+        .parse::<std::net::Ipv6Addr>()
+        .unwrap()
+        .octets();
+    let build = |mp_reach: &[u8]| {
+        let mut attrs = origin_as_path_attrs();
+        attrs.extend_from_slice(&attr(0x80, 14, mp_reach));
+        let mut body = Vec::new();
+        body.extend_from_slice(&7u32.to_be_bytes());
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.push(1);
+        body.extend_from_slice(&[32, 0x20, 0x01, 0x0d, 0xb8]);
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&1000u32.to_be_bytes());
+        body.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+        body.extend_from_slice(&attrs);
+        body
+    };
+
+    // Full-form MP_REACH with an empty NLRI list must not turn into the
+    // record's prefix when encoded in abbreviated form.
+    let mut empty = vec![0x00, 0x02, 0x01, 16];
+    empty.extend_from_slice(&nh);
+    empty.push(0);
+    let body = build(&empty);
+    let parsed = parse_table_dump_v2_message(6, Bytes::from(body.clone())).unwrap();
+    let TableDumpV2Message::RibGeneric(entries) = parsed else {
+        panic!("expected RibGeneric");
+    };
+    assert!(entries.rib_entries[0]
+        .attributes
+        .validation_warnings()
+        .is_empty());
+    let TableDumpV2Message::RibGeneric(reparsed) =
+        parse_table_dump_v2_message(6, entries.encode().unwrap()).unwrap()
+    else {
+        panic!("expected RibGeneric");
+    };
+    assert!(reparsed.rib_entries[0]
+        .attributes
+        .get_attr(AttrType::MP_REACHABLE_NLRI)
+        .is_some_and(
+            |a| matches!(&a.value, AttributeValue::MpReachNlri(n) if n.prefixes.is_empty())
+        ));
+    assert_eq!(entries.encode().unwrap(), Bytes::from(body));
+
+    // Full-form MP_REACH with another SAFI must keep its family and NLRI.
+    let mut other = vec![0x00, 0x02, 0x02, 16];
+    other.extend_from_slice(&nh);
+    other.push(0);
+    other.extend_from_slice(&[32, 0x20, 0x01, 0x0d, 0xb8]);
+    let body = build(&other);
+    let parsed = parse_table_dump_v2_message(6, Bytes::from(body.clone())).unwrap();
+    let TableDumpV2Message::RibGeneric(entries) = parsed else {
+        panic!("expected RibGeneric");
+    };
+    assert_eq!(entries.encode().unwrap(), Bytes::from(body));
+}

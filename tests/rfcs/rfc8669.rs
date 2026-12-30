@@ -434,4 +434,26 @@ fn rfc8669_3_1_4_classic_ipv4_update_prefix_sid_family_finding_once() {
             .count(),
         1
     );
+
+    // A framed but undecodable (too short) MP_REACH_NLRI must not hide the
+    // classic IPv4 family finding.
+    let mut attrs = origin_as_path_attrs();
+    attrs.extend_from_slice(&[0x40, 0x03, 0x04, 192, 0, 2, 254]);
+    attrs.extend_from_slice(&[0x80, 0x0e, 0x02, 0x00, 0x01]);
+    attrs.extend_from_slice(&prefix_sid_attr(&[label_index_tlv(10)]));
+    let update = parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[24, 203, 0, 113])),
+        false,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    assert_eq!(
+        update
+            .attributes
+            .validation_warnings()
+            .iter()
+            .filter(|w| w.code() == "prefix_sid_tlv_ignored_for_family")
+            .count(),
+        1
+    );
 }

@@ -196,7 +196,11 @@ impl RibGenericEntries {
         check_max("RIB entry count", entry_count, u16::MAX as usize)?;
         bytes.put_u16(entry_count as u16);
         for entry in &self.rib_entries {
-            entry.encode_for_rib_type(false, Some(&self.nlri), &mut bytes)?;
+            entry.encode_for_rib_type(
+                false,
+                Some((self.afi, self.safi, &self.nlri)),
+                &mut bytes,
+            )?;
         }
         Ok(bytes.freeze())
     }
@@ -286,8 +290,16 @@ pub(crate) fn parse_rib_entry_with(
 impl RibAfiEntries {
     pub fn encode(&self) -> Result<Bytes, EncodingError> {
         let mut bytes = BytesMut::new();
-        let is_add_path =
-            crate::parser::mrt::frame::rib_afi_safi(self.rib_type).is_some_and(|(_, _, a)| a);
+        let (afi, safi, is_add_path) = crate::parser::mrt::frame::rib_afi_safi(self.rib_type)
+            .ok_or_else(|| {
+                EncodingError::unencodable(
+                    "TABLE_DUMP_V2 RIB type",
+                    format!(
+                        "subtype {:?} is not an AFI-specific RIB type",
+                        self.rib_type
+                    ),
+                )
+            })?;
 
         bytes.put_u32(self.sequence_number);
         bytes.extend(self.prefix.encode());
@@ -297,7 +309,7 @@ impl RibAfiEntries {
         bytes.put_u16(entry_count as u16);
 
         for entry in &self.rib_entries {
-            entry.encode_for_rib_type(is_add_path, Some(&self.prefix), &mut bytes)?;
+            entry.encode_for_rib_type(is_add_path, Some((afi, safi, &self.prefix)), &mut bytes)?;
         }
 
         Ok(bytes.freeze())
@@ -314,7 +326,7 @@ impl RibEntry {
     fn encode_for_rib_type(
         &self,
         include_path_id: bool,
-        outer_prefix: Option<&NetworkPrefix>,
+        outer: Option<(Afi, Safi, &NetworkPrefix)>,
         bytes: &mut BytesMut,
     ) -> Result<(), EncodingError> {
         let path_id = match (include_path_id, self.path_id) {
@@ -339,8 +351,16 @@ impl RibEntry {
             bytes.put_u32(path_id);
         }
         with_u16_len(bytes, "RIB entry attribute length", |b| {
-            self.attributes
-                .encode_to_rib(AsnLength::Bits32, b, outer_prefix)
+            let context =
+                outer.map(
+                    |(afi, safi, prefix)| crate::parser::bgp::attributes::RibMpReachOuter {
+                        afi,
+                        safi,
+                        prefix,
+                        entry_path_id: self.path_id,
+                    },
+                );
+            self.attributes.encode_to_rib(AsnLength::Bits32, b, context)
         })
     }
 }

@@ -1588,3 +1588,46 @@ fn rfc9012_3_1_0_borrowed_update_keeps_missing_endpoint_attribute_raw() {
     }
     assert_eq!(checked, 1);
 }
+
+#[test]
+fn rfc9012_3_1_0_classic_and_multicast_elements_agree_on_tunnel_attribute() {
+    // Same UPDATE carries a classic IPv4 element and a multicast (1,2) MP_REACH
+    // element; the record family is (1,2), so attribute 23 is decoded without
+    // the IPv4-unicast egress-endpoint requirement on both element paths.
+    let tlv = tunnel_tlv(8, &[color_sub_tlv(100)]);
+    let mut attrs = clean_ipv4_attrs();
+    attrs.extend_from_slice(&tunnel_attr_wire(&[tlv]));
+    attrs.extend_from_slice(&mp_reach_attr(1, 2, &[192, 0, 2, 1], &[24, 203, 1, 1]));
+    let attrs_stripped = attrs.clone();
+    let wire = bgp4mp_update_wire(&[], &attrs_stripped, &[24, 203, 0, 113]);
+    let owned: Vec<BgpElem> = BgpkitParser::from_reader(Cursor::new(wire.clone()))
+        .into_elem_iter()
+        .collect();
+    assert!(!owned.is_empty());
+    for elem in &owned {
+        assert!(
+            elem.unknown
+                .as_ref()
+                .is_none_or(|unknown| !unknown.iter().any(|raw| raw.code == 23)),
+            "owned element kept attribute 23 raw: {:?}",
+            elem.unknown
+        );
+    }
+    let mut parser = BgpkitParser::from_reader(Cursor::new(wire));
+    let mut checked = 0;
+    while let Some(batch) = parser.next_record_elems() {
+        for view in &batch {
+            let elem = view.to_bgp_elem();
+            assert!(
+                elem.unknown
+                    .as_ref()
+                    .is_none_or(|unknown| !unknown.iter().any(|raw| raw.code == 23)),
+                "borrowed element kept attribute 23 raw: {:?}",
+                elem.unknown
+            );
+            assert_eq!(elem.unknown, owned[checked].unknown);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, owned.len());
+}

@@ -677,9 +677,15 @@ pub fn parse_bgp_update_message(
         add_path,
         family,
     )?;
-    if announced_bytes_present && !attributes.has_attr(AttrType::MP_REACHABLE_NLRI) {
-        // Classic IPv4 unicast NLRI fixes the route family as (1, 1), which
-        // the attribute walker could not know while decoding the attributes.
+    if announced_bytes_present
+        && !attributes
+            .inner
+            .iter()
+            .any(|attribute| matches!(attribute.value, AttributeValue::MpReachNlri(_)))
+    {
+        // Classic IPv4 unicast NLRI fixes the route family as (1, 1) when no
+        // MP_REACH_NLRI decoded; a malformed MP_REACH stays Raw and does not
+        // supply a family for the classic routes.
         crate::parser::bgp::attributes::validate_prefix_sid_classic_nlri(&mut attributes);
     }
 
@@ -986,12 +992,21 @@ impl BgpUpdateMessage {
                 .iter()
                 .any(|attribute| match &attribute.value {
                     AttributeValue::MpReachNlri(nlri) => !nlri.is_empty(),
-                    // A Raw MP_REACH still carries the attribute; unless its
-                    // value is empty, it is not evidence of a lost NLRI section.
+                    // A Raw MP_REACH value has the full-form layout: AFI(2),
+                    // SAFI(1), next-hop length(1), next hop, reserved(1), NLRI.
+                    // Only bytes beyond the reserved octet count as reachable.
                     AttributeValue::Raw(raw) | AttributeValue::Unknown(raw)
                         if raw.code == u8::from(AttrType::MP_REACHABLE_NLRI) =>
                     {
-                        !raw.bytes.is_empty()
+                        let bytes = &raw.bytes;
+                        if bytes.len() < 4 {
+                            false
+                        } else {
+                            let nlri_start = 4usize
+                                .checked_add(bytes[3] as usize)
+                                .and_then(|offset| offset.checked_add(1));
+                            nlri_start.is_some_and(|start| start < bytes.len())
+                        }
                     }
                     _ => false,
                 });

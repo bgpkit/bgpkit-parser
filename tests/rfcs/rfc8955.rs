@@ -1107,6 +1107,20 @@ fn rfc8955_4_2_flow_spec_bgp4mp_add_path_subtype_tracks_flow_spec_path_ids() {
     // MessageAs4 must reject a FlowSpec withdrawal carrying path IDs.
     assert!(record_with(Bgp4MpType::MessageAs4).encode().is_err());
 
+    // The framed entry subtype and the embedded message subtype must agree.
+    let mut mismatch = record_with(Bgp4MpType::MessageAs4Addpath);
+    mismatch.common_header.entry_subtype = Bgp4MpType::MessageAs4 as u16;
+    assert!(mismatch.encode().is_err());
+    let mut mismatch = record_with(Bgp4MpType::MessageAs4Addpath);
+    mismatch.message = match mismatch.message {
+        MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(mut m)) => {
+            m.msg_type = Bgp4MpType::MessageAs4;
+            MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(m))
+        }
+        other => other,
+    };
+    assert!(mismatch.encode().is_err());
+
     // MessageAs4Addpath encodes and re-parses to one protocol-17 rule with
     // the original Path Identifier.
     let encoded = record_with(Bgp4MpType::MessageAs4Addpath)
