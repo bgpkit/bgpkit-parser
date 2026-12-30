@@ -559,6 +559,8 @@ pub enum BgpValidationWarning {
     FlowSpecNonRecommendedValueLength {
         afi: Afi,
         safi: Safi,
+        /// "mp_reach" or "mp_unreach"
+        nlri_type: &'static str,
         component_type: u8,
         value_length: u8,
     },
@@ -629,6 +631,9 @@ pub enum BgpValidationWarning {
     /// More than one BIER Nexthop sub-TLV (type 4) appears in the same BIER TLV
     /// or Encapsulation sub-TLV (RFC 9793 §3.3).
     BierDuplicateNexthopSubTlv { sub_domain: u8 },
+    /// A BIER TLV carries neither an MPLS nor a non-MPLS Encapsulation sub-TLV
+    /// (RFC 9793 §4). Sender-side finding; the TLV is retained losslessly.
+    BierMissingEncapsulationSubTlv { sub_domain: u8 },
     /// The first AIGP TLV carries the maximum accumulated metric value
     /// 0xffffffffffffffff, which RFC 7311 §3.2 says SHOULD be considered
     /// malformed and discarded. The decoded attribute is retained losslessly.
@@ -994,6 +999,7 @@ enum RuleId {
     BierEncapSubTlvsIgnored,
     BierTlvIgnored,
     BierDuplicateNexthopSubTlv,
+    BierMissingEncapsulationSubTlv,
     AigpMaxMetricValue,
     NhcDuplicateCharacteristic,
     NhcCharacteristicsOutOfOrder,
@@ -1052,7 +1058,7 @@ use RequirementLevel::{Must, MustNot, Should, ShouldNot};
 use RuleSide::{Both, Receiver, Sender};
 use ValidationAction::{AfiSafiDisable, AttributeDiscard, SessionReset, TreatAsWithdraw};
 
-static VALIDATION_RULES: [ValidationRule; 109] = [
+static VALIDATION_RULES: [ValidationRule; 110] = [
     ValidationRule {
         code: "attribute_flags_error",
         rfc_refs: &[
@@ -1489,6 +1495,11 @@ static VALIDATION_RULES: [ValidationRule; 109] = [
     ValidationRule {
         code: "bier_duplicate_nexthop_sub_tlv",
         rfc_refs: &[rfc_ref("RFC 9793", "3.3", MustNot, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bier_missing_encapsulation_sub_tlv",
+        rfc_refs: &[rfc_ref("RFC 9793", "4", Must, Sender)],
         action: RuleAction::Fixed(ValidationAction::None),
     },
     ValidationRule {
@@ -2080,6 +2091,9 @@ impl BgpValidationWarning {
             BgpValidationWarning::BierDuplicateNexthopSubTlv { .. } => {
                 RuleId::BierDuplicateNexthopSubTlv
             }
+            BgpValidationWarning::BierMissingEncapsulationSubTlv { .. } => {
+                RuleId::BierMissingEncapsulationSubTlv
+            }
             BgpValidationWarning::AigpMaxMetricValue => RuleId::AigpMaxMetricValue,
             BgpValidationWarning::NhcDuplicateCharacteristic { .. } => {
                 RuleId::NhcDuplicateCharacteristic
@@ -2449,6 +2463,7 @@ impl Display for BgpValidationWarning {
             BgpValidationWarning::FlowSpecNonRecommendedValueLength {
                 afi,
                 safi,
+                nlri_type: _,
                 component_type,
                 value_length,
             } => write!(
@@ -2540,6 +2555,10 @@ impl Display for BgpValidationWarning {
             BgpValidationWarning::BierDuplicateNexthopSubTlv { sub_domain } => write!(
                 f,
                 "Duplicate BIER Nexthop sub-TLV in sub-domain {sub_domain} (RFC 9793 §3.3)"
+            ),
+            BgpValidationWarning::BierMissingEncapsulationSubTlv { sub_domain } => write!(
+                f,
+                "BIER TLV for sub-domain {sub_domain} has no MPLS or non-MPLS Encapsulation sub-TLV (RFC 9793 §4)"
             ),
             BgpValidationWarning::AigpMaxMetricValue => write!(
                 f,

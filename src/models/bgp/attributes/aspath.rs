@@ -708,17 +708,20 @@ impl AsPath {
 
     /// Effective AS path for an UPDATE or RIB record (RFC 6793 §4.2.3).
     ///
-    /// When a non-AS_TRANS AGGREGATOR is present, AS4_PATH is ignored and the
-    /// AS_PATH is taken as-is; when both paths are present they are merged
-    /// (with AS4_PATH confederation segments removed per §6). One implementation
-    /// for the owned attributes, the element projection and the route iterator.
+    /// When AGGREGATOR and AS4_AGGREGATOR are both present and the AGGREGATOR AS
+    /// is not AS_TRANS, AS4_PATH is ignored and AS_PATH is taken as-is; when
+    /// both paths are present they are merged (with AS4_PATH confederation
+    /// segments removed per §6). One implementation for the owned attributes,
+    /// the element projection and the route iterator.
     pub fn resolve_effective_path(
         as_path: Option<&AsPath>,
         as4_path: Option<&AsPath>,
         aggregator_asn: Option<Asn>,
+        as4_aggregator_present: bool,
     ) -> Option<AsPath> {
         const AS_TRANS: u32 = 23456;
-        let aggregator_non_trans = aggregator_asn.is_some_and(|asn| asn.to_u32() != AS_TRANS);
+        let aggregator_non_trans =
+            as4_aggregator_present && aggregator_asn.is_some_and(|asn| asn.to_u32() != AS_TRANS);
         match (as_path, as4_path) {
             (None, None) => None,
             (Some(path), None) => Some(path.clone()),

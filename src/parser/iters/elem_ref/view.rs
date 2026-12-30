@@ -741,7 +741,6 @@ impl<'a> CommunitiesView<'a> {
         CommunitiesIter {
             rest_attrs: self.attr_bytes,
             cur_kind: ActiveCommunityAttr::None,
-            seen_large: Vec::new(),
         }
     }
 }
@@ -901,7 +900,13 @@ enum ActiveCommunityAttr<'a> {
     Plain(&'a [BeU32]),
     Extended(&'a [u8]),
     Ipv6Extended(&'a [u8]),
-    Large(&'a [BeU32]),
+    /// `all` is the complete large-community attribute and `words` the
+    /// unprocessed remainder; duplicates are detected by scanning `all`
+    /// without allocating.
+    Large {
+        all: &'a [BeU32],
+        words: &'a [BeU32],
+    },
 }
 
 /// Iterator over all [`MetaCommunity`] items in wire attribute order.
@@ -909,9 +914,6 @@ enum ActiveCommunityAttr<'a> {
 pub struct CommunitiesIter<'a> {
     rest_attrs: &'a [u8],
     cur_kind: ActiveCommunityAttr<'a>,
-    /// Large communities already yielded from the current attribute, so
-    /// RFC 8092 §3 duplicates are silently removed as the owned decoder does.
-    seen_large: Vec<LargeCommunity>,
 }
 
 impl Iterator for CommunitiesIter<'_> {
@@ -962,25 +964,35 @@ impl Iterator for CommunitiesIter<'_> {
                         }
                     }
                 }
-                ActiveCommunityAttr::Large(words) => {
+                ActiveCommunityAttr::Large { all, words } => {
                     if words.len() >= 3 {
                         let ga = words[0].get();
                         let d0 = words[1].get();
                         let d1 = words[2].get();
+                        let start = all.len() - words.len();
                         *words = &words[3..];
-                        let community = LargeCommunity::new(ga, [d0, d1]);
-                        if self.seen_large.contains(&community) {
+                        let mut duplicate = false;
+                        let mut index = 0;
+                        while index + 2 < start {
+                            if all[index].get() == ga
+                                && all[index + 1].get() == d0
+                                && all[index + 2].get() == d1
+                            {
+                                duplicate = true;
+                                break;
+                            }
+                            index += 3;
+                        }
+                        if duplicate {
                             continue;
                         }
-                        self.seen_large.push(community);
-                        return Some(MetaCommunity::Large(community));
+                        return Some(MetaCommunity::Large(LargeCommunity::new(ga, [d0, d1])));
                     }
                 }
                 ActiveCommunityAttr::None => {}
             }
 
             self.cur_kind = ActiveCommunityAttr::None;
-            self.seen_large.clear();
             let (code, val, next_rest) = next_attr_tlv(self.rest_attrs)?;
             self.rest_attrs = next_rest;
             match AttrType::from(code) {
@@ -996,7 +1008,8 @@ impl Iterator for CommunitiesIter<'_> {
                     self.cur_kind = ActiveCommunityAttr::Ipv6Extended(val);
                 }
                 AttrType::LARGE_COMMUNITIES if val.len().is_multiple_of(12) => {
-                    self.cur_kind = ActiveCommunityAttr::Large(bytes_as_be_u32_words(val));
+                    let words = bytes_as_be_u32_words(val);
+                    self.cur_kind = ActiveCommunityAttr::Large { all: words, words };
                 }
                 _ => {}
             }

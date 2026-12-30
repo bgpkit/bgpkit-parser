@@ -507,14 +507,23 @@ impl Attributes {
     /// ignored and AS_PATH taken as the AS path information.
     /// Otherwise whichever attribute is present is returned as-is.
     pub fn effective_as_path(&self) -> Option<AsPath> {
-        let aggregator_asn = self
-            .inner
-            .iter()
-            .find_map(|attribute| match &attribute.value {
-                AttributeValue::Aggregator { asn, .. } => Some(*asn),
-                _ => None,
-            });
-        AsPath::resolve_effective_path(self.as_path(), self.as4_path(), aggregator_asn)
+        let mut aggregator_asn = None;
+        let mut as4_aggregator_present = false;
+        for attribute in &self.inner {
+            match &attribute.value {
+                AttributeValue::Aggregator { asn, .. } => {
+                    aggregator_asn.get_or_insert(*asn);
+                }
+                AttributeValue::As4Aggregator { .. } => as4_aggregator_present = true,
+                _ => {}
+            }
+        }
+        AsPath::resolve_effective_path(
+            self.as_path(),
+            self.as4_path(),
+            aggregator_asn,
+            as4_aggregator_present,
+        )
     }
 
     pub fn get_reachable_nlri(&self) -> Option<&Nlri> {

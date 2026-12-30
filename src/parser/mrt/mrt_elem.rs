@@ -54,8 +54,9 @@ struct RelevantAttributes {
     as_path: Option<AsPath>,
     as4_path: Option<AsPath>,
     /// AGGREGATOR (type 7) AS number before AS4_AGGREGATOR substitution; RFC 6793
-    /// §4.2.3 ignores AS4_PATH when it is present and not AS_TRANS.
+    /// §4.2.3 ignores AS4_PATH only when AS4_AGGREGATOR is present and AGGREGATOR is not AS_TRANS.
     aggregator_raw_asn: Option<Asn>,
+    as4_aggregator_present: bool,
     origin: Option<Origin>,
     /// The effective next hop for MP_REACH_NLRI: its own next hop when present, else NEXT_HOP.
     next_hop: Option<IpAddr>,
@@ -80,6 +81,7 @@ impl RelevantAttributes {
             self.as_path.as_ref(),
             self.as4_path.as_ref(),
             self.aggregator_raw_asn,
+            self.as4_aggregator_present,
         )
     }
 }
@@ -104,6 +106,7 @@ fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
     let mut as_path = None;
     let mut as4_path = None;
     let mut aggregator_raw_asn = None;
+    let mut as4_aggregator_present = false;
     let mut origin = None;
     let mut next_hop = None;
     let mut local_pref = None;
@@ -170,7 +173,9 @@ fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
             AttributeValue::Aggregator { asn, .. } => {
                 aggregator_raw_asn.get_or_insert(*asn);
             }
-            AttributeValue::As4Aggregator { .. } => {}
+            AttributeValue::As4Aggregator { .. } => {
+                as4_aggregator_present = true;
+            }
             AttributeValue::MpReachNlri(nlri) => {
                 if !seen_mp_reach {
                     seen_mp_reach = true;
@@ -222,6 +227,7 @@ fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
         as_path,
         as4_path,
         aggregator_raw_asn,
+        as4_aggregator_present,
         origin,
         // RFC 4760 §3: an UPDATE whose reachability is carried in MP_REACH_NLRI ignores a
         // NEXT_HOP attribute for those destinations, so its next hop wins when present.

@@ -41,17 +41,40 @@ pub fn parse_flowspec_nlri_for_family(
     afi: Afi,
     safi: Safi,
 ) -> Result<FlowSpecDecodedNlri, FlowSpecError> {
+    parse_flowspec_nlri_for_family_with_path(data, afi, safi, false)
+}
+
+/// Parse one Flow-Spec NLRI entry with optional ADD-PATH (RFC 7911).
+///
+/// With `add_path` the entry starts with a 4-octet Path Identifier ahead of
+/// the Flow-Spec length field; `consumed` includes the Path Identifier.
+pub fn parse_flowspec_nlri_for_family_with_path(
+    data: &[u8],
+    afi: Afi,
+    safi: Safi,
+    add_path: bool,
+) -> Result<FlowSpecDecodedNlri, FlowSpecError> {
+    let (path_id, entry) = if add_path {
+        if data.len() < 4 {
+            return Err(FlowSpecError::InsufficientData);
+        }
+        let mut id = [0u8; 4];
+        id.copy_from_slice(&data[..4]);
+        (Some(u32::from_be_bytes(id)), &data[4..])
+    } else {
+        (None, data)
+    };
     let mut offset = 0;
-    let length = parse_length(data, &mut offset)?;
+    let length = parse_length(entry, &mut offset)?;
 
     let end_offset = offset
         .checked_add(length as usize)
         .ok_or(FlowSpecError::InsufficientData)?;
-    if end_offset > data.len() {
+    if end_offset > entry.len() {
         return Err(FlowSpecError::InsufficientData);
     }
 
-    let value = &data[offset..end_offset];
+    let value = &entry[offset..end_offset];
     let (route_distinguisher, components_value) = if safi == Safi::FlowSpecL3Vpn {
         if value.len() < 8 {
             return Err(FlowSpecError::InsufficientData);
@@ -146,9 +169,10 @@ pub fn parse_flowspec_nlri_for_family(
     Ok(FlowSpecDecodedNlri {
         nlri: FlowSpecNlri {
             route_distinguisher,
+            path_id,
             components,
         },
-        consumed: end_offset,
+        consumed: data.len() - entry.len() + end_offset,
         warnings,
     })
 }
@@ -582,6 +606,7 @@ fn record_non_recommended_length(
         warnings.push(BgpValidationWarning::FlowSpecNonRecommendedValueLength {
             afi,
             safi,
+            nlri_type: "",
             component_type,
             value_length: operator.value_length,
         });

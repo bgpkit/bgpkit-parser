@@ -250,8 +250,9 @@ fn rfc6793_4_2_3_17_19_non_as_trans_aggregator_ignores_as4_path() {
         0x40, 0x02, 0x06, 0x02, 0x02, 0xfd, 0xe9, 0x5b, 0xa0,
     ];
     attrs.extend_from_slice(&next_hop_attr());
-    // AGGREGATOR (2-octet) AS = 65000 (not AS_TRANS)
+    // AGGREGATOR (2-octet) AS = 65000 (not AS_TRANS) and AS4_AGGREGATOR
     attrs.extend_from_slice(&[0xc0, 0x07, 0x06, 0xfd, 0xe8, 192, 0, 2, 1]);
+    attrs.extend_from_slice(&[0xc0, 0x12, 0x08, 0x00, 0x00, 0xfd, 0xe8, 192, 0, 2, 1]);
     // AS4_PATH: AS_SEQUENCE [126976]
     attrs.extend_from_slice(&[0xc0, 0x11, 0x06, 0x02, 0x01, 0x00, 0x01, 0xf0, 0x00]);
     let update = parse_bgp_update_message(
@@ -269,12 +270,12 @@ fn rfc6793_4_2_3_17_19_non_as_trans_aggregator_ignores_as4_path() {
         Some(vec![65001, 23456])
     );
 
-    // Control: AGGREGATOR AS = AS_TRANS (23456) keeps the AS4_PATH merge.
+    // Without AS4_AGGREGATOR the RFC 6793 §4.2.3 suppression does not apply.
     let mut attrs = vec![
         0x40, 0x01, 0x01, 0x00, 0x40, 0x02, 0x06, 0x02, 0x02, 0xfd, 0xe9, 0x5b, 0xa0,
     ];
     attrs.extend_from_slice(&next_hop_attr());
-    attrs.extend_from_slice(&[0xc0, 0x07, 0x06, 0x5b, 0xa0, 192, 0, 2, 1]);
+    attrs.extend_from_slice(&[0xc0, 0x07, 0x06, 0xfd, 0xe8, 192, 0, 2, 1]);
     attrs.extend_from_slice(&[0xc0, 0x11, 0x06, 0x02, 0x01, 0x00, 0x01, 0xf0, 0x00]);
     let update = parse_bgp_update_message(
         Bytes::from(update_body(&[], &attrs, &[24, 203, 0, 113])),
@@ -290,4 +291,92 @@ fn rfc6793_4_2_3_17_19_non_as_trans_aggregator_ignores_as4_path() {
             .to_u32_vec_opt(false),
         Some(vec![65001, 126976])
     );
+
+    // Control: AGGREGATOR AS = AS_TRANS (23456) keeps the AS4_PATH merge.
+    let mut attrs = vec![
+        0x40, 0x01, 0x01, 0x00, 0x40, 0x02, 0x06, 0x02, 0x02, 0xfd, 0xe9, 0x5b, 0xa0,
+    ];
+    attrs.extend_from_slice(&next_hop_attr());
+    attrs.extend_from_slice(&[0xc0, 0x07, 0x06, 0x5b, 0xa0, 192, 0, 2, 1]);
+    attrs.extend_from_slice(&[0xc0, 0x12, 0x08, 0x00, 0x01, 0xf0, 0x00, 192, 0, 2, 1]);
+    attrs.extend_from_slice(&[0xc0, 0x11, 0x06, 0x02, 0x01, 0x00, 0x01, 0xf0, 0x00]);
+    let update = parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[24, 203, 0, 113])),
+        false,
+        &AsnLength::Bits16,
+    )
+    .unwrap();
+    assert_eq!(
+        update
+            .attributes
+            .effective_as_path()
+            .unwrap()
+            .to_u32_vec_opt(false),
+        Some(vec![65001, 126976])
+    );
+}
+
+#[test]
+fn rfc6793_4_2_3_aggregator_suppression_requires_as4_aggregator_parity() {
+    use bgpkit_parser::BgpkitParser;
+    use std::io::Cursor;
+
+    fn as4_attrs(with_as4_aggregator: bool) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        attrs.extend_from_slice(&attr(0x40, 1, &[0]));
+        // AS_PATH (4-octet): [65001, 23456]
+        attrs.extend_from_slice(&attr(
+            0x40,
+            2,
+            &[0x02, 0x02, 0x00, 0x00, 0xfd, 0xe9, 0x00, 0x00, 0x5b, 0xa0],
+        ));
+        attrs.extend_from_slice(&next_hop_attr());
+        attrs.extend_from_slice(&attr(0xc0, 7, &[0x00, 0x00, 0xfd, 0xe8, 192, 0, 2, 1]));
+        attrs.extend_from_slice(&attr(0xc0, 17, &[0x02, 0x01, 0x00, 0x01, 0xf0, 0x00]));
+        if with_as4_aggregator {
+            attrs.extend_from_slice(&attr(0xc0, 18, &[0x00, 0x00, 0xfd, 0xe8, 192, 0, 2, 1]));
+        }
+        attrs
+    }
+
+    for (with_as4_aggregator, expected) in
+        [(true, vec![65001, 23456]), (false, vec![65001, 126976])]
+    {
+        let attrs = as4_attrs(with_as4_aggregator);
+        let wire = bgp4mp_update_wire(&[], &attrs, &[24, 203, 0, 113]);
+        let owned: Vec<BgpElem> = BgpkitParser::from_reader(Cursor::new(wire.clone()))
+            .into_elem_iter()
+            .collect();
+        assert_eq!(owned.len(), 1);
+        assert_eq!(
+            owned[0]
+                .as_path
+                .as_ref()
+                .and_then(|p| p.to_u32_vec_opt(false)),
+            Some(expected.clone())
+        );
+        let mut parser = BgpkitParser::from_reader(Cursor::new(wire.clone()));
+        let mut borrowed = 0;
+        while let Some(batch) = parser.next_record_elems() {
+            for view in &batch {
+                let elem = view.to_bgp_elem();
+                assert_eq!(
+                    elem.as_path.as_ref().and_then(|p| p.to_u32_vec_opt(false)),
+                    Some(expected.clone())
+                );
+                borrowed += 1;
+            }
+        }
+        assert_eq!(borrowed, 1);
+        let routes: Vec<Option<Vec<u32>>> = BgpkitParser::from_reader(Cursor::new(wire))
+            .into_route_iter()
+            .map(|route| {
+                route
+                    .as_path
+                    .as_deref()
+                    .and_then(|p| p.to_u32_vec_opt(false))
+            })
+            .collect();
+        assert_eq!(routes, vec![Some(expected)]);
+    }
 }

@@ -787,3 +787,57 @@ fn rfc8205_5_2_60_bgpsec_path_errors_use_treat_as_withdraw() {
         ValidationAction::None
     );
 }
+
+#[test]
+fn rfc8205_5_2_52_duplicate_algorithm_suite_rejected() {
+    let segments = vec![secure_segment(1, 0, 64512), secure_segment(1, 0, 64497)];
+    let signatures = vec![
+        signature_segment(0x11, &[0xaa; 2]),
+        signature_segment(0x22, &[0xbb; 2]),
+    ];
+    let first = signature_block(1, &signatures);
+    let duplicate = signature_block(1, &signatures);
+    let value = bgpsec_path_value(&segments, &[first, duplicate]);
+    let mut attrs = mp_reach_ipv4_unicast(&[&[24, 203, 0, 113]]);
+    attrs.extend_from_slice(&origin_attr());
+    attrs.extend_from_slice(&bgpsec_path_attr(&value));
+    let update = parse_update(&attrs, &[]);
+    let warnings = update.attributes.validation_warnings();
+    assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+    assert!(matches!(
+        warnings[0],
+        BgpValidationWarning::BgpsecPathMalformed { .. }
+    ));
+    assert_eq!(warnings[0].action(), ValidationAction::TreatAsWithdraw);
+    assert!(matches!(
+        update
+            .attributes
+            .get_attr(AttrType::BGPSEC_PATH)
+            .map(|attr| attr.value),
+        Some(AttributeValue::Raw(raw)) if raw.code == 33
+    ));
+
+    // Different algorithm suites: two blocks are clean and round-trip.
+    let second = signature_block(2, &signatures);
+    let value = bgpsec_path_value(&segments, &[signature_block(1, &signatures), second]);
+    let mut attrs = mp_reach_ipv4_unicast(&[&[24, 203, 0, 113]]);
+    attrs.extend_from_slice(&origin_attr());
+    attrs.extend_from_slice(&bgpsec_path_attr(&value));
+    let update = parse_update(&attrs, &[]);
+    assert!(
+        update.attributes.validation_warnings().is_empty(),
+        "warnings: {:?}",
+        update.attributes.validation_warnings()
+    );
+    assert!(matches!(
+        update
+            .attributes
+            .get_attr(AttrType::BGPSEC_PATH)
+            .map(|attr| attr.value),
+        Some(AttributeValue::BgpsecPath(_))
+    ));
+    assert_eq!(
+        update.attributes.encode(AsnLength::Bits32).unwrap(),
+        Bytes::from(attrs)
+    );
+}

@@ -1039,10 +1039,12 @@ fn as4_path_confederation_and_aggregator_rules_match_on_all_paths() {
         0x02, 0x01, 0x00, 0x01, 0xf0, 0x00, // AS_SEQUENCE 126976
     ]);
 
-    // Same paths plus AGGREGATOR 65000 (not AS_TRANS): AS4_PATH is ignored.
+    // Same paths plus AGGREGATOR 65000 (not AS_TRANS) and AS4_AGGREGATOR:
+    // RFC 6793 §4.2.3 says AS4_PATH is ignored only when both are present.
     let mut aggregator_attrs = confed_attrs.clone();
     aggregator_attrs.extend_from_slice(&[
         0xc0, 7, 8, 0x00, 0x00, 0xfd, 0xe8, 192, 0, 2, 1, // AGGREGATOR 65000
+        0xc0, 18, 8, 0x00, 0x00, 0xfd, 0xe8, 192, 0, 2, 1, // AS4_AGGREGATOR 65000
     ]);
 
     let mut peer_table = PeerIndexTable::default();

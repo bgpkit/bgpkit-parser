@@ -256,6 +256,7 @@ impl<'a> ElemRef<'a> {
         let mut as4_path_span: Option<(u16, u16)> = None;
         let mut aggregator_non_trans = false;
         let mut aggregator_seen = false;
+        let mut as4_aggregator_seen = false;
 
         loop {
             match step_attr(bytes, pos) {
@@ -299,6 +300,11 @@ impl<'a> ElemRef<'a> {
                                 aggregator_non_trans = true;
                             }
                         }
+                    } else if code == u8::from(AttrType::AS4_AGGREGATOR)
+                        && !as4_aggregator_seen
+                        && val_end - val_start == 8
+                    {
+                        as4_aggregator_seen = true;
                     }
                     pos = val_end;
                 }
@@ -325,7 +331,9 @@ impl<'a> ElemRef<'a> {
                 let p2 = &bytes[s2 as usize..s2 as usize + l2 as usize];
                 // Per RFC 6793 §4.2.3, when AS_PATH is shorter than AS4_PATH, or a
                 // non-AS_TRANS AGGREGATOR is present, AS4_PATH is ignored.
-                if wire_route_len(p1) < wire_route_len(p2) || aggregator_non_trans {
+                if wire_route_len(p1) < wire_route_len(p2)
+                    || (aggregator_non_trans && as4_aggregator_seen)
+                {
                     let packed = (s1 as u64) | ((l1 as u64) << 16);
                     self.as_path_slot.set(packed);
                     AsPathSource::Single(p1)
@@ -846,7 +854,10 @@ impl<'a> ElemRef<'a> {
             (Some(path), None) => AsPathSource::Single(path),
             (None, Some(path)) => AsPathSource::SingleAs4(path),
             (Some(path), Some(as4_path)) => {
-                if wire_route_len(path) < wire_route_len(as4_path) || aggregator_non_trans {
+                // RFC 6793 §4.2.3's AGGREGATOR suppression needs both
+                // AGGREGATOR and AS4_AGGREGATOR to be present.
+                let aggregator_suppresses = aggregator_non_trans && as4_aggregator.is_some();
+                if wire_route_len(path) < wire_route_len(as4_path) || aggregator_suppresses {
                     AsPathSource::Single(path)
                 } else {
                     AsPathSource::Merged {

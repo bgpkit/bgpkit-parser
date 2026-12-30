@@ -118,6 +118,7 @@ fn assert_non_recommended_length(
             BgpValidationWarning::FlowSpecNonRecommendedValueLength {
                 afi: Afi::Ipv4,
                 safi: Safi::FlowSpec,
+                nlri_type: "mp_reach",
                 component_type,
                 value_length,
             } if *component_type == expected_component_type
@@ -889,4 +890,121 @@ fn rfc8955_4_2_15_malformed_second_entry_is_not_suppressed_by_first_warning() {
     assert!(warnings
         .iter()
         .any(|w| w.code() == "flowspec_non_recommended_value_length"));
+}
+
+#[test]
+fn rfc8955_4_1_flowspec_mp_unreach_add_path_consumes_path_id() {
+    let nlri = [0x03, 0x03, 0x81, 0x06, 0x03, 0x03, 0x81, 0x11];
+    let mut attrs = mp_unreach_attr(1, u8::from(Safi::FlowSpec), &nlri);
+    attrs.extend_from_slice(&origin_as_path_attrs());
+
+    // ADD-PATH: 03038106 is the Path Identifier, 03 03 81 11 is one
+    // protocol-17 rule.
+    let update = bgpkit_parser::parser::bgp::messages::parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[])),
+        true,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    let nlri = unreach_nlri(&update);
+    let rules = nlri.flowspec_nlris.expect("FlowSpec rules");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].path_id, Some(0x0303_8106));
+    assert_eq!(
+        rules[0].components,
+        vec![FlowSpecComponent::IpProtocol(vec![
+            NumericOperator::equal_to(17)
+        ])]
+    );
+
+    // Without ADD-PATH the same bytes encode two rules (protocol 6, 17).
+    let update = bgpkit_parser::parser::bgp::messages::parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[])),
+        false,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    let nlri = unreach_nlri(&update);
+    let rules = nlri.flowspec_nlris.expect("FlowSpec rules");
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0].path_id, None);
+    assert_eq!(
+        rules[0].components,
+        vec![FlowSpecComponent::IpProtocol(vec![
+            NumericOperator::equal_to(6)
+        ])]
+    );
+    assert_eq!(
+        rules[1].components,
+        vec![FlowSpecComponent::IpProtocol(vec![
+            NumericOperator::equal_to(17)
+        ])]
+    );
+}
+
+#[test]
+fn rfc8955_4_1_flowspec_undefined_next_hop_width_roundtrips_raw() {
+    let mut attrs = mp_reach_attr(1, u8::from(Safi::FlowSpec), &[1, 2, 3], EXAMPLE_1_NLRI);
+    attrs.extend_from_slice(&origin_as_path_attrs());
+    let update = parse_update_attrs(&attrs);
+    let warnings = update.attributes.validation_warnings();
+    assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+    assert!(matches!(
+        warnings[0],
+        BgpValidationWarning::FlowSpecNextHopLengthNonZero {
+            afi: Afi::Ipv4,
+            safi: Safi::FlowSpec,
+            next_hop_length: 3
+        }
+    ));
+    assert_eq!(warnings[0].action(), ValidationAction::AfiSafiDisable);
+    let attr = update
+        .attributes
+        .get_attr(AttrType::MP_REACHABLE_NLRI)
+        .expect("MP_REACH attribute");
+    assert!(matches!(&attr.value, AttributeValue::Raw(raw) if raw.code == 14));
+    assert_eq!(
+        update.attributes.encode(AsnLength::Bits32).unwrap(),
+        Bytes::from(attrs)
+    );
+}
+
+#[test]
+fn rfc8955_4_2_4_flowspec_unreach_warning_span_anchors_attr15() {
+    use bgpkit_parser::models::DissectionNode;
+    use bgpkit_parser::{BgpkitParser, DissectedDiagnosticEvent};
+    use std::io::Cursor;
+
+    fn find_node<'a>(node: &'a DissectionNode, field: &str) -> Option<&'a DissectionNode> {
+        if node.field == field {
+            return Some(node);
+        }
+        node.children
+            .iter()
+            .find_map(|child| find_node(child, field))
+    }
+
+    let mut attrs = mp_reach_attr(1, u8::from(Safi::FlowSpec), &[], EXAMPLE_1_NLRI);
+    attrs.extend_from_slice(&mp_unreach_attr(
+        1,
+        u8::from(Safi::FlowSpec),
+        &[0x04, 0x03, 0x91, 0x00, 0x06],
+    ));
+    attrs.extend_from_slice(&origin_as_path_attrs());
+    let wire = bgp4mp_update_wire(&[], &attrs, &[]);
+    let mut iter = BgpkitParser::from_reader(Cursor::new(wire))
+        .into_diagnostic_iter()
+        .with_dissection();
+    match iter.next().expect("record event") {
+        DissectedDiagnosticEvent::Record { tree, warnings, .. } => {
+            let attr15 = find_node(&tree, "bgp.attr.15").expect("bgp.attr.15 node");
+            let warning = warnings
+                .iter()
+                .find(|w| w.warning.code() == "flowspec_non_recommended_value_length")
+                .expect("value-length warning");
+            assert_eq!(warning.span.offset, attr15.offset);
+            assert_eq!(warning.span.length, attr15.length);
+        }
+        other => panic!("expected record event, got {other:?}"),
+    }
 }

@@ -14,9 +14,7 @@ use crate::models::capabilities::{
     AddPathCapability, BgpExtendedMessageCapability, FourOctetAsCapability, RouteRefreshCapability,
 };
 use crate::models::error::BgpError;
-use crate::parser::bgp::attributes::{
-    parse_attributes, parse_route_attributes, RouteAttributeParts,
-};
+use crate::parser::bgp::attributes::{parse_route_attributes, RouteAttributeParts};
 use crate::parser::{encode_nlri_prefixes, parse_nlri_list_slice, ReadUtils};
 use log::warn;
 use zerocopy::big_endian::{U16, U32};
@@ -669,7 +667,16 @@ pub fn parse_bgp_update_message(
         announced_nlri_error,
         announced_bytes_present,
     } = split_bgp_update_sections(input, add_path)?;
-    let mut attributes = parse_attributes(attribute_bytes, asn_len, add_path, None, None, None)?;
+    let family = crate::parser::bgp::attributes::peek_update_family(
+        &attribute_bytes,
+        announced_bytes_present,
+    );
+    let mut attributes = crate::parser::bgp::attributes::parse_attributes_for_update(
+        attribute_bytes,
+        asn_len,
+        add_path,
+        family,
+    )?;
     if announced_bytes_present && !attributes.has_attr(AttrType::MP_REACHABLE_NLRI) {
         // Classic IPv4 unicast NLRI fixes the route family as (1, 1), which
         // the attribute walker could not know while decoding the attributes.
@@ -973,7 +980,14 @@ impl BgpUpdateMessage {
                     _ => true,
                 });
         let has_reachable_nlri = !self.announced_prefixes.is_empty()
-            || self.attributes.has_attr(AttrType::MP_REACHABLE_NLRI);
+            || self
+                .attributes
+                .inner
+                .iter()
+                .any(|attribute| match &attribute.value {
+                    AttributeValue::MpReachNlri(nlri) => !nlri.is_empty(),
+                    _ => false,
+                });
         if has_other_attributes && !has_reachable_nlri {
             ValidationAction::SessionReset
         } else {

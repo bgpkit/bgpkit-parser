@@ -1449,6 +1449,7 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             BgpValidationWarning::FlowSpecNonRecommendedValueLength {
                 afi: Afi::Ipv4,
                 safi: Safi::FlowSpec,
+                nlri_type: "mp_reach",
                 component_type: 3,
                 value_length: 2,
             },
@@ -1539,6 +1540,11 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         (
             BgpValidationWarning::BierDuplicateNexthopSubTlv { sub_domain: 0 },
             "bier_duplicate_nexthop_sub_tlv",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BierMissingEncapsulationSubTlv { sub_domain: 0 },
+            "bier_missing_encapsulation_sub_tlv",
             ValidationAction::None,
         ),
         (
@@ -1862,12 +1868,12 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         seen_codes.insert(warning.code());
     }
     // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012/8669/9252/9793/7311/10093/8205/9832/9494/9003/9972/9069/8050).
-    assert_eq!(seen_codes.len(), 109);
+    assert_eq!(seen_codes.len(), 110);
 
     // Every rule carries unique code and at least one RFC reference; the
     // warning's own code()/action() must agree with its static metadata.
     let rules = validation_rules();
-    assert_eq!(rules.len(), 109);
+    assert_eq!(rules.len(), 110);
     let mut rule_codes = HashSet::new();
     for rule in rules {
         assert!(

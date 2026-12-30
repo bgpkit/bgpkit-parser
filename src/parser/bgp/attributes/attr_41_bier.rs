@@ -210,6 +210,12 @@ fn validate_bier_tlv(
         ))
     })?;
     validate_sub_tlv_syntax(&sub_tlvs, sub_domain, warnings)?;
+    if !sub_tlvs
+        .iter()
+        .any(|sub| matches!(sub.tlv_type, MPLS_ENCAP_SUB_TLV | NON_MPLS_ENCAP_SUB_TLV))
+    {
+        warnings.push(BgpValidationWarning::BierMissingEncapsulationSubTlv { sub_domain });
+    }
 
     let mut mpls_entries = Vec::new();
     let mut non_mpls_entries = Vec::new();

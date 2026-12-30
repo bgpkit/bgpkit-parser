@@ -20,6 +20,12 @@ pub struct FlowSpecNlri {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub route_distinguisher: Option<RouteDistinguisher>,
+    /// Path Identifier when the NLRI is carried with ADD-PATH (RFC 7911).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub path_id: Option<u32>,
     pub components: Vec<FlowSpecComponent>,
 }
 
@@ -110,6 +116,7 @@ impl FlowSpecNlri {
     pub fn new(components: Vec<FlowSpecComponent>) -> Self {
         FlowSpecNlri {
             route_distinguisher: None,
+            path_id: None,
             components,
         }
     }
@@ -122,6 +129,7 @@ impl FlowSpecNlri {
     ) -> Self {
         FlowSpecNlri {
             route_distinguisher: Some(route_distinguisher),
+            path_id: None,
             components,
         }
     }

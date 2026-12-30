@@ -338,7 +338,7 @@ impl RibEntry {
             bytes.put_u32(path_id);
         }
         with_u16_len(bytes, "RIB entry attribute length", |b| {
-            self.attributes.encode_to(AsnLength::Bits32, b)
+            self.attributes.encode_to_rib(AsnLength::Bits32, b)
         })
     }
 }

@@ -908,7 +908,13 @@ fn rfc9012_4_2_56_router_mac_extended_community_precedence() {
     let mut router_mac_ec = vec![0x06, 0x03];
     router_mac_ec.extend_from_slice(&router_mac);
 
-    let tunnel = tunnel_tlv(8, &[sub_tlv(1, &vxlan_encap_value(0x40, 0, vxlan_mac, 0))]);
+    let tunnel = tunnel_tlv(
+        8,
+        &[
+            egress_ipv4(0, Ipv4Addr::new(192, 0, 2, 1)),
+            sub_tlv(1, &vxlan_encap_value(0x40, 0, vxlan_mac, 0)),
+        ],
+    );
     let mut attrs = clean_ipv4_attrs();
     attrs.extend_from_slice(&attr(0xC0, 16, &router_mac_ec));
     attrs.extend_from_slice(&tunnel_attr_wire(&[tunnel]));
@@ -935,7 +941,10 @@ fn rfc9012_4_2_56_router_mac_extended_community_precedence() {
     let mut attrs = clean_ipv4_attrs();
     attrs.extend_from_slice(&tunnel_attr_wire(&[tunnel_tlv(
         8,
-        &[sub_tlv(1, &vxlan_encap_value(0x40, 0, vxlan_mac, 0))],
+        &[
+            egress_ipv4(0, Ipv4Addr::new(192, 0, 2, 1)),
+            sub_tlv(1, &vxlan_encap_value(0x40, 0, vxlan_mac, 0)),
+        ],
     )]));
     let update = parse_update(&attrs);
     let tunnel = &tunnel_attr(&update.attributes).tunnel_tlvs[0];
@@ -1294,9 +1303,15 @@ fn rfc9012_13_90_sub_tlv_meaningless_for_tunnel_type() {
 
 #[test]
 fn rfc9012_13_81_update_path_keeps_unknown_tunnel_type() {
-    // Through the BGP UPDATE parser the attribute decoder has no AFI/SAFI
-    // context; unknown tunnel types still survive parse -> encode.
-    let tlv = tunnel_tlv(9999, &[color_sub_tlv(100)]);
+    // Through the BGP UPDATE parser the route family comes from the UPDATE's
+    // NLRI; unknown tunnel types still survive parse -> encode.
+    let tlv = tunnel_tlv(
+        9999,
+        &[
+            egress_ipv4(0, Ipv4Addr::new(192, 0, 2, 1)),
+            color_sub_tlv(100),
+        ],
+    );
     let mut attrs = clean_ipv4_attrs();
     attrs.extend_from_slice(&tunnel_attr_wire(&[tlv]));
     let update = parse_update(&attrs);
@@ -1310,7 +1325,13 @@ fn rfc9012_13_81_update_path_keeps_unknown_tunnel_type() {
 
 #[test]
 fn rfc9012_3_3_2_27_diagnostic_iterator_reports_tunnel_finding_and_keeps_raw() {
-    let tlv = tunnel_tlv(8, &[sub_tlv(8, &0u16.to_be_bytes())]);
+    let tlv = tunnel_tlv(
+        8,
+        &[
+            egress_ipv4(0, Ipv4Addr::new(192, 0, 2, 1)),
+            sub_tlv(8, &0u16.to_be_bytes()),
+        ],
+    );
     let mut attrs = clean_ipv4_attrs();
     attrs.extend_from_slice(&tunnel_attr_wire(&[tlv]));
     let wire = bgp4mp_update_wire(&[], &attrs, &[24, 203, 0, 113]);
@@ -1353,7 +1374,13 @@ fn rfc9012_3_3_2_27_diagnostic_iterator_reports_tunnel_finding_and_keeps_raw() {
 
 #[test]
 fn rfc9012_13_83_diagnostic_iterator_clean_tunnel_attribute_has_no_warnings() {
-    let tlv = tunnel_tlv(8, &[color_sub_tlv(100)]);
+    let tlv = tunnel_tlv(
+        8,
+        &[
+            egress_ipv4(0, Ipv4Addr::new(192, 0, 2, 1)),
+            color_sub_tlv(100),
+        ],
+    );
     let mut attrs = clean_ipv4_attrs();
     attrs.extend_from_slice(&tunnel_attr_wire(&[tlv]));
     let wire = bgp4mp_update_wire(&[], &attrs, &[24, 203, 0, 113]);
@@ -1428,4 +1455,80 @@ fn rfc9012_13_tunnel_finding_spans_the_tunnel_attribute_node() {
         }
         other => panic!("expected record, got {other:?}"),
     }
+}
+
+#[test]
+fn rfc9012_3_1_0_ipv4_update_requires_exactly_one_egress_endpoint() {
+    // Missing endpoint: the TLV is removed and the sole-TLV attribute falls
+    // back to raw with TreatAsWithdraw.
+    let tlv = tunnel_tlv(8, &[color_sub_tlv(100)]);
+    let mut attrs = clean_ipv4_attrs();
+    attrs.extend_from_slice(&tunnel_attr_wire(&[tlv]));
+    let update = parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[24, 203, 0, 113])),
+        false,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    assert!(
+        update
+            .attributes
+            .validation_warnings()
+            .iter()
+            .any(|w| w.code() == "tunnel_encap_no_valid_tlvs"
+                && w.action() == ValidationAction::TreatAsWithdraw),
+        "warnings: {:?}",
+        update.attributes.validation_warnings()
+    );
+
+    // Two endpoints: also a violation.
+    let tlv = tunnel_tlv(
+        8,
+        &[
+            egress_ipv4(0, Ipv4Addr::new(192, 0, 2, 1)),
+            egress_ipv4(0, Ipv4Addr::new(192, 0, 2, 2)),
+            color_sub_tlv(100),
+        ],
+    );
+    let mut attrs = clean_ipv4_attrs();
+    attrs.extend_from_slice(&tunnel_attr_wire(&[tlv]));
+    let update = parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[24, 203, 0, 113])),
+        false,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    assert!(
+        update
+            .attributes
+            .validation_warnings()
+            .iter()
+            .any(|w| w.code() == "tunnel_encap_no_valid_tlvs"
+                && w.action() == ValidationAction::TreatAsWithdraw),
+        "warnings: {:?}",
+        update.attributes.validation_warnings()
+    );
+
+    // Exactly one endpoint: clean and decoded.
+    let tlv = tunnel_tlv(
+        8,
+        &[
+            egress_ipv4(0, Ipv4Addr::new(192, 0, 2, 1)),
+            color_sub_tlv(100),
+        ],
+    );
+    let mut attrs = clean_ipv4_attrs();
+    attrs.extend_from_slice(&tunnel_attr_wire(&[tlv]));
+    let update = parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[24, 203, 0, 113])),
+        false,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    assert!(
+        update.attributes.validation_warnings().is_empty(),
+        "warnings: {:?}",
+        update.attributes.validation_warnings()
+    );
+    assert_eq!(tunnel_attr(&update.attributes).tunnel_tlvs.len(), 1);
 }

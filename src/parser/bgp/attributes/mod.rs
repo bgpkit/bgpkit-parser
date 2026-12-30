@@ -55,7 +55,9 @@ use crate::parser::bgp::attributes::attr_09_originator::{
 };
 use crate::parser::bgp::attributes::attr_10_13_cluster::{encode_clusters, parse_clusters};
 pub(crate) use crate::parser::bgp::attributes::attr_14_15_nlri::parse_nlri;
-use crate::parser::bgp::attributes::attr_14_15_nlri::{encode_nlri, parse_nlri_with_warnings};
+use crate::parser::bgp::attributes::attr_14_15_nlri::{
+    encode_nlri, encode_rib_mp_reach, parse_nlri_with_warnings,
+};
 use crate::parser::bgp::attributes::attr_16_25_extended_communities::{
     encode_extended_communities, encode_ipv6_extended_communities, parse_extended_community,
     parse_ipv6_extended_community,
@@ -210,6 +212,7 @@ fn decode_error_warning_reported(warning: &BgpValidationWarning) -> bool {
         BgpValidationWarning::TunnelEncapMalformedAttribute { .. }
             | BgpValidationWarning::TunnelEncapMalformedTlv { .. }
             | BgpValidationWarning::TunnelEncapNoValidTlvs { .. }
+            | BgpValidationWarning::FlowSpecNextHopLengthNonZero { .. }
             | BgpValidationWarning::PrefixSidMalformedTlv { .. }
             | BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv { .. }
     )
@@ -1041,10 +1044,11 @@ fn nhc_attribute_warnings(
 /// MP-UNREACH prefixes. Everything else is skipped by the shared attribute walker without
 /// decoding its value.
 ///
-/// Bit mask over the attribute type code (AS_PATH 2, MP_REACH_NLRI 14, MP_UNREACH_NLRI 15,
-/// AS4_PATH 17), one bit per code across four 64-bit words like the validation masks.
+/// Bit mask over the attribute type code (AS_PATH 2, AGGREGATOR 7, MP_REACH_NLRI 14,
+/// MP_UNREACH_NLRI 15, AS4_PATH 17, AS4_AGGREGATOR 18), one bit per code across four 64-bit
+/// words like the validation masks.
 const ROUTE_ATTRIBUTE_MASK: [u64; 4] = [
-    (1 << 2) | (1 << 7) | (1 << 14) | (1 << 15) | (1 << 17),
+    (1 << 2) | (1 << 7) | (1 << 14) | (1 << 15) | (1 << 17) | (1 << 18),
     0,
     0,
     0,
@@ -1057,6 +1061,7 @@ pub(crate) struct RouteAttributeParts {
     as_path: Option<AsPath>,
     as4_path: Option<AsPath>,
     aggregator_asn: Option<Asn>,
+    as4_aggregator_present: bool,
     announced: Vec<NetworkPrefix>,
     withdrawn: Vec<NetworkPrefix>,
 }
@@ -1070,6 +1075,7 @@ impl RouteAttributeParts {
             self.as_path.as_ref(),
             self.as4_path.as_ref(),
             self.aggregator_asn,
+            self.as4_aggregator_present,
         );
         (as_path, self.announced, self.withdrawn)
     }
@@ -1086,6 +1092,70 @@ pub fn parse_attributes(
     afi: Option<Afi>,
     safi: Option<Safi>,
     prefixes: Option<&[NetworkPrefix]>,
+) -> Result<Attributes, ParserError> {
+    parse_attributes_core(data, asn_len, add_path, afi, safi, prefixes, afi.zip(safi))
+}
+
+/// Parse a BGP UPDATE attribute section with a route family hint derived from
+/// the UPDATE's NLRI/MP_REACH, without switching the MP NLRI decoder into its
+/// RIB-entry abbreviation mode.
+pub(crate) fn parse_attributes_for_update(
+    data: Bytes,
+    asn_len: &AsnLength,
+    add_path: bool,
+    family: Option<(Afi, Safi)>,
+) -> Result<Attributes, ParserError> {
+    parse_attributes_core(data, asn_len, add_path, None, None, None, family)
+}
+
+/// The AFI/SAFI of the first MP_REACH_NLRI attribute header in an UPDATE, or
+/// classic IPv4 unicast when the UPDATE carries classic NLRI only.
+pub(crate) fn peek_update_family(
+    mut data: &[u8],
+    announced_bytes_present: bool,
+) -> Option<(Afi, Safi)> {
+    while data.len() >= 3 {
+        let extended = data[0] & 0x10 != 0;
+        let code = data[1];
+        let (length, header): (usize, usize) = if extended {
+            if data.len() < 4 {
+                return None;
+            }
+            (u16::from_be_bytes([data[2], data[3]]) as usize, 4)
+        } else {
+            (data[2] as usize, 3)
+        };
+        let end = header.checked_add(length)?;
+        if end > data.len() {
+            return None;
+        }
+        if code == u8::from(AttrType::MP_REACHABLE_NLRI) && length >= 3 {
+            let value = &data[header..end];
+            let afi = u16::from_be_bytes([value[0], value[1]]);
+            let safi = value[2];
+            return match (Afi::try_from(afi), Safi::try_from(safi)) {
+                (Ok(afi), Ok(safi)) => Some((afi, safi)),
+                _ => None,
+            };
+        }
+        data = &data[end..];
+    }
+    if announced_bytes_present {
+        Some((Afi::Ipv4, Safi::Unicast))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_attributes_core(
+    data: Bytes,
+    asn_len: &AsnLength,
+    add_path: bool,
+    afi: Option<Afi>,
+    safi: Option<Safi>,
+    prefixes: Option<&[NetworkPrefix]>,
+    family: Option<(Afi, Safi)>,
 ) -> Result<Attributes, ParserError> {
     // Estimate capacity from data size. A wire attribute is at least three bytes (flags, type,
     // length) and real attributes average far larger, so `len / 3` claimed one slot per three
@@ -1106,6 +1176,7 @@ pub fn parse_attributes(
             afi,
             safi,
             prefixes,
+            family,
         },
         None,
         |value, flag| inner.push(Attribute { value, flag }),
@@ -1122,14 +1193,14 @@ pub fn parse_attributes(
             .iter()
             .any(|attribute| matches!(attribute.value, AttributeValue::DomainPath(_)))
     {
-        let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
+        let declared = family.map(|(afi, safi)| (afi as u16, safi as u8));
         let families = DomainPathFamilies::from_attributes(&inner, declared);
         if let Some(warning) = domain_path_family_warning(families) {
             validation_warnings.push(warning);
         }
     }
     if has_attr(AttrType::BGP_PREFIX_SID) {
-        let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
+        let declared = family.map(|(afi, safi)| (afi as u16, safi as u8));
         let context = PrefixSidRouteContext::from_attributes(&inner, declared);
         for attribute in &inner {
             if let AttributeValue::BgpPrefixSid(prefix_sid) = &attribute.value {
@@ -1138,7 +1209,7 @@ pub fn parse_attributes(
         }
     }
     if has_attr(AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC) {
-        let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
+        let declared = family.map(|(afi, safi)| (afi as u16, safi as u8));
         validation_warnings.extend(nhc_attribute_warnings(&inner, declared));
     }
     if has_attr(AttrType::EXTENDED_COMMUNITIES)
@@ -1177,6 +1248,7 @@ pub(crate) fn parse_route_attributes(
             afi,
             safi,
             prefixes,
+            family: afi.zip(safi),
         },
         Some(ROUTE_ATTRIBUTE_MASK),
         |value, _flag| match value {
@@ -1187,6 +1259,7 @@ pub(crate) fn parse_route_attributes(
             AttributeValue::Aggregator { asn, .. } if parts.aggregator_asn.is_none() => {
                 parts.aggregator_asn = Some(asn);
             }
+            AttributeValue::As4Aggregator { .. } => parts.as4_aggregator_present = true,
             AttributeValue::MpReachNlri(nlri) if !seen_announced => {
                 seen_announced = true;
                 parts.announced = nlri.prefixes;
@@ -1210,6 +1283,9 @@ pub(crate) struct AttributeParseContext<'a> {
     afi: Option<Afi>,
     safi: Option<Safi>,
     prefixes: Option<&'a [NetworkPrefix]>,
+    /// Route family for attribute rules that need it even when the MP NLRI
+    /// decoder reads the family from the attribute itself (BGP UPDATE).
+    family: Option<(Afi, Safi)>,
 }
 
 pub(crate) fn parse_attributes_with<F>(
@@ -1227,7 +1303,9 @@ where
         afi,
         safi,
         prefixes,
+        family,
     } = ctx;
+    let route_family = family.or(afi.zip(safi));
     // MRT TABLE_DUMP and TABLE_DUMP_V2 RIB entries pass explicit AFI/SAFI/prefix
     // context; BGP UPDATE attribute sections pass `(None, None, None)`.
     let is_update = afi.is_none() && safi.is_none() && prefixes.is_none();
@@ -1421,8 +1499,8 @@ where
                 AttrType::TUNNEL_ENCAPSULATION => {
                     parse_tunnel_encapsulation_attribute_with_context(
                         attr_data,
-                        afi,
-                        safi,
+                        route_family.map(|(afi, _)| afi),
+                        route_family.map(|(_, safi)| safi),
                         &mut validation.warnings,
                     )
                 }
@@ -1570,6 +1648,10 @@ fn has_path_id(nlri: &Nlri) -> bool {
             .ct_nlris
             .as_ref()
             .is_some_and(|routes| routes.iter().any(|r| r.path_id.is_some()))
+        || nlri
+            .flowspec_nlris
+            .as_ref()
+            .is_some_and(|rules| rules.iter().any(|r| r.path_id.is_some()))
 }
 
 impl Attribute {
@@ -1589,6 +1671,25 @@ impl Attribute {
     /// before the descriptor bytes are appended where practical, but this
     /// generic API does not promise transactional semantics.
     pub fn encode_to(&self, asn_len: AsnLength, buf: &mut BytesMut) -> Result<(), EncodingError> {
+        self.encode_to_impl(asn_len, buf, false)
+    }
+
+    /// Encode for a TABLE_DUMP_V2 RIB entry: MP_REACH_NLRI uses the abbreviated
+    /// RIB form of RFC 6396 §4.3.4.
+    pub(crate) fn encode_to_rib(
+        &self,
+        asn_len: AsnLength,
+        buf: &mut BytesMut,
+    ) -> Result<(), EncodingError> {
+        self.encode_to_impl(asn_len, buf, true)
+    }
+
+    fn encode_to_impl(
+        &self,
+        asn_len: AsnLength,
+        buf: &mut BytesMut,
+        rib_form: bool,
+    ) -> Result<(), EncodingError> {
         buf.put_u8(self.flag.bits());
         buf.put_u8(self.value.attr_code());
 
@@ -1632,7 +1733,11 @@ impl Attribute {
                 }
                 AttributeValue::Clusters(v) => b.put_slice(&encode_clusters(v)),
                 AttributeValue::MpReachNlri(v) => {
-                    encode_nlri(v, true, has_path_id(v), b)?;
+                    if rib_form {
+                        encode_rib_mp_reach(v, b)?;
+                    } else {
+                        encode_nlri(v, true, has_path_id(v), b)?;
+                    }
                 }
                 AttributeValue::MpUnreachNlri(v) => {
                     // Labeled and EVPN withdrawals can carry ADD-PATH identifiers
@@ -1689,6 +1794,19 @@ impl Attributes {
     pub fn encode_to(&self, asn_len: AsnLength, buf: &mut BytesMut) -> Result<(), EncodingError> {
         for attr in &self.inner {
             attr.encode_to(asn_len, buf)?;
+        }
+        Ok(())
+    }
+
+    /// Append the TABLE_DUMP_V2 RIB-entry attribute encoding to `buf`
+    /// (MP_REACH_NLRI in the abbreviated RFC 6396 §4.3.4 form).
+    pub(crate) fn encode_to_rib(
+        &self,
+        asn_len: AsnLength,
+        buf: &mut BytesMut,
+    ) -> Result<(), EncodingError> {
+        for attr in &self.inner {
+            attr.encode_to_rib(asn_len, buf)?;
         }
         Ok(())
     }

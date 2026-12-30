@@ -432,8 +432,12 @@ fn rfc9793_3_3_15_duplicate_nexthop_sub_tlv_flagged() {
             )]),
             true,
         ),
-        // Control: a single BIER Nexthop sub-TLV is clean.
-        (bier_attr(&[bier_tlv(0, 5, &[nexthop])]), false),
+        // Control: a single BIER Nexthop sub-TLV alongside a valid
+        // Encapsulation sub-TLV is clean.
+        (
+            bier_attr(&[bier_tlv(0, 5, &[nexthop, encap_sub(2, 0, 0, 100)])]),
+            false,
+        ),
     ];
 
     for (wire, duplicate) in cases {
@@ -629,4 +633,17 @@ fn rfc9793_4_21_diagnostic_iterator_reports_bier_attribute_discard() {
         }
         event => panic!("expected record event, got {event:?}"),
     }
+}
+
+#[test]
+fn rfc9793_4_18_bier_tlv_requires_encapsulation_sub_tlv() {
+    let nexthop = nexthop_sub(&[192, 0, 2, 1]);
+    let attributes = parse_attrs(&bier_attr(&[bier_tlv(0, 5, &[nexthop])]));
+    let w = warning(&attributes, "bier_missing_encapsulation_sub_tlv")
+        .expect("BierMissingEncapsulationSubTlv warning");
+    assert!(matches!(
+        w,
+        BgpValidationWarning::BierMissingEncapsulationSubTlv { sub_domain: 0 }
+    ));
+    assert_eq!(w.action(), ValidationAction::None);
 }

@@ -126,7 +126,9 @@ pub fn parse_nlri_with_warnings(
         input.has_n_remaining(next_hop_length)?;
         let next_hop_bytes = input.split_to(next_hop_length);
         next_hop = if is_flowspec {
-            parse_mp_next_hop(next_hop_bytes).ok().flatten()
+            // A length with no defined encoding makes the attribute fall back
+            // to Raw in the walker, preserving the original bytes losslessly.
+            parse_mp_next_hop(next_hop_bytes)?
         } else if is_ct && next_hop_length == 12 {
             Some(parse_vpn_ipv4_next_hop(next_hop_bytes)?)
         } else {
@@ -183,15 +185,27 @@ pub fn parse_nlri_with_warnings(
             }
             let mut nlris = Vec::new();
             while input.remaining() > 0 {
-                let decoded =
-                    parse_flowspec_nlri_for_family(input.as_ref(), afi, safi).map_err(|error| {
-                        ParserError::MalformedFlowSpecNlri {
-                            afi,
-                            safi,
-                            reason: error.to_string(),
-                        }
-                    })?;
-                warnings.extend(decoded.warnings);
+                let decoded = crate::models::flowspec::parse_flowspec_nlri_for_family_with_path(
+                    input.as_ref(),
+                    afi,
+                    safi,
+                    additional_paths,
+                )
+                .map_err(|error| ParserError::MalformedFlowSpecNlri {
+                    afi,
+                    safi,
+                    reason: error.to_string(),
+                })?;
+                for mut warning in decoded.warnings {
+                    if let BgpValidationWarning::FlowSpecNonRecommendedValueLength {
+                        nlri_type,
+                        ..
+                    } = &mut warning
+                    {
+                        *nlri_type = if reachable { "mp_reach" } else { "mp_unreach" };
+                    }
+                    warnings.push(warning);
+                }
                 input.advance(decoded.consumed);
                 nlris.push(decoded.nlri);
             }
@@ -760,6 +774,20 @@ fn read_three_octet_label(body: &mut Bytes) -> Result<u32, ParserError> {
     Ok(u32::from_be_bytes([0, octets[0], octets[1], octets[2]]))
 }
 
+/// Encode an MP_REACH_NLRI attribute value in the abbreviated RIB-entry form
+/// of RFC 6396 §4.3.4: only the Next Hop Address Length and Next Hop Address
+/// fields are included (no AFI/SAFI, reserved octet or NLRI).
+pub fn encode_rib_mp_reach(nlri: &Nlri, bytes: &mut BytesMut) -> Result<(), EncodingError> {
+    match &nlri.next_hop {
+        Some(next_hop) => {
+            let next_hop_bytes = encode_mp_next_hop(next_hop);
+            put_u8_len_slice(bytes, "MP NLRI next hop length", &next_hop_bytes)?;
+        }
+        None => bytes.put_u8(0),
+    }
+    Ok(())
+}
+
 /// Encode NLRI attribute to wire format.
 ///
 /// # Arguments
@@ -1114,6 +1142,22 @@ pub fn encode_nlri(
         // FlowSpec NLRI entries (RFC 8955); previously silently dropped on encode
         if let Some(flowspec_nlris) = &nlri.flowspec_nlris {
             for flowspec in flowspec_nlris {
+                match (add_path, flowspec.path_id) {
+                    (true, Some(path_id)) => bytes.put_u32(path_id),
+                    (true, None) => {
+                        return Err(EncodingError::unencodable(
+                            "FlowSpec NLRI path id",
+                            "ADD-PATH is requested but the rule carries no path identifier",
+                        ))
+                    }
+                    (false, Some(_)) => {
+                        return Err(EncodingError::unencodable(
+                            "FlowSpec NLRI path id",
+                            "the rule carries a path identifier but ADD-PATH is not enabled",
+                        ))
+                    }
+                    (false, None) => {}
+                }
                 bytes.put_slice(&encode_flowspec_nlri_for_family(
                     flowspec, nlri.afi, nlri.safi,
                 )?);

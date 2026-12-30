@@ -136,6 +136,14 @@ pub fn parse_bgpsec_path(
         let algorithm_suite = block
             .read_u8()
             .map_err(|_| malformed("truncated Algorithm Suite Identifier"))?;
+        if signature_blocks
+            .iter()
+            .any(|existing: &BgpsecSignatureBlock| existing.algorithm_suite == algorithm_suite)
+        {
+            return Err(malformed(format!(
+                "BGPsec_PATH carries two Signature_Blocks with the same Algorithm Suite Identifier {algorithm_suite} (RFC 8205 §3 requires different algorithm suites)"
+            )));
+        }
 
         let mut signatures = Vec::new();
         while !block.is_empty() {

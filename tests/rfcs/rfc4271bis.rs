@@ -302,6 +302,25 @@ fn rfc4271bis_8_4_3_2_91_missing_nlri_escalates_to_session_reset() {
         update.aggregate_validation_action(),
         ValidationAction::TreatAsWithdraw
     );
+
+    // An empty MP_REACH_NLRI encodes no reachable NLRI, so the missing-NLRI
+    // escalation still applies; adding a prefix turns it into an announcement.
+    let mut attrs = origin_as_path_attrs();
+    attrs.extend_from_slice(&mp_reach_attr(1, 1, &[], &[]));
+    attrs.extend_from_slice(&[0x80, 0x04, 0x03, 0x00, 0x00, 0x01]);
+    let update = update_with_attrs(&attrs, &[]);
+    assert_eq!(
+        update.aggregate_validation_action(),
+        ValidationAction::SessionReset
+    );
+    let mut attrs = origin_as_path_attrs();
+    attrs.extend_from_slice(&mp_reach_attr(1, 1, &[192, 0, 2, 254], &[24, 203, 0, 113]));
+    attrs.extend_from_slice(&[0x80, 0x04, 0x03, 0x00, 0x00, 0x01]);
+    let update = update_with_attrs(&attrs, &[]);
+    assert_eq!(
+        update.aggregate_validation_action(),
+        ValidationAction::TreatAsWithdraw
+    );
 }
 
 #[test]
@@ -586,26 +605,27 @@ fn rfc4271bis_5_1_3_header_warnings_reach_the_diagnostic_iterator() {
 
 #[test]
 fn rfc4271bis_8_3_multi_tuple_capability_structure_checked_before_unsupported() {
-    // ADD-PATH: AFI 1, unmodeled SAFI 132, invalid Send/Receive 0 -> malformed.
+    // ADD-PATH: AFI 1, unmodeled SAFI 132, invalid Send/Receive 0 -> ignored capability.
     let addpath_bad_sr = [69u8, 4, 0, 1, 132, 0];
     let params = capabilities_param(&[&addpath_bad_sr]);
+    // RFC 7911 §4: an unrecognized Send/Receive value (0) means the capability
+    // is treated as not understood and ignored (Raw), not malformed.
     let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
-    assert_eq!(
-        open.validation_warnings(),
-        vec![BgpValidationWarning::MalformedCapabilityValue {
-            capability_code: 69
-        }]
+    assert!(
+        open.validation_warnings().is_empty(),
+        "warnings: {:?}",
+        open.validation_warnings()
     );
 
-    // Second tuple has an invalid Send/Receive 0 while the first is valid.
+    // Second tuple has an invalid Send/Receive 0 while the first is valid; the
+    // whole capability is still ignored.
     let addpath_second_bad = [69u8, 8, 0, 1, 132, 3, 0, 1, 1, 0];
     let params = capabilities_param(&[&addpath_second_bad]);
     let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
-    assert_eq!(
-        open.validation_warnings(),
-        vec![BgpValidationWarning::MalformedCapabilityValue {
-            capability_code: 69
-        }]
+    assert!(
+        open.validation_warnings().is_empty(),
+        "warnings: {:?}",
+        open.validation_warnings()
     );
 
     // Extended Next Hop: first tuple has an unmodeled NLRI AFI (unmodeled = ok),

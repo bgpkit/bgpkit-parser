@@ -303,3 +303,39 @@ fn rfc8050_4_2_route_iterator_rejects_unsupported_rib_generic_family() {
         "Flow-Spec RIB_GENERIC must not yield a route element"
     );
 }
+
+#[test]
+fn rfc8050_4_2_rib_generic_mp_reach_uses_abbreviated_rib_form() {
+    let nh: [u8; 16] = "2001:db8::1"
+        .parse::<std::net::Ipv6Addr>()
+        .unwrap()
+        .octets();
+    let mut attrs = origin_as_path_attrs();
+    let mut mp_reach = vec![16u8];
+    mp_reach.extend_from_slice(&nh);
+    attrs.extend_from_slice(&attr(0x80, 14, &mp_reach));
+
+    for (subtype, path_id) in [(6u16, None), (12u16, Some(42u32))] {
+        let mut body = Vec::new();
+        body.extend_from_slice(&7u32.to_be_bytes());
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.push(1);
+        if let Some(path_id) = path_id {
+            body.extend_from_slice(&path_id.to_be_bytes());
+        }
+        body.extend_from_slice(&[32, 0x20, 0x01, 0x0d, 0xb8]);
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&1000u32.to_be_bytes());
+        body.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+        body.extend_from_slice(&attrs);
+
+        let parsed = parse_table_dump_v2_message(subtype, Bytes::from(body.clone()))
+            .expect("RIB_GENERIC IPv6 parses");
+        let TableDumpV2Message::RibGeneric(entries) = parsed else {
+            panic!("expected RibGeneric");
+        };
+        let encoded = entries.encode().expect("RIB_GENERIC encodes");
+        assert_eq!(encoded, Bytes::from(body), "subtype {subtype}");
+    }
+}

@@ -601,7 +601,17 @@ impl AddPathCapability {
             let afi_u16 = data.read_u16()?;
             let safi_u8 = data.read_u8()?;
             let send_receive_u8 = data.read_u8()?;
-            let send_receive = AddPathSendReceive::try_from(send_receive_u8)?;
+            let send_receive = match AddPathSendReceive::try_from(send_receive_u8) {
+                Ok(value) => value,
+                // RFC 7911 §4: an unrecognized Send/Receive value makes the
+                // capability treated as not understood and ignored, not a
+                // malformed capability that resets the session.
+                Err(_) => {
+                    return Err(ParserError::Unsupported(format!(
+                        "ADD-PATH capability uses unrecognized Send/Receive value {send_receive_u8}"
+                    )));
+                }
+            };
             let afi = Afi::try_from(afi_u16).ok();
             let safi = Safi::try_from(safi_u8).ok();
             match (afi, safi) {

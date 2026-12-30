@@ -87,6 +87,7 @@ fn assert_non_recommended_length_v6(
             BgpValidationWarning::FlowSpecNonRecommendedValueLength {
                 afi: Afi::Ipv6,
                 safi: Safi::FlowSpec,
+                nlri_type: "mp_reach",
                 component_type,
                 value_length,
             } if *component_type == expected_component_type
