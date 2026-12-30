@@ -1,7 +1,7 @@
 //! Wire-level tests for RFC 4271bis / RFC 7606 / RFC 7607 / RFC 9774
 //! validation warning codes, receiver actions, and AS_PATH/NLRI findings.
 
-use bgpkit_parser::error::{BgpValidationWarning, ValidationAction};
+use bgpkit_parser::error::{validation_rules, BgpValidationWarning, RuleAction, ValidationAction};
 use bgpkit_parser::models::*;
 use bgpkit_parser::parser::bgp::messages::parse_bgp_update_message;
 use bgpkit_parser::{BgpkitParser, DissectedDiagnosticEvent};
@@ -1371,6 +1371,46 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
     }
     // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis).
     assert_eq!(seen_codes.len(), 35);
+
+    // Every rule carries unique code and at least one RFC reference; the
+    // warning's own code()/action() must agree with its static metadata.
+    let rules = validation_rules();
+    assert_eq!(rules.len(), 35);
+    let mut rule_codes = HashSet::new();
+    for rule in rules {
+        assert!(
+            rule_codes.insert(rule.code),
+            "duplicate rule code {}",
+            rule.code
+        );
+        assert!(
+            !rule.rfc_refs.is_empty(),
+            "rule {} has no RFC reference",
+            rule.code
+        );
+        for r in rule.rfc_refs {
+            assert!(
+                !r.rfc.is_empty() && !r.section.is_empty(),
+                "rule {} has an empty RFC ref",
+                rule.code
+            );
+        }
+    }
+    assert_eq!(rule_codes, seen_codes);
+    for (warning, expected_code, expected_action) in &cases {
+        let rule = warning.rule();
+        assert_eq!(rule.code, *expected_code);
+        match rule.action {
+            RuleAction::Fixed(action) => assert_eq!(action, *expected_action, "rule {}", rule.code),
+            RuleAction::ByPayload(allowed) => assert!(
+                allowed.contains(expected_action),
+                "rule {} action {:?} not in {:?}",
+                rule.code,
+                expected_action,
+                allowed
+            ),
+        }
+    }
 
     // Ordering: most severe to least severe.
     assert!(ValidationAction::SessionReset < ValidationAction::AfiSafiDisable);

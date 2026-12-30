@@ -473,6 +473,388 @@ pub enum BgpValidationWarning {
     },
 }
 
+/// Requirement level of an RFC clause behind a validation rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub enum RequirementLevel {
+    Must,
+    MustNot,
+    Should,
+    ShouldNot,
+    May,
+}
+
+/// Speaker side an RFC clause constrains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub enum RuleSide {
+    Sender,
+    Receiver,
+    Both,
+}
+
+/// One RFC clause reference for a validation rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct RfcRef {
+    /// RFC number (e.g. `"RFC 7606"`) or draft name.
+    pub rfc: &'static str,
+    /// Section number inside the RFC (e.g. `"3(c)"`, `"8.4.5.1"`).
+    pub section: &'static str,
+    pub level: RequirementLevel,
+    pub side: RuleSide,
+}
+
+/// Static receiver-action metadata for a validation rule.
+///
+/// Rules whose action depends on the warning payload list every action that
+/// [`BgpValidationWarning::action`] can return; `action()` remains the
+/// authoritative payload-dependent resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub enum RuleAction {
+    Fixed(ValidationAction),
+    ByPayload(&'static [ValidationAction]),
+}
+
+/// Static metadata for one [`BgpValidationWarning`] rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ValidationRule {
+    /// Stable identifier, identical to [`BgpValidationWarning::code`].
+    pub code: &'static str,
+    /// RFC clauses this rule implements.
+    pub rfc_refs: &'static [RfcRef],
+    pub action: RuleAction,
+}
+
+const fn rfc_ref(
+    rfc: &'static str,
+    section: &'static str,
+    level: RequirementLevel,
+    side: RuleSide,
+) -> RfcRef {
+    RfcRef {
+        rfc,
+        section,
+        level,
+        side,
+    }
+}
+
+#[repr(usize)]
+#[derive(Clone, Copy)]
+enum RuleId {
+    AttributeFlagsError,
+    AttributeLengthError,
+    MissingWellKnownAttribute,
+    UnrecognizedWellKnownAttribute,
+    InvalidOriginAttribute,
+    InvalidNextHopAttribute,
+    MalformedAsPath,
+    OptionalAttributeError,
+    DuplicateAttribute,
+    InvalidNetworkField,
+    MalformedAttributeList,
+    PartialAttributeError,
+    MalformedNlri,
+    UnknownRouteRefreshSubtype,
+    InvalidRouteRefreshLength,
+    OpenMyAsZero,
+    OpenHoldTimeUnacceptable,
+    OpenUnsupportedVersion,
+    OpenBgpIdentifierZero,
+    AsPathContainsAs0,
+    As4PathContainsAs0,
+    AggregatorContainsAs0,
+    AsPathContainsAsSet,
+    AsPathContainsConfedSet,
+    MpAttributeNotFirst,
+    MultipleNlriCarriers,
+    MultipleAddPathCapabilities,
+    ReservedAttributeFlags,
+    TrailingBitsNonZero,
+    DuplicateRoleCapability,
+    ConflictingRoleCapabilities,
+    NextHopWithOnlyMpReach,
+    InvalidMpReachNextHop,
+    MpReachNextHopLengthMismatch,
+    VpnNextHopNonZeroRd,
+}
+
+use RequirementLevel::{Must, MustNot, Should, ShouldNot};
+use RuleSide::{Both, Receiver, Sender};
+use ValidationAction::{AfiSafiDisable, AttributeDiscard, SessionReset, TreatAsWithdraw};
+
+static VALIDATION_RULES: [ValidationRule; 35] = [
+    ValidationRule {
+        code: "attribute_flags_error",
+        rfc_refs: &[
+            rfc_ref("RFC 7606", "3(c)", Must, Receiver),
+            rfc_ref("RFC 4271", "6.3", Must, Receiver),
+        ],
+        action: RuleAction::ByPayload(&[TreatAsWithdraw, AttributeDiscard]),
+    },
+    ValidationRule {
+        code: "attribute_length_error",
+        rfc_refs: &[
+            rfc_ref("RFC 7606", "3(d)", Must, Receiver),
+            rfc_ref("RFC 4271", "6.3", Must, Receiver),
+        ],
+        action: RuleAction::ByPayload(&[TreatAsWithdraw, AfiSafiDisable, AttributeDiscard]),
+    },
+    ValidationRule {
+        code: "missing_well_known_attribute",
+        rfc_refs: &[
+            rfc_ref("RFC 7606", "3(a)", Must, Receiver),
+            rfc_ref("RFC 4271", "6.3", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "unrecognized_well_known_attribute",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "6.3", Must, Receiver),
+            rfc_ref("RFC 7606", "3(e)", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "invalid_origin_attribute",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "6.3", Must, Receiver),
+            rfc_ref("RFC 7606", "7.1", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "invalid_next_hop_attribute",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "6.3", Must, Receiver),
+            rfc_ref("RFC 7606", "7.3", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "malformed_as_path",
+        rfc_refs: &[
+            rfc_ref("RFC 7606", "7.2", Must, Receiver),
+            rfc_ref("RFC 4271", "6.3", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "optional_attribute_error",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "6.3", Must, Receiver),
+            rfc_ref("RFC 7606", "3", Must, Receiver),
+        ],
+        action: RuleAction::ByPayload(&[TreatAsWithdraw, AfiSafiDisable, AttributeDiscard]),
+    },
+    ValidationRule {
+        code: "duplicate_attribute",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "6.3", Must, Receiver),
+            rfc_ref("RFC 7606", "3(g)", Must, Receiver),
+        ],
+        action: RuleAction::ByPayload(&[AttributeDiscard, SessionReset]),
+    },
+    ValidationRule {
+        code: "invalid_network_field",
+        rfc_refs: &[rfc_ref("RFC 4271", "6.3", Must, Receiver)],
+        action: RuleAction::Fixed(SessionReset),
+    },
+    ValidationRule {
+        code: "malformed_attribute_list",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "6.3", Must, Receiver),
+            rfc_ref("RFC 7606", "3(e)", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "partial_attribute_error",
+        rfc_refs: &[rfc_ref("RFC 7606", "3", Must, Receiver)],
+        action: RuleAction::ByPayload(&[TreatAsWithdraw, AfiSafiDisable, AttributeDiscard]),
+    },
+    ValidationRule {
+        code: "malformed_nlri",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "6.3", Must, Receiver),
+            rfc_ref("RFC 7606", "5.3", Must, Receiver),
+            rfc_ref("RFC 7606", "7.11", Must, Receiver),
+        ],
+        action: RuleAction::ByPayload(&[SessionReset, AfiSafiDisable]),
+    },
+    ValidationRule {
+        code: "unknown_route_refresh_subtype",
+        rfc_refs: &[rfc_ref("RFC 7313", "5", Should, Receiver)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "invalid_route_refresh_length",
+        rfc_refs: &[rfc_ref("RFC 7313", "5", Must, Receiver)],
+        action: RuleAction::Fixed(SessionReset),
+    },
+    ValidationRule {
+        code: "open_my_as_zero",
+        rfc_refs: &[rfc_ref("RFC 7607", "2", Must, Receiver)],
+        action: RuleAction::Fixed(SessionReset),
+    },
+    ValidationRule {
+        code: "open_hold_time_unacceptable",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "4.2", Must, Receiver),
+            rfc_ref("RFC 4271", "6.2", Must, Receiver),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "8.3", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(SessionReset),
+    },
+    ValidationRule {
+        code: "open_unsupported_version",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "4.2", Must, Receiver),
+            rfc_ref("RFC 4271", "6.2", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(SessionReset),
+    },
+    ValidationRule {
+        code: "open_bgp_identifier_zero",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "6.2", Must, Receiver),
+            rfc_ref("RFC 6286", "2.2", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(SessionReset),
+    },
+    ValidationRule {
+        code: "as_path_contains_as0",
+        rfc_refs: &[
+            rfc_ref("RFC 7607", "2", Must, Receiver),
+            rfc_ref("RFC 7606", "7.2", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "as4_path_contains_as0",
+        rfc_refs: &[
+            rfc_ref("RFC 7607", "2", Must, Receiver),
+            rfc_ref("RFC 6793", "6", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(AttributeDiscard),
+    },
+    ValidationRule {
+        code: "aggregator_contains_as0",
+        rfc_refs: &[
+            rfc_ref("RFC 7607", "2", Must, Receiver),
+            rfc_ref("RFC 7606", "7.7", Must, Receiver),
+            rfc_ref("RFC 6793", "6", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(AttributeDiscard),
+    },
+    ValidationRule {
+        code: "as_path_contains_as_set",
+        rfc_refs: &[rfc_ref("RFC 9774", "3", Must, Receiver)],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "as_path_contains_confed_set",
+        rfc_refs: &[
+            rfc_ref("RFC 9774", "3", Must, Receiver),
+            rfc_ref("RFC 5065", "3", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "mp_attribute_not_first",
+        rfc_refs: &[
+            rfc_ref("RFC 7606", "5.1", Must, Sender),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "7.4.3.1", Must, Sender),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "multiple_nlri_carriers",
+        rfc_refs: &[rfc_ref("RFC 7606", "5.1", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "multiple_add_path_capabilities",
+        rfc_refs: &[
+            rfc_ref("RFC 7911", "4", MustNot, Sender),
+            rfc_ref("RFC 5492", "4", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "reserved_attribute_flags",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "4.3", Must, Both),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "5.3", Must, Both),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "trailing_bits_nonzero",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "4.3", Must, Both),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "5.3", Must, Both),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "duplicate_role_capability",
+        rfc_refs: &[
+            rfc_ref("RFC 9234", "4.1", MustNot, Sender),
+            rfc_ref("RFC 5492", "4", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "conflicting_role_capabilities",
+        rfc_refs: &[rfc_ref("RFC 9234", "4.2", Must, Receiver)],
+        action: RuleAction::Fixed(SessionReset),
+    },
+    ValidationRule {
+        code: "next_hop_with_only_mp_reach",
+        rfc_refs: &[
+            rfc_ref("RFC 4760", "3", ShouldNot, Sender),
+            rfc_ref("RFC 4760", "3", Should, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "invalid_mp_reach_next_hop",
+        rfc_refs: &[
+            rfc_ref("RFC 8950", "3", Must, Receiver),
+            rfc_ref("RFC 7606", "7.11", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(AfiSafiDisable),
+    },
+    ValidationRule {
+        code: "mp_reach_next_hop_length_mismatch",
+        rfc_refs: &[rfc_ref(
+            "draft-ietf-idr-bgp4-rfc4271bis",
+            "8.4.5.1",
+            Must,
+            Receiver,
+        )],
+        action: RuleAction::Fixed(SessionReset),
+    },
+    ValidationRule {
+        code: "vpn_next_hop_nonzero_rd",
+        rfc_refs: &[
+            rfc_ref("RFC 8950", "3", Must, Receiver),
+            rfc_ref("RFC 7606", "7.11", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(AfiSafiDisable),
+    },
+];
+
+/// All validation rules with their RFC references, in enum declaration order.
+pub fn validation_rules() -> &'static [ValidationRule] {
+    &VALIDATION_RULES
+}
+
 fn attribute_error_action(attr_type: AttrType) -> ValidationAction {
     match attr_type {
         // RFC 7606 §7.11: malformed MP_REACH_NLRI or MP_UNREACH_NLRI requires
@@ -513,57 +895,7 @@ fn attribute_error_action(attr_type: AttrType) -> ValidationAction {
 impl BgpValidationWarning {
     /// Stable snake_case identifier for this warning variant.
     pub fn code(&self) -> &'static str {
-        match self {
-            BgpValidationWarning::AttributeFlagsError { .. } => "attribute_flags_error",
-            BgpValidationWarning::AttributeLengthError { .. } => "attribute_length_error",
-            BgpValidationWarning::MissingWellKnownAttribute { .. } => {
-                "missing_well_known_attribute"
-            }
-            BgpValidationWarning::UnrecognizedWellKnownAttribute { .. } => {
-                "unrecognized_well_known_attribute"
-            }
-            BgpValidationWarning::InvalidOriginAttribute { .. } => "invalid_origin_attribute",
-            BgpValidationWarning::InvalidNextHopAttribute { .. } => "invalid_next_hop_attribute",
-            BgpValidationWarning::MalformedAsPath { .. } => "malformed_as_path",
-            BgpValidationWarning::OptionalAttributeError { .. } => "optional_attribute_error",
-            BgpValidationWarning::DuplicateAttribute { .. } => "duplicate_attribute",
-            BgpValidationWarning::InvalidNetworkField { .. } => "invalid_network_field",
-            BgpValidationWarning::MalformedAttributeList { .. } => "malformed_attribute_list",
-            BgpValidationWarning::PartialAttributeError { .. } => "partial_attribute_error",
-            BgpValidationWarning::MalformedNlri { .. } => "malformed_nlri",
-            BgpValidationWarning::UnknownRouteRefreshSubtype { .. } => {
-                "unknown_route_refresh_subtype"
-            }
-            BgpValidationWarning::InvalidRouteRefreshLength { .. } => {
-                "invalid_route_refresh_length"
-            }
-            BgpValidationWarning::OpenMyAsZero => "open_my_as_zero",
-            BgpValidationWarning::OpenHoldTimeUnacceptable { .. } => "open_hold_time_unacceptable",
-            BgpValidationWarning::OpenUnsupportedVersion { .. } => "open_unsupported_version",
-            BgpValidationWarning::OpenBgpIdentifierZero => "open_bgp_identifier_zero",
-            BgpValidationWarning::AsPathContainsAs0 => "as_path_contains_as0",
-            BgpValidationWarning::As4PathContainsAs0 => "as4_path_contains_as0",
-            BgpValidationWarning::AggregatorContainsAs0 { .. } => "aggregator_contains_as0",
-            BgpValidationWarning::AsPathContainsAsSet { .. } => "as_path_contains_as_set",
-            BgpValidationWarning::AsPathContainsConfedSet { .. } => "as_path_contains_confed_set",
-            BgpValidationWarning::MpAttributeNotFirst { .. } => "mp_attribute_not_first",
-            BgpValidationWarning::MultipleNlriCarriers { .. } => "multiple_nlri_carriers",
-            BgpValidationWarning::MultipleAddPathCapabilities { .. } => {
-                "multiple_add_path_capabilities"
-            }
-            BgpValidationWarning::ReservedAttributeFlags { .. } => "reserved_attribute_flags",
-            BgpValidationWarning::TrailingBitsNonZero { .. } => "trailing_bits_nonzero",
-            BgpValidationWarning::DuplicateRoleCapability { .. } => "duplicate_role_capability",
-            BgpValidationWarning::ConflictingRoleCapabilities { .. } => {
-                "conflicting_role_capabilities"
-            }
-            BgpValidationWarning::NextHopWithOnlyMpReach => "next_hop_with_only_mp_reach",
-            BgpValidationWarning::InvalidMpReachNextHop { .. } => "invalid_mp_reach_next_hop",
-            BgpValidationWarning::MpReachNextHopLengthMismatch { .. } => {
-                "mp_reach_next_hop_length_mismatch"
-            }
-            BgpValidationWarning::VpnNextHopNonZeroRd { .. } => "vpn_next_hop_nonzero_rd",
-        }
+        self.rule().code
     }
 
     /// Conformant BGP receiver action implied by this finding (RFC 7606 / RFC 7607 / RFC 9774).
@@ -641,6 +973,64 @@ impl BgpValidationWarning {
                 ValidationAction::SessionReset
             }
         }
+    }
+
+    /// Static RFC metadata for this finding.
+    pub fn rule(&self) -> &'static ValidationRule {
+        let id = match self {
+            BgpValidationWarning::AttributeFlagsError { .. } => RuleId::AttributeFlagsError,
+            BgpValidationWarning::AttributeLengthError { .. } => RuleId::AttributeLengthError,
+            BgpValidationWarning::MissingWellKnownAttribute { .. } => {
+                RuleId::MissingWellKnownAttribute
+            }
+            BgpValidationWarning::UnrecognizedWellKnownAttribute { .. } => {
+                RuleId::UnrecognizedWellKnownAttribute
+            }
+            BgpValidationWarning::InvalidOriginAttribute { .. } => RuleId::InvalidOriginAttribute,
+            BgpValidationWarning::InvalidNextHopAttribute { .. } => RuleId::InvalidNextHopAttribute,
+            BgpValidationWarning::MalformedAsPath { .. } => RuleId::MalformedAsPath,
+            BgpValidationWarning::OptionalAttributeError { .. } => RuleId::OptionalAttributeError,
+            BgpValidationWarning::DuplicateAttribute { .. } => RuleId::DuplicateAttribute,
+            BgpValidationWarning::InvalidNetworkField { .. } => RuleId::InvalidNetworkField,
+            BgpValidationWarning::MalformedAttributeList { .. } => RuleId::MalformedAttributeList,
+            BgpValidationWarning::PartialAttributeError { .. } => RuleId::PartialAttributeError,
+            BgpValidationWarning::MalformedNlri { .. } => RuleId::MalformedNlri,
+            BgpValidationWarning::UnknownRouteRefreshSubtype { .. } => {
+                RuleId::UnknownRouteRefreshSubtype
+            }
+            BgpValidationWarning::InvalidRouteRefreshLength { .. } => {
+                RuleId::InvalidRouteRefreshLength
+            }
+            BgpValidationWarning::OpenMyAsZero => RuleId::OpenMyAsZero,
+            BgpValidationWarning::OpenHoldTimeUnacceptable { .. } => {
+                RuleId::OpenHoldTimeUnacceptable
+            }
+            BgpValidationWarning::OpenUnsupportedVersion { .. } => RuleId::OpenUnsupportedVersion,
+            BgpValidationWarning::OpenBgpIdentifierZero => RuleId::OpenBgpIdentifierZero,
+            BgpValidationWarning::AsPathContainsAs0 => RuleId::AsPathContainsAs0,
+            BgpValidationWarning::As4PathContainsAs0 => RuleId::As4PathContainsAs0,
+            BgpValidationWarning::AggregatorContainsAs0 { .. } => RuleId::AggregatorContainsAs0,
+            BgpValidationWarning::AsPathContainsAsSet { .. } => RuleId::AsPathContainsAsSet,
+            BgpValidationWarning::AsPathContainsConfedSet { .. } => RuleId::AsPathContainsConfedSet,
+            BgpValidationWarning::MpAttributeNotFirst { .. } => RuleId::MpAttributeNotFirst,
+            BgpValidationWarning::MultipleNlriCarriers { .. } => RuleId::MultipleNlriCarriers,
+            BgpValidationWarning::MultipleAddPathCapabilities { .. } => {
+                RuleId::MultipleAddPathCapabilities
+            }
+            BgpValidationWarning::ReservedAttributeFlags { .. } => RuleId::ReservedAttributeFlags,
+            BgpValidationWarning::TrailingBitsNonZero { .. } => RuleId::TrailingBitsNonZero,
+            BgpValidationWarning::DuplicateRoleCapability { .. } => RuleId::DuplicateRoleCapability,
+            BgpValidationWarning::ConflictingRoleCapabilities { .. } => {
+                RuleId::ConflictingRoleCapabilities
+            }
+            BgpValidationWarning::NextHopWithOnlyMpReach => RuleId::NextHopWithOnlyMpReach,
+            BgpValidationWarning::InvalidMpReachNextHop { .. } => RuleId::InvalidMpReachNextHop,
+            BgpValidationWarning::MpReachNextHopLengthMismatch { .. } => {
+                RuleId::MpReachNextHopLengthMismatch
+            }
+            BgpValidationWarning::VpnNextHopNonZeroRd { .. } => RuleId::VpnNextHopNonZeroRd,
+        };
+        &VALIDATION_RULES[id as usize]
     }
 }
 
