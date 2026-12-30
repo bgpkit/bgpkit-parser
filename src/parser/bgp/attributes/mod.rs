@@ -53,8 +53,8 @@ use crate::parser::bgp::attributes::attr_09_originator::{
     encode_originator_id, parse_originator_id,
 };
 use crate::parser::bgp::attributes::attr_10_13_cluster::{encode_clusters, parse_clusters};
-use crate::parser::bgp::attributes::attr_14_15_nlri::encode_nlri;
 pub(crate) use crate::parser::bgp::attributes::attr_14_15_nlri::parse_nlri;
+use crate::parser::bgp::attributes::attr_14_15_nlri::{encode_nlri, parse_nlri_with_warnings};
 use crate::parser::bgp::attributes::attr_16_25_extended_communities::{
     encode_extended_communities, encode_ipv6_extended_communities, parse_extended_community,
     parse_ipv6_extended_community,
@@ -331,6 +331,11 @@ impl AttributeValidationState {
         }
     }
 
+    /// Record validation findings produced while decoding an MP NLRI value.
+    pub(crate) fn observe_nlri_warnings(&mut self, warnings: Vec<BgpValidationWarning>) {
+        self.warnings.extend(warnings);
+    }
+
     pub(crate) fn observe_mp_reach_next_hop(&mut self, nlri: &Nlri) {
         if let Some(next_hop) = nlri.next_hop {
             self.warnings
@@ -382,7 +387,19 @@ impl AttributeValidationState {
         partial: bool,
         error: &ParserError,
     ) {
-        if let ParserError::MpReachNextHopLengthMismatch {
+        if let ParserError::MalformedFlowSpecNlri { afi, safi, reason } = error {
+            self.warnings
+                .push(BgpValidationWarning::MalformedFlowSpecNlri {
+                    afi: *afi,
+                    safi: *safi,
+                    nlri_type: match attr_type {
+                        AttrType::MP_REACHABLE_NLRI => "mp_reach",
+                        _ => "mp_unreach",
+                    },
+                    reason: reason.clone(),
+                });
+            debug!("malformed Flow-Spec NLRI: {}", error);
+        } else if let ParserError::MpReachNextHopLengthMismatch {
             afi,
             safi,
             next_hop_length,
@@ -927,10 +944,36 @@ where
                 AttrType::ORIGINATOR_ID => parse_originator_id(attr_data),
                 AttrType::CLUSTER_LIST => parse_clusters(attr_data),
                 AttrType::MP_REACHABLE_NLRI => {
-                    parse_nlri(attr_data, &afi, &safi, &prefixes, true, add_path)
+                    let mut nlri_warnings = Vec::new();
+                    let result = parse_nlri_with_warnings(
+                        attr_data,
+                        &afi,
+                        &safi,
+                        &prefixes,
+                        true,
+                        add_path,
+                        &mut nlri_warnings,
+                    );
+                    if keep_mask.is_none() {
+                        validation.observe_nlri_warnings(nlri_warnings);
+                    }
+                    result
                 }
                 AttrType::MP_UNREACHABLE_NLRI => {
-                    parse_nlri(attr_data, &afi, &safi, &prefixes, false, add_path)
+                    let mut nlri_warnings = Vec::new();
+                    let result = parse_nlri_with_warnings(
+                        attr_data,
+                        &afi,
+                        &safi,
+                        &prefixes,
+                        false,
+                        add_path,
+                        &mut nlri_warnings,
+                    );
+                    if keep_mask.is_none() {
+                        validation.observe_nlri_warnings(nlri_warnings);
+                    }
+                    result
                 }
                 AttrType::AS4_AGGREGATOR => parse_as4_aggregator(attr_data)
                     .map(|(asn, id)| AttributeValue::As4Aggregator { asn, id }),

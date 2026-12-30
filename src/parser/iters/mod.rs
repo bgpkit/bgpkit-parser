@@ -215,7 +215,8 @@ pub(crate) fn handle_record_parse_error<R>(
             write_mrt_core_dump(parser.core_dump, bytes);
             true
         }
-        ParserError::MpReachNextHopLengthMismatch { .. } => {
+        ParserError::MpReachNextHopLengthMismatch { .. }
+        | ParserError::MalformedFlowSpecNlri { .. } => {
             if parser.options.show_warnings {
                 warn!("parser warn: {}", error);
             }

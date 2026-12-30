@@ -1,5 +1,5 @@
 use crate::encoder::sink::put_u8_len_slice;
-use crate::error::EncodingError;
+use crate::error::{BgpValidationWarning, EncodingError};
 use crate::models::*;
 use crate::parser::bgp::attributes::attr_03_next_hop::{encode_mp_next_hop, parse_mp_next_hop};
 use crate::parser::bgp::attributes::attr_29_linkstate::{
@@ -29,12 +29,35 @@ use log::warn;
 /// | Network Layer Reachability Information (variable)       |
 /// +---------------------------------------------------------+
 pub fn parse_nlri(
+    input: Bytes,
+    afi: &Option<Afi>,
+    safi: &Option<Safi>,
+    prefixes: &Option<&[NetworkPrefix]>,
+    reachable: bool,        // whether the NLRI is announcements or withdrawals
+    additional_paths: bool, // whether the NLRI is part of an additional paths message
+) -> Result<AttributeValue, ParserError> {
+    parse_nlri_with_warnings(
+        input,
+        afi,
+        safi,
+        prefixes,
+        reachable,
+        additional_paths,
+        &mut Vec::new(),
+    )
+}
+
+/// Decode MP_REACH_NLRI / MP_UNREACH_NLRI and collect the validation findings
+/// that decoding the NLRI itself produces (for example Flow-Spec component
+/// encoding findings, RFC 8955 / RFC 8956).
+pub fn parse_nlri_with_warnings(
     mut input: Bytes,
     afi: &Option<Afi>,
     safi: &Option<Safi>,
     prefixes: &Option<&[NetworkPrefix]>,
     reachable: bool,        // whether the NLRI is announcements or withdrawals
     additional_paths: bool, // whether the NLRI is part of an additional paths message
+    warnings: &mut Vec<BgpValidationWarning>,
 ) -> Result<AttributeValue, ParserError> {
     let first_byte_zero = input.first().map(|b| *b == 0).unwrap_or(false);
 
@@ -63,12 +86,25 @@ pub fn parse_nlri(
     let mut next_hop = None;
     if reachable {
         let next_hop_length = input.read_u8()? as usize;
+        let is_flowspec = matches!(safi, Safi::FlowSpec | Safi::FlowSpecL3Vpn);
+        if is_flowspec && next_hop_length != 0 {
+            // RFC 8955 §4: the Length of the Next-Hop Network Address MUST be
+            // set to 0 for Flow Specifications. The bytes are skipped so the
+            // reserved octet and NLRI stay locatable; the decoded next hop is
+            // kept in the model only when it matches a defined encoding, so a
+            // well-formed encoding still re-encodes byte-for-byte.
+            warnings.push(BgpValidationWarning::FlowSpecNextHopLengthNonZero {
+                afi,
+                safi,
+                next_hop_length,
+            });
+        }
         // Decide from the length octet alone, before the byte-availability
         // check: an undefined length leaves no way to know where the next-hop
         // field ends, so the NLRI after it cannot be reliably located even
         // when the attribute is also short. RFC 4271bis §8.4.5.1 requires the
         // session reset approach for an inconsistent next-hop length.
-        if is_inconsistent_mp_next_hop_length(afi, safi, next_hop_length) {
+        if !is_flowspec && is_inconsistent_mp_next_hop_length(afi, safi, next_hop_length) {
             return Err(ParserError::MpReachNextHopLengthMismatch {
                 afi,
                 safi,
@@ -77,11 +113,15 @@ pub fn parse_nlri(
         }
         input.has_n_remaining(next_hop_length)?;
         let next_hop_bytes = input.split_to(next_hop_length);
-        next_hop = parse_mp_next_hop(next_hop_bytes)?;
+        next_hop = if is_flowspec {
+            parse_mp_next_hop(next_hop_bytes).ok().flatten()
+        } else {
+            parse_mp_next_hop(next_hop_bytes)?
+        };
     }
 
     // Handle different NLRI types based on AFI/SAFI
-    let (prefixes, labeled_prefixes, link_state_nlris, evpn_nlris) =
+    let (prefixes, labeled_prefixes, link_state_nlris, flowspec_nlris, evpn_nlris) =
         if afi == Afi::L2vpn && safi == Safi::Evpn {
             // EVPN NLRI - RFC 7432. Reachable NLRI carry the reserved octet
             // after the next hop, exactly like the IP families.
@@ -89,7 +129,7 @@ pub fn parse_nlri(
                 warn!("NLRI reserved byte not 0 (parsing EVPN NLRI)");
             }
             let nlris = parse_evpn_nlri(&mut input, additional_paths)?;
-            (Vec::new(), None, None, Some(nlris))
+            (Vec::new(), None, None, None, Some(nlris))
         } else if afi == Afi::L2vpn || safi == Safi::Evpn {
             // L2VPN with another SAFI, or EVPN with another AFI: not a family we
             // can interpret, and not one to hand to the IP-prefix parser either.
@@ -107,7 +147,7 @@ pub fn parse_nlri(
             let ls_nlri =
                 parse_link_state_nlri(input, afi, safi, next_hop, reachable, additional_paths)?;
             let link_state_list = ls_nlri.link_state_nlris;
-            (Vec::new(), None, link_state_list, None)
+            (Vec::new(), None, link_state_list, None, None)
         } else if afi == Afi::LinkState || safi == Safi::LinkState || safi == Safi::LinkStateVpn {
             // BGP-LS-VPN needs an RD before the NLRI; Link-State AFI/SAFI
             // combinations not modeled here must not fall through to the
@@ -115,6 +155,33 @@ pub fn parse_nlri(
             return Err(ParserError::Unsupported(format!(
                 "unsupported BGP-LS address family combination {afi:?}/{safi:?}"
             )));
+        } else if matches!(safi, Safi::FlowSpec | Safi::FlowSpecL3Vpn) {
+            // Flow-Spec NLRI - RFC 8955 §4 / RFC 8956 §3. One or more
+            // length-prefixed entries follow the reserved octet (MP_REACH) or
+            // the AFI/SAFI (MP_UNREACH).
+            if !matches!(afi, Afi::Ipv4 | Afi::Ipv6) {
+                return Err(ParserError::Unsupported(format!(
+                    "unsupported Flow-Spec address family combination {afi:?}/{safi:?}"
+                )));
+            }
+            if reachable && input.read_u8()? != 0 {
+                warn!("NLRI reserved byte not 0 (parsing Flow-Spec NLRI)");
+            }
+            let mut nlris = Vec::new();
+            while input.remaining() > 0 {
+                let decoded =
+                    parse_flowspec_nlri_for_family(input.as_ref(), afi, safi).map_err(|error| {
+                        ParserError::MalformedFlowSpecNlri {
+                            afi,
+                            safi,
+                            reason: error.to_string(),
+                        }
+                    })?;
+                warnings.extend(decoded.warnings);
+                input.advance(decoded.consumed);
+                nlris.push(decoded.nlri);
+            }
+            (Vec::new(), None, None, Some(nlris), None)
         } else if safi == Safi::MplsLabel {
             // Parse MPLS-labeled NLRI (RFC 3107/8277)
             // Use MultiLabel mode as default since it handles both single and multiple labels
@@ -131,11 +198,11 @@ pub fn parse_nlri(
                     warn!("NLRI reserved byte not 0 (parsing MPLS-labeled NLRI)");
                 }
                 let labeled = parse_labeled_nlri(&mut input, afi, &config)?;
-                (Vec::new(), Some(labeled), None, None)
+                (Vec::new(), Some(labeled), None, None, None)
             } else {
                 // Parse labeled withdrawal (withdrawals use plain prefixes per RFC 8277 §2.4)
                 let prefixes = parse_labeled_withdrawal_nlri(&mut input, afi, &config)?;
-                (prefixes, None, None, None)
+                (prefixes, None, None, None, None)
             }
         } else {
             // Parse traditional IP prefixes
@@ -164,7 +231,7 @@ pub fn parse_nlri(
                     parse_nlri_list(input, additional_paths, &afi)?
                 }
             };
-            (prefixes, None, None, None)
+            (prefixes, None, None, None, None)
         };
 
     let nlri = Nlri {
@@ -174,7 +241,7 @@ pub fn parse_nlri(
         prefixes,
         labeled_prefixes,
         link_state_nlris,
-        flowspec_nlris: None,
+        flowspec_nlris,
         evpn_nlris,
     };
 

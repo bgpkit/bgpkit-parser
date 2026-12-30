@@ -333,9 +333,18 @@ fn locate_warning_span(
         W::InvalidNextHopAttribute { .. } | W::NextHopWithOnlyMpReach => current_attr_span(3),
         W::InvalidMpReachNextHop { .. }
         | W::VpnNextHopNonZeroRd { .. }
-        | W::MpReachNextHopLengthMismatch { .. } => {
+        | W::MpReachNextHopLengthMismatch { .. }
+        | W::FlowSpecNextHopLengthNonZero { .. } => {
             current_attr_span(14).or_else(|| section_span("bgp.update.path_attributes"))
         }
+        W::MalformedFlowSpecNlri { nlri_type, .. } => match *nlri_type {
+            "mp_unreach" => current_attr_span(15),
+            _ => current_attr_span(14),
+        }
+        .or_else(|| section_span("bgp.update.path_attributes")),
+        W::FlowSpecNonRecommendedValueLength { .. } => current_attr_span(14)
+            .or_else(|| current_attr_span(15))
+            .or_else(|| section_span("bgp.update.path_attributes")),
         W::MalformedAsPath { .. } | W::AsPathContainsAs0 => current_attr_span(2),
         W::As4PathContainsAs0 => current_attr_span(17),
         W::UnrecognizedWellKnownAttribute { attr_type_code } => current_attr_span(*attr_type_code)

@@ -1416,6 +1416,35 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             "tunnel_encap_disregarded_sub_tlv",
             ValidationAction::None,
         ),
+        (
+            BgpValidationWarning::FlowSpecNextHopLengthNonZero {
+                afi: Afi::Ipv4,
+                safi: Safi::FlowSpec,
+                next_hop_length: 4,
+            },
+            "flowspec_next_hop_length_nonzero",
+            ValidationAction::AfiSafiDisable,
+        ),
+        (
+            BgpValidationWarning::MalformedFlowSpecNlri {
+                afi: Afi::Ipv4,
+                safi: Safi::FlowSpec,
+                nlri_type: "mp_reach",
+                reason: "bad".into(),
+            },
+            "malformed_flow_spec_nlri",
+            ValidationAction::AfiSafiDisable,
+        ),
+        (
+            BgpValidationWarning::FlowSpecNonRecommendedValueLength {
+                afi: Afi::Ipv4,
+                safi: Safi::FlowSpec,
+                component_type: 3,
+                value_length: 2,
+            },
+            "flowspec_non_recommended_value_length",
+            ValidationAction::None,
+        ),
     ];
 
     let mut seen_codes = HashSet::new();
@@ -1425,13 +1454,13 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         assert!(!warning.to_string().is_empty());
         seen_codes.insert(warning.code());
     }
-    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/9012).
-    assert_eq!(seen_codes.len(), 42);
+    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012).
+    assert_eq!(seen_codes.len(), 45);
 
     // Every rule carries unique code and at least one RFC reference; the
     // warning's own code()/action() must agree with its static metadata.
     let rules = validation_rules();
-    assert_eq!(rules.len(), 42);
+    assert_eq!(rules.len(), 45);
     let mut rule_codes = HashSet::new();
     for rule in rules {
         assert!(

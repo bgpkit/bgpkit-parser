@@ -42,4 +42,8 @@ attr_occurrence: number, affected_prefixes: number, } } | { "DuplicateRoleCapabi
  * True when the non-zero RD belongs to the link-local half of a
  * 48-octet next hop.
  */
-link_local: boolean, } } | { "TunnelEncapMalformedAttribute": { reason: string, } } | { "TunnelEncapMalformedTlv": { tunnel_type: number, reason: string, } } | { "TunnelEncapNoValidTlvs": { reason: string, } } | { "TunnelEncapMalformedEgressEndpoint": { tunnel_type: number, reason: string, } } | { "TunnelEncapMalformedSubTlv": { tunnel_type: number, sub_tlv_type: number, reason: string, } } | { "TunnelEncapDuplicateSubTlv": { tunnel_type: number, sub_tlv_type: number, } } | { "TunnelEncapDisregardedSubTlv": { tunnel_type: number, sub_tlv_type: number, reason: string, } };
+link_local: boolean, } } | { "TunnelEncapMalformedAttribute": { reason: string, } } | { "TunnelEncapMalformedTlv": { tunnel_type: number, reason: string, } } | { "TunnelEncapNoValidTlvs": { reason: string, } } | { "TunnelEncapMalformedEgressEndpoint": { tunnel_type: number, reason: string, } } | { "TunnelEncapMalformedSubTlv": { tunnel_type: number, sub_tlv_type: number, reason: string, } } | { "TunnelEncapDuplicateSubTlv": { tunnel_type: number, sub_tlv_type: number, } } | { "TunnelEncapDisregardedSubTlv": { tunnel_type: number, sub_tlv_type: number, reason: string, } } | { "FlowSpecNextHopLengthNonZero": { afi: Afi, safi: Safi, next_hop_length: number, } } | { "MalformedFlowSpecNlri": { afi: Afi, safi: Safi, 
+/**
+ * "mp_reach" or "mp_unreach"
+ */
+nlri_type: string, reason: string, } } | { "FlowSpecNonRecommendedValueLength": { afi: Afi, safi: Safi, component_type: number, value_length: number, } };

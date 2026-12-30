@@ -13,6 +13,13 @@ pub use operators::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FlowSpecNlri {
+    /// Route Distinguisher carried by SAFI 134 (FlowSpecL3Vpn) NLRI ahead of
+    /// the components - RFC 8955 §8. `None` for SAFI 133.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub route_distinguisher: Option<RouteDistinguisher>,
     pub components: Vec<FlowSpecComponent>,
 }
 
@@ -101,7 +108,22 @@ impl FlowSpecComponent {
 impl FlowSpecNlri {
     /// Create a new Flow-Spec NLRI with the given components
     pub fn new(components: Vec<FlowSpecComponent>) -> Self {
-        FlowSpecNlri { components }
+        FlowSpecNlri {
+            route_distinguisher: None,
+            components,
+        }
+    }
+
+    /// Create a new Flow-Spec NLRI with a Route Distinguisher ahead of the
+    /// components (SAFI 134, RFC 8955 §8)
+    pub fn new_with_route_distinguisher(
+        route_distinguisher: RouteDistinguisher,
+        components: Vec<FlowSpecComponent>,
+    ) -> Self {
+        FlowSpecNlri {
+            route_distinguisher: Some(route_distinguisher),
+            components,
+        }
     }
 
     /// Get all components of this NLRI

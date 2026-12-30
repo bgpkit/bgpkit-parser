@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 use bgpkit_parser::models::*;
+use bytes::Bytes;
 
 /// A valid 2-octet ASN used as the control value in wire fixtures.
 pub const VALID_AS: u16 = 64512;
@@ -135,4 +136,49 @@ pub fn bgp4mp_open_wire(asn: u16) -> Vec<u8> {
 /// Wrap an UPDATE message in a BGP4MP MessageAs4 record.
 pub fn bgp4mp_update_wire(withdrawn: &[u8], attrs: &[u8], announced: &[u8]) -> Vec<u8> {
     bgp4mp_message_wire(&update_message_wire(withdrawn, attrs, announced))
+}
+
+/// ORIGIN = IGP and AS_PATH = [64496], the mandatory attributes a valid
+/// announcement carries next to an MP_REACH_NLRI attribute.
+pub fn origin_as_path_attrs() -> Vec<u8> {
+    vec![
+        0x40, 0x01, 0x01, 0x00, // ORIGIN = IGP
+        0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0, // AS_PATH = [64496]
+    ]
+}
+
+/// MP_REACH_NLRI (type 14) attribute bytes for the given family, next hop and
+/// reserved octet (0) followed by the NLRI bytes.
+pub fn mp_reach_attr(afi: u16, safi: u8, next_hop: &[u8], nlri: &[u8]) -> Vec<u8> {
+    let mut value = Vec::new();
+    value.extend_from_slice(&afi.to_be_bytes());
+    value.push(safi);
+    value.push(next_hop.len() as u8);
+    value.extend_from_slice(next_hop);
+    value.push(0); // reserved
+    value.extend_from_slice(nlri);
+    let mut attr = vec![0x80, 0x0e, value.len() as u8];
+    attr.extend_from_slice(&value);
+    attr
+}
+
+/// MP_UNREACH_NLRI (type 15) attribute bytes for the given family and NLRI.
+pub fn mp_unreach_attr(afi: u16, safi: u8, nlri: &[u8]) -> Vec<u8> {
+    let mut value = Vec::new();
+    value.extend_from_slice(&afi.to_be_bytes());
+    value.push(safi);
+    value.extend_from_slice(nlri);
+    let mut attr = vec![0x80, 0x0f, value.len() as u8];
+    attr.extend_from_slice(&value);
+    attr
+}
+
+/// Parse a BGP UPDATE body carrying `attrs` and no classic NLRI.
+pub fn parse_update_attrs(attrs: &[u8]) -> BgpUpdateMessage {
+    bgpkit_parser::parser::bgp::messages::parse_bgp_update_message(
+        Bytes::from(update_body(&[], attrs, &[])),
+        false,
+        &AsnLength::Bits32,
+    )
+    .expect("UPDATE parses")
 }

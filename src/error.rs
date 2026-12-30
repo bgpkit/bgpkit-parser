@@ -47,6 +47,14 @@ pub enum ParserError {
         safi: Safi,
         next_hop_length: usize,
     },
+    /// A Flow-Spec NLRI entry could not be decoded as RFC 8955 / RFC 8956
+    /// requires (unknown component type, component ordering, invalid prefix
+    /// offset or length, or a MUST-level component encoding).
+    MalformedFlowSpecNlri {
+        afi: Afi,
+        safi: Safi,
+        reason: String,
+    },
 }
 
 impl Error for ParserError {}
@@ -170,6 +178,10 @@ impl Display for ParserError {
             } => write!(
                 f,
                 "Error: MP_REACH_NLRI next hop length {next_hop_length} is inconsistent with AFI {afi:?}/SAFI {safi:?}"
+            ),
+            ParserError::MalformedFlowSpecNlri { afi, safi, reason } => write!(
+                f,
+                "Error: malformed Flow-Spec NLRI for AFI {afi:?}/SAFI {safi:?}: {reason}"
             ),
         }
     }
@@ -510,6 +522,36 @@ pub enum BgpValidationWarning {
         sub_tlv_type: u8,
         reason: String,
     },
+    /// MP_REACH_NLRI next-hop length is not 0 for a Flow-Spec family
+    /// (RFC 8955 §4: the Length of the Next-Hop Network Address MUST be set
+    /// to 0). The NLRI is still decoded after skipping the stated bytes, and
+    /// the decoded next hop is retained for lossless re-encoding.
+    FlowSpecNextHopLengthNonZero {
+        afi: Afi,
+        safi: Safi,
+        next_hop_length: usize,
+    },
+    /// A Flow-Spec NLRI entry is malformed: unknown component type,
+    /// non-increasing component type order, invalid IPv6 prefix length/offset,
+    /// or a MUST-level component encoding violated (RFC 8955 §4.2 / §10,
+    /// RFC 8956 §3.1). RFC 7606 §7.11 calls for AFI/SAFI disable; the
+    /// carrying attribute stays raw and lossless.
+    MalformedFlowSpecNlri {
+        afi: Afi,
+        safi: Safi,
+        /// "mp_reach" or "mp_unreach"
+        nlri_type: &'static str,
+        reason: String,
+    },
+    /// A Flow-Spec component uses a value length the RFC only SHOULD avoid
+    /// (RFC 8955 §4.2.2.3-§4.2.2.10; RFC 8956 §3.3-§3.7). Decoding succeeds
+    /// and the operators are preserved as encoded.
+    FlowSpecNonRecommendedValueLength {
+        afi: Afi,
+        safi: Safi,
+        component_type: u8,
+        value_length: u8,
+    },
 }
 
 /// Requirement level of an RFC clause behind a validation rule.
@@ -626,13 +668,16 @@ enum RuleId {
     TunnelEncapMalformedSubTlv,
     TunnelEncapDuplicateSubTlv,
     TunnelEncapDisregardedSubTlv,
+    FlowSpecNextHopLengthNonZero,
+    MalformedFlowSpecNlri,
+    FlowSpecNonRecommendedValueLength,
 }
 
 use RequirementLevel::{Must, MustNot, Should, ShouldNot};
 use RuleSide::{Both, Receiver, Sender};
 use ValidationAction::{AfiSafiDisable, AttributeDiscard, SessionReset, TreatAsWithdraw};
 
-static VALIDATION_RULES: [ValidationRule; 42] = [
+static VALIDATION_RULES: [ValidationRule; 45] = [
     ValidationRule {
         code: "attribute_flags_error",
         rfc_refs: &[
@@ -946,6 +991,41 @@ static VALIDATION_RULES: [ValidationRule; 42] = [
         ],
         action: RuleAction::Fixed(ValidationAction::None),
     },
+    ValidationRule {
+        code: "flowspec_next_hop_length_nonzero",
+        rfc_refs: &[
+            rfc_ref("RFC 8955", "4", Must, Sender),
+            rfc_ref("RFC 7606", "7.11", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(AfiSafiDisable),
+    },
+    ValidationRule {
+        code: "malformed_flow_spec_nlri",
+        rfc_refs: &[
+            rfc_ref("RFC 8955", "4.2", Must, Receiver),
+            rfc_ref("RFC 8955", "10", Must, Receiver),
+            rfc_ref("RFC 8956", "3.1", Must, Receiver),
+            rfc_ref("RFC 7606", "7.11", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(AfiSafiDisable),
+    },
+    ValidationRule {
+        code: "flowspec_non_recommended_value_length",
+        rfc_refs: &[
+            rfc_ref("RFC 8955", "4.2.2.3", Should, Sender),
+            rfc_ref("RFC 8955", "4.2.2.4", Should, Sender),
+            rfc_ref("RFC 8955", "4.2.2.5", Should, Sender),
+            rfc_ref("RFC 8955", "4.2.2.6", Should, Sender),
+            rfc_ref("RFC 8955", "4.2.2.7", Should, Sender),
+            rfc_ref("RFC 8955", "4.2.2.8", Should, Sender),
+            rfc_ref("RFC 8955", "4.2.2.10", Should, Sender),
+            rfc_ref("RFC 8956", "3.3", Should, Sender),
+            rfc_ref("RFC 8956", "3.4", Should, Sender),
+            rfc_ref("RFC 8956", "3.5", Should, Sender),
+            rfc_ref("RFC 8956", "3.7", Should, Sender),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
 ];
 
 /// All validation rules with their RFC references, in enum declaration order.
@@ -1062,12 +1142,19 @@ impl BgpValidationWarning {
             | BgpValidationWarning::TunnelEncapMalformedSubTlv { .. }
             | BgpValidationWarning::TunnelEncapDuplicateSubTlv { .. }
             | BgpValidationWarning::TunnelEncapDisregardedSubTlv { .. } => ValidationAction::None,
+            BgpValidationWarning::FlowSpecNonRecommendedValueLength { .. } => {
+                ValidationAction::None
+            }
             // RFC 7606 §7.11: a malformed MP_REACH_NLRI next hop whose length
             // still decodes (an encoding the family does not allow) requires
             // session reset or AFI/SAFI disable; classify as the weaker
             // allowed action, matching the parser's other MP_REACH findings.
             BgpValidationWarning::InvalidMpReachNextHop { .. }
-            | BgpValidationWarning::VpnNextHopNonZeroRd { .. } => ValidationAction::AfiSafiDisable,
+            | BgpValidationWarning::VpnNextHopNonZeroRd { .. }
+            | BgpValidationWarning::FlowSpecNextHopLengthNonZero { .. }
+            | BgpValidationWarning::MalformedFlowSpecNlri { .. } => {
+                ValidationAction::AfiSafiDisable
+            }
             // RFC 4271bis §8.4.5.1: a next-hop length that matches no next-hop
             // encoding leaves the NLRI after it unlocatable, so the attribute
             // is malformed and the session reset approach MUST be used.
@@ -1152,6 +1239,13 @@ impl BgpValidationWarning {
             }
             BgpValidationWarning::TunnelEncapDisregardedSubTlv { .. } => {
                 RuleId::TunnelEncapDisregardedSubTlv
+            }
+            BgpValidationWarning::FlowSpecNextHopLengthNonZero { .. } => {
+                RuleId::FlowSpecNextHopLengthNonZero
+            }
+            BgpValidationWarning::MalformedFlowSpecNlri { .. } => RuleId::MalformedFlowSpecNlri,
+            BgpValidationWarning::FlowSpecNonRecommendedValueLength { .. } => {
+                RuleId::FlowSpecNonRecommendedValueLength
             }
         };
         &VALIDATION_RULES[id as usize]
@@ -1378,6 +1472,32 @@ impl Display for BgpValidationWarning {
                     "Tunnel sub-TLV {sub_tlv_type} disregarded for tunnel type {tunnel_type}: {reason} (RFC 9012 §13)"
                 )
             }
+            BgpValidationWarning::FlowSpecNextHopLengthNonZero {
+                afi,
+                safi,
+                next_hop_length,
+            } => write!(
+                f,
+                "MP_REACH_NLRI next hop length {next_hop_length} is not 0 for Flow-Spec AFI {afi:?}/SAFI {safi:?} (RFC 8955 §4)"
+            ),
+            BgpValidationWarning::MalformedFlowSpecNlri {
+                afi,
+                safi,
+                nlri_type,
+                reason,
+            } => write!(
+                f,
+                "Malformed Flow-Spec NLRI ({nlri_type}) for AFI {afi:?}/SAFI {safi:?}: {reason}"
+            ),
+            BgpValidationWarning::FlowSpecNonRecommendedValueLength {
+                afi,
+                safi,
+                component_type,
+                value_length,
+            } => write!(
+                f,
+                "Flow-Spec component type {component_type} uses a {value_length}-octet value length that the RFC does not recommend (AFI {afi:?}/SAFI {safi:?})"
+            ),
         }
     }
 }
