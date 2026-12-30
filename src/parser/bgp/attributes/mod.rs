@@ -86,7 +86,7 @@ use crate::parser::bgp::attributes::attr_37_sfp::{encode_sfp, parse_sfp};
 use crate::parser::bgp::attributes::attr_38_bfd_discriminator::{
     encode_bfd_discriminator, parse_bfd_discriminator,
 };
-use crate::parser::bgp::attributes::attr_39_nhc::{encode_nhc, parse_nhc};
+use crate::parser::bgp::attributes::attr_39_nhc::{encode_nhc, has_no_global_ipv6, parse_nhc};
 use crate::parser::bgp::attributes::attr_40_bgp_prefix_sid::{
     encode_bgp_prefix_sid, parse_bgp_prefix_sid_with_warnings, validate_bgp_prefix_sid_route,
     PrefixSidRouteContext,
@@ -650,6 +650,118 @@ fn domain_path_family_warning(families: DomainPathFamilies) -> Option<BgpValidat
     })
 }
 
+/// The global part of a route's next hop, comparable with the NHC header.
+struct RouteNextHopGlobal {
+    afi: u16,
+    address: Vec<u8>,
+}
+
+/// The AFI and global address bytes of an MP_REACH_NLRI next hop (RFC 10093 §2.3
+/// compares against the global part; a link-local half is disregarded).
+fn mp_next_hop_global(next_hop: &NextHopAddress) -> RouteNextHopGlobal {
+    let (afi, address) = match next_hop {
+        NextHopAddress::Ipv4(address) => (1u16, address.octets().to_vec()),
+        NextHopAddress::Ipv6(address) => (2, address.octets().to_vec()),
+        NextHopAddress::Ipv6LinkLocal(global, _) => (2, global.octets().to_vec()),
+        NextHopAddress::VpnIpv6(_, address) => (2, address.octets().to_vec()),
+        NextHopAddress::VpnIpv6LinkLocal(_, global, _, _) => (2, global.octets().to_vec()),
+    };
+    RouteNextHopGlobal { afi, address }
+}
+
+/// The global address bytes of an NHC header next hop for the IP families.
+fn nhc_next_hop_global(nhc: &NhcAttribute) -> Option<(u16, &[u8])> {
+    match (nhc.afi, nhc.next_hop.len()) {
+        (1, 4) => nhc.next_hop.get(..4).map(|bytes| (1, bytes)),
+        (2, 16) | (2, 32) => nhc.next_hop.get(..16).map(|bytes| (2, bytes)),
+        _ => None,
+    }
+}
+
+/// RFC 10093 §2.2 and §2.3 findings that need the rest of the attribute section: the carried
+/// NLRI family (a next-hop-less family such as Flow-Spec must not carry an NHC) and the route's
+/// next hop (the NHC header next hop must match it).
+fn nhc_attribute_warnings(
+    attributes: &[Attribute],
+    declared: Option<(u16, u8)>,
+) -> Vec<BgpValidationWarning> {
+    let mut warnings = Vec::new();
+    let mp_reach = attributes
+        .iter()
+        .find_map(|attribute| match &attribute.value {
+            AttributeValue::MpReachNlri(nlri) => Some(nlri),
+            _ => None,
+        });
+    let announced = mp_reach
+        .map(|nlri| (nlri.afi as u16, nlri.safi as u8))
+        .or_else(|| {
+            attributes
+                .iter()
+                .find_map(|attribute| match &attribute.value {
+                    AttributeValue::Raw(raw) | AttributeValue::Unknown(raw)
+                        if raw.code == u8::from(AttrType::MP_REACHABLE_NLRI) =>
+                    {
+                        mp_reach_family(&raw.bytes)
+                    }
+                    _ => None,
+                })
+        });
+    let family = announced.or(declared);
+    let route_next_hop = mp_reach
+        .and_then(|nlri| nlri.next_hop.as_ref().map(mp_next_hop_global))
+        .or_else(|| {
+            attributes
+                .iter()
+                .find_map(|attribute| match &attribute.value {
+                    AttributeValue::NextHop(IpAddr::V4(address)) => Some(RouteNextHopGlobal {
+                        afi: 1,
+                        address: address.octets().to_vec(),
+                    }),
+                    AttributeValue::NextHop(IpAddr::V6(address)) => Some(RouteNextHopGlobal {
+                        afi: 2,
+                        address: address.octets().to_vec(),
+                    }),
+                    _ => None,
+                })
+        });
+
+    for attribute in attributes {
+        let AttributeValue::Nhc(nhc) = &attribute.value else {
+            continue;
+        };
+        // RFC 10093 §2.2: certain NLRI formats carry no next hop at all, such as
+        // Flow-Spec; the NHC MUST NOT be sent with them.
+        if let Some((afi, safi)) = family {
+            if matches!(safi, 133 | 134) {
+                warnings.push(BgpValidationWarning::NhcNextHopLessNlri { afi, safi });
+            }
+        }
+        // A link-local-only NHC next hop is judged during decoding (§2.2.1,
+        // §3.3.1); when a BGPID is present, matching needs the peer's OPEN
+        // identity, which the offline parser does not see.
+        if nhc.afi == 2 && has_no_global_ipv6(&nhc.next_hop) {
+            continue;
+        }
+        if nhc.afi != 1 && nhc.afi != 2 {
+            continue;
+        }
+        let Some(route_next_hop) = &route_next_hop else {
+            continue;
+        };
+        // RFC 10093 §2.3: compare the header next hop to the route's next hop.
+        let matched = nhc_next_hop_global(nhc).is_some_and(|(afi, global)| {
+            afi == route_next_hop.afi && global == route_next_hop.address.as_slice()
+        });
+        if !matched {
+            warnings.push(BgpValidationWarning::NhcNextHopMismatch {
+                update_next_hop: route_next_hop.address.clone(),
+                nhc_next_hop: nhc.next_hop.clone(),
+            });
+        }
+    }
+    warnings
+}
+
 /// Attribute types a route-only consumer needs: the effective AS path and the MP-REACH /
 /// MP-UNREACH prefixes. Everything else is skipped by the shared attribute walker without
 /// decoding its value.
@@ -738,6 +850,13 @@ pub fn parse_attributes(
                 validate_bgp_prefix_sid_route(prefix_sid, &context, &mut validation_warnings);
             }
         }
+    }
+    if inner
+        .iter()
+        .any(|attribute| matches!(attribute.value, AttributeValue::Nhc(_)))
+    {
+        let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
+        validation_warnings.extend(nhc_attribute_warnings(&inner, declared));
     }
 
     Ok(Attributes {
@@ -1006,7 +1125,14 @@ where
                     Ok(AttributeValue::Development(value))
                 }
                 AttrType::ONLY_TO_CUSTOMER => parse_only_to_customer(attr_data),
-                AttrType::AIGP => parse_aigp(attr_data),
+                AttrType::AIGP => {
+                    let mut aigp_warnings = Vec::new();
+                    let parsed = parse_aigp(attr_data, &mut aigp_warnings);
+                    for warning in aigp_warnings {
+                        validation.add_warning(warning);
+                    }
+                    parsed
+                }
                 AttrType::TUNNEL_ENCAPSULATION => {
                     let mut tunnel_warnings = Vec::new();
                     let parsed = parse_tunnel_encapsulation_attribute_with_context(
@@ -1023,7 +1149,14 @@ where
                 AttrType::TRAFFIC_ENGINEERING => parse_traffic_engineering(attr_data),
                 AttrType::BGP_LS_ATTRIBUTE => parse_link_state_attribute(attr_data),
                 AttrType::BGP_DOMAIN_PATH => parse_domain_path(attr_data),
-                AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC => parse_nhc(attr_data),
+                AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC => {
+                    let mut nhc_warnings = Vec::new();
+                    let parsed = parse_nhc(attr_data, &mut nhc_warnings);
+                    for warning in nhc_warnings {
+                        validation.add_warning(warning);
+                    }
+                    parsed
+                }
                 AttrType::SFP_ATTRIBUTE => parse_sfp(attr_data),
                 AttrType::BFD_DISCRIMINATOR => parse_bfd_discriminator(attr_data),
                 AttrType::BGP_PREFIX_SID => {
@@ -1035,7 +1168,14 @@ where
                     }
                     parsed
                 }
-                AttrType::BIER => parse_bier(attr_data),
+                AttrType::BIER => {
+                    let mut bier_warnings = Vec::new();
+                    let parsed = parse_bier(attr_data, &mut bier_warnings);
+                    for warning in bier_warnings {
+                        validation.add_warning(warning);
+                    }
+                    parsed
+                }
                 _ => Err(ParserError::Unsupported(format!(
                     "unsupported attribute type: {attr_type:?}"
                 ))),

@@ -1,4 +1,4 @@
-use crate::error::{check_max, EncodingError};
+use crate::error::{check_max, BgpValidationWarning, EncodingError};
 use crate::models::*;
 use crate::parser::ReadUtils;
 use crate::ParserError;
@@ -16,7 +16,13 @@ const BGPID_CODE: u16 = 3;
 /// BGPID characteristic length: BGP Identifier (4) plus AS Number (4). RFC 10093 §3.1.
 const BGPID_LENGTH: usize = 8;
 
-pub fn parse_nhc(mut input: Bytes) -> Result<AttributeValue, ParserError> {
+/// AFI value of IPv6 (RFC 4760 §3).
+const AFI_IPV6: u16 = 2;
+
+pub fn parse_nhc(
+    mut input: Bytes,
+    warnings: &mut Vec<BgpValidationWarning>,
+) -> Result<AttributeValue, ParserError> {
     if input.remaining() < HEADER_OCTETS {
         return Err(ParserError::TruncatedMsg(format!(
             "BGP Next Hop-Dependent Characteristics attribute value is {} octets, must be at least {HEADER_OCTETS}",
@@ -42,6 +48,9 @@ pub fn parse_nhc(mut input: Bytes) -> Result<AttributeValue, ParserError> {
     let next_hop = input.split_to(next_hop_len).to_vec();
 
     let mut characteristics = Vec::new();
+    let mut seen_bgp_id = false;
+    let mut last_code: Option<u16> = None;
+    let mut order_reported = false;
     while input.remaining() > 0 {
         if input.remaining() < TLV_HEADER_OCTETS {
             return Err(ParserError::TruncatedMsg(format!(
@@ -58,7 +67,60 @@ pub fn parse_nhc(mut input: Bytes) -> Result<AttributeValue, ParserError> {
             )));
         }
         let value = input.split_to(length);
-        characteristics.push(decode_characteristic(code, value));
+
+        // RFC 10093 §2.1: Characteristic TLVs are sent in increasing
+        // Characteristic Code order; receivers must accept any order.
+        if let Some(previous) = last_code {
+            if code < previous && !order_reported {
+                order_reported = true;
+                warnings.push(BgpValidationWarning::NhcCharacteristicsOutOfOrder);
+            }
+        }
+        last_code = Some(code);
+
+        if code == BGPID_CODE {
+            match decode_bgp_id(&value) {
+                Some((bgp_identifier, asn)) => {
+                    // RFC 10093 §3.4: instances beyond the first are
+                    // disregarded and MUST NOT be propagated further.
+                    if seen_bgp_id {
+                        warnings.push(BgpValidationWarning::NhcDuplicateBgpId);
+                    } else {
+                        seen_bgp_id = true;
+                        characteristics.push(NhcCharacteristic::BgpId {
+                            bgp_identifier,
+                            asn,
+                        });
+                    }
+                }
+                None => {
+                    // RFC 10093 §2.4 / §3.4: a malformed characteristic TLV is
+                    // ignored and removed; other TLVs are processed as usual.
+                    warnings.push(BgpValidationWarning::NhcMalformedCharacteristic {
+                        code,
+                        reason: malformed_bgp_id_reason(&value),
+                    });
+                }
+            }
+            continue;
+        }
+
+        // RFC 10093 §2.1: a sender MUST NOT include more than one instance of
+        // a characteristic with the same code, length and value.
+        let duplicate = characteristics.iter().any(|existing| match existing {
+            NhcCharacteristic::Unknown {
+                code: existing_code,
+                value: existing_value,
+            } => *existing_code == code && existing_value.as_slice() == value.as_ref(),
+            NhcCharacteristic::BgpId { .. } => false,
+        });
+        if duplicate {
+            warnings.push(BgpValidationWarning::NhcDuplicateCharacteristic { code });
+        }
+        characteristics.push(NhcCharacteristic::Unknown {
+            code,
+            value: value.to_vec(),
+        });
     }
 
     // RFC 10093 §2.4 allows treating an NHC with no characteristic TLVs as
@@ -70,6 +132,12 @@ pub fn parse_nhc(mut input: Bytes) -> Result<AttributeValue, ParserError> {
         ));
     }
 
+    // RFC 10093 §2.2.1 / §3.3.1: a next hop with no global part requires a
+    // BGPID TLV; without one the next-hop match must be considered failed.
+    if afi == AFI_IPV6 && has_no_global_ipv6(&next_hop) && !seen_bgp_id {
+        warnings.push(BgpValidationWarning::NhcLinkLocalNextHopWithoutBgpId);
+    }
+
     Ok(AttributeValue::Nhc(NhcAttribute {
         afi,
         safi,
@@ -78,25 +146,47 @@ pub fn parse_nhc(mut input: Bytes) -> Result<AttributeValue, ParserError> {
     }))
 }
 
-/// Decode one Characteristic TLV value; anything outside RFC 10093's BGPID
-/// shape stays opaque. A malformed BGPID TLV is disregarded (§3.4), not an error.
-fn decode_characteristic(code: u16, raw: Bytes) -> NhcCharacteristic {
-    if code == BGPID_CODE && raw.len() == BGPID_LENGTH {
-        let mut id = [0u8; 4];
-        let mut asn = [0u8; 4];
-        id.copy_from_slice(&raw[..4]);
-        asn.copy_from_slice(&raw[4..]);
-        let bgp_identifier = BgpIdentifier::from(id);
-        if !bgp_identifier.is_unspecified() {
-            return NhcCharacteristic::BgpId {
-                bgp_identifier,
-                asn: Asn::new_32bit(u32::from_be_bytes(asn)),
-            };
-        }
+/// Decode a well-formed BGPID characteristic; `None` when malformed
+/// (length other than 8, or a zero BGP Identifier). RFC 10093 §3.4.
+fn decode_bgp_id(raw: &[u8]) -> Option<(BgpIdentifier, Asn)> {
+    if raw.len() != BGPID_LENGTH {
+        return None;
     }
-    NhcCharacteristic::Unknown {
-        code,
-        value: raw.to_vec(),
+    let (id_bytes, asn_bytes) = raw.split_at(4);
+    let mut id = [0u8; 4];
+    let mut asn = [0u8; 4];
+    id.copy_from_slice(id_bytes);
+    asn.copy_from_slice(asn_bytes);
+    let bgp_identifier = BgpIdentifier::from(id);
+    if bgp_identifier.is_unspecified() {
+        return None;
+    }
+    Some((bgp_identifier, Asn::new_32bit(u32::from_be_bytes(asn))))
+}
+
+fn malformed_bgp_id_reason(raw: &[u8]) -> String {
+    if raw.len() != BGPID_LENGTH {
+        format!(
+            "BGPID characteristic length is {}, expected {BGPID_LENGTH}",
+            raw.len()
+        )
+    } else {
+        "BGP Identifier is zero".to_string()
+    }
+}
+
+/// Whether `bytes` is an IPv6 link-local address (fe80::/10).
+fn is_ipv6_link_local(bytes: &[u8]) -> bool {
+    bytes.len() == 16 && bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80
+}
+
+/// Whether an IPv6 next hop carries no global address: a single link-local
+/// address, or a zero global address followed by a link-local one.
+pub(crate) fn has_no_global_ipv6(next_hop: &[u8]) -> bool {
+    match next_hop.len() {
+        16 => is_ipv6_link_local(next_hop),
+        32 => next_hop[..16].iter().all(|byte| *byte == 0) && is_ipv6_link_local(&next_hop[16..]),
+        _ => false,
     }
 }
 
@@ -182,7 +272,8 @@ mod tests {
     #[test]
     fn test_parse_nhc_ipv4_bgpid_round_trip() {
         let input = Bytes::from_static(&NHC_IPV4_BGPID);
-        match parse_nhc(input.clone()).unwrap() {
+        let mut warnings = Vec::new();
+        match parse_nhc(input.clone(), &mut warnings).unwrap() {
             AttributeValue::Nhc(attr) => {
                 assert_eq!(attr.afi, 1);
                 assert_eq!(attr.safi, 1);
@@ -204,6 +295,7 @@ mod tests {
             }
             value => panic!("expected NHC, got {value:?}"),
         }
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
@@ -219,7 +311,8 @@ mod tests {
         ]);
         let input = Bytes::from(wire);
 
-        match parse_nhc(input.clone()).unwrap() {
+        let mut warnings = Vec::new();
+        match parse_nhc(input.clone(), &mut warnings).unwrap() {
             AttributeValue::Nhc(attr) => {
                 assert_eq!(attr.afi, 2);
                 assert_eq!(attr.safi, 1);
@@ -245,6 +338,12 @@ mod tests {
             }
             value => panic!("expected NHC, got {value:?}"),
         }
+        // Code 5 before code 3 violates the §2.1 ascending order, but the
+        // receiver accepts and preserves the wire order.
+        assert_eq!(
+            warnings,
+            vec![BgpValidationWarning::NhcCharacteristicsOutOfOrder]
+        );
     }
 
     #[test]
@@ -256,7 +355,8 @@ mod tests {
         wire.extend_from_slice(&[0x00, 0x64, 0x00, 0x02, 0x01, 0x02]);
         let input = Bytes::from(wire);
 
-        match parse_nhc(input.clone()).unwrap() {
+        let mut warnings = Vec::new();
+        match parse_nhc(input.clone(), &mut warnings).unwrap() {
             AttributeValue::Nhc(attr) => {
                 assert_eq!(attr.characteristics.len(), 3);
                 assert_eq!(
@@ -280,10 +380,17 @@ mod tests {
             }
             value => panic!("expected NHC, got {value:?}"),
         }
+        assert_eq!(
+            warnings,
+            vec![
+                BgpValidationWarning::NhcCharacteristicsOutOfOrder,
+                BgpValidationWarning::NhcDuplicateCharacteristic { code: 100 },
+            ]
+        );
     }
 
     #[test]
-    fn test_parse_nhc_malformed_bgpid_stays_unknown() {
+    fn test_parse_nhc_malformed_bgpid_removed() {
         let mut wire = vec![0x00, 0x01, 0x01, 0x04, 0xc0, 0x00, 0x02, 0x01];
         // BGPID TLV with length 7 instead of 8.
         wire.extend_from_slice(&[0x00, 0x03, 0x00, 0x07, 0xc0, 0x00, 0x02, 0x09, 0, 0, 0]);
@@ -293,56 +400,90 @@ mod tests {
         wire.extend_from_slice(&[
             0x00, 0x03, 0x00, 0x08, 0xc0, 0x00, 0x02, 0x09, 0, 0, 0xfd, 0xe8,
         ]);
-        let input = Bytes::from(wire);
 
-        match parse_nhc(input.clone()).unwrap() {
+        let mut warnings = Vec::new();
+        match parse_nhc(Bytes::from(wire), &mut warnings).unwrap() {
             AttributeValue::Nhc(attr) => {
-                assert_eq!(attr.characteristics.len(), 3);
-                assert!(matches!(
-                    attr.characteristics[0],
-                    NhcCharacteristic::Unknown { code: 3, .. }
-                ));
-                assert!(matches!(
-                    attr.characteristics[1],
-                    NhcCharacteristic::Unknown { code: 3, .. }
-                ));
+                assert_eq!(attr.characteristics.len(), 1);
                 assert_eq!(
                     attr.bgp_id(),
                     Some((BgpIdentifier::from([192, 0, 2, 9]), Asn::new_32bit(65000)))
                 );
-                let mut buf = BytesMut::new();
-                encode_nhc(&attr, &mut buf).unwrap();
-                assert_eq!(buf.freeze(), input);
             }
             value => panic!("expected NHC, got {value:?}"),
         }
+        assert!(matches!(
+            warnings.as_slice(),
+            [
+                BgpValidationWarning::NhcMalformedCharacteristic { code: 3, .. },
+                BgpValidationWarning::NhcMalformedCharacteristic { code: 3, .. },
+            ]
+        ));
     }
 
     #[test]
     fn test_nhc_bgp_id_returns_first_instance() {
-        // RFC 10093 §3.4: instances beyond the first valid BGPID are disregarded.
+        // RFC 10093 §3.4: instances beyond the first valid BGPID are disregarded
+        // and are not propagated further.
         let mut wire = vec![0x00, 0x01, 0x01, 0x04, 0xc0, 0x00, 0x02, 0x01];
         wire.extend_from_slice(&[
             0x00, 0x03, 0x00, 0x08, 0xc0, 0x00, 0x02, 0x09, 0x00, 0x00, 0xfd, 0xe8,
         ]);
+        let first_only = wire.clone();
         wire.extend_from_slice(&[
             0x00, 0x03, 0x00, 0x08, 0xc0, 0x00, 0x02, 0x0a, 0x00, 0x00, 0xfd, 0xe9,
         ]);
-        let input = Bytes::from(wire);
 
-        match parse_nhc(input.clone()).unwrap() {
+        let mut warnings = Vec::new();
+        match parse_nhc(Bytes::from(wire), &mut warnings).unwrap() {
             AttributeValue::Nhc(attr) => {
-                assert_eq!(attr.characteristics.len(), 2);
+                assert_eq!(attr.characteristics.len(), 1);
                 assert_eq!(
                     attr.bgp_id(),
                     Some((BgpIdentifier::from([192, 0, 2, 9]), Asn::new_32bit(65000)))
                 );
                 let mut buf = BytesMut::new();
                 encode_nhc(&attr, &mut buf).unwrap();
-                assert_eq!(buf.freeze(), input);
+                assert_eq!(buf.freeze(), Bytes::from(first_only));
             }
             value => panic!("expected NHC, got {value:?}"),
         }
+        assert_eq!(warnings, vec![BgpValidationWarning::NhcDuplicateBgpId]);
+    }
+
+    #[test]
+    fn test_parse_nhc_link_local_only_requires_bgp_id() {
+        // AFI 2, SAFI 1, 16-byte link-local next hop fe80::1.
+        let mut header = vec![0x00, 0x02, 0x01, 0x10];
+        header.extend_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let unknown = [0x00, 0x05, 0x00, 0x01, 0xaa];
+        let bgp_id = [
+            0x00, 0x03, 0x00, 0x08, 0xc0, 0x00, 0x02, 0x09, 0, 0, 0xfd, 0xe8,
+        ];
+
+        // Without a BGPID TLV the requirement is violated.
+        let mut wire = header.clone();
+        wire.extend_from_slice(&unknown);
+        let mut warnings = Vec::new();
+        match parse_nhc(Bytes::from(wire), &mut warnings).unwrap() {
+            AttributeValue::Nhc(attr) => assert_eq!(attr.bgp_id(), None),
+            value => panic!("expected NHC, got {value:?}"),
+        }
+        assert_eq!(
+            warnings,
+            vec![BgpValidationWarning::NhcLinkLocalNextHopWithoutBgpId]
+        );
+
+        // Adding a BGPID TLV satisfies §2.2.1 (ascending Characteristic Code order).
+        let mut wire = header;
+        wire.extend_from_slice(&bgp_id);
+        wire.extend_from_slice(&unknown);
+        let mut warnings = Vec::new();
+        match parse_nhc(Bytes::from(wire), &mut warnings).unwrap() {
+            AttributeValue::Nhc(attr) => assert!(attr.bgp_id().is_some()),
+            value => panic!("expected NHC, got {value:?}"),
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
@@ -368,33 +509,38 @@ mod tests {
     fn test_parse_nhc_rejects_truncated_values() {
         // Empty value and a value shorter than the 4-octet header.
         assert!(matches!(
-            parse_nhc(Bytes::new()),
+            parse_nhc(Bytes::new(), &mut Vec::new()),
             Err(ParserError::TruncatedMsg(_))
         ));
         assert!(matches!(
-            parse_nhc(Bytes::from_static(&[0x00, 0x01, 0x01])),
+            parse_nhc(Bytes::from_static(&[0x00, 0x01, 0x01]), &mut Vec::new()),
             Err(ParserError::TruncatedMsg(_))
         ));
         // Next Hop Len 5 but only 4 octets follow the header.
         assert!(matches!(
-            parse_nhc(Bytes::from_static(&[
-                0x00, 0x01, 0x01, 0x05, 0xc0, 0x00, 0x02, 0x01
-            ])),
+            parse_nhc(
+                Bytes::from_static(&[0x00, 0x01, 0x01, 0x05, 0xc0, 0x00, 0x02, 0x01]),
+                &mut Vec::new()
+            ),
             Err(ParserError::TruncatedMsg(_))
         ));
         // Two trailing octets cannot hold a TLV header.
         assert!(matches!(
-            parse_nhc(Bytes::from_static(&[
-                0x00, 0x01, 0x01, 0x04, 0xc0, 0x00, 0x02, 0x01, 0x00, 0x03
-            ])),
+            parse_nhc(
+                Bytes::from_static(&[0x00, 0x01, 0x01, 0x04, 0xc0, 0x00, 0x02, 0x01, 0x00, 0x03]),
+                &mut Vec::new()
+            ),
             Err(ParserError::TruncatedMsg(_))
         ));
         // TLV length 8 but only 4 value octets follow its header.
         assert!(matches!(
-            parse_nhc(Bytes::from_static(&[
-                0x00, 0x01, 0x01, 0x04, 0xc0, 0x00, 0x02, 0x01, 0x00, 0x03, 0x00, 0x08, 0xc0, 0x00,
-                0x02, 0x09
-            ])),
+            parse_nhc(
+                Bytes::from_static(&[
+                    0x00, 0x01, 0x01, 0x04, 0xc0, 0x00, 0x02, 0x01, 0x00, 0x03, 0x00, 0x08, 0xc0,
+                    0x00, 0x02, 0x09
+                ]),
+                &mut Vec::new()
+            ),
             Err(ParserError::TruncatedMsg(_))
         ));
     }
@@ -403,14 +549,18 @@ mod tests {
     fn test_parse_nhc_rejects_zero_next_hop_and_zero_tlvs() {
         // A zero next hop length contradicts RFC 10093 §2.1.
         assert!(matches!(
-            parse_nhc(Bytes::from_static(&[0x00, 0x01, 0x01, 0x00])),
+            parse_nhc(
+                Bytes::from_static(&[0x00, 0x01, 0x01, 0x00]),
+                &mut Vec::new()
+            ),
             Err(ParserError::ParseError(_))
         ));
         // Header and next hop with no characteristic TLV at all.
         assert!(matches!(
-            parse_nhc(Bytes::from_static(&[
-                0x00, 0x01, 0x01, 0x04, 0xc0, 0x00, 0x02, 0x01
-            ])),
+            parse_nhc(
+                Bytes::from_static(&[0x00, 0x01, 0x01, 0x04, 0xc0, 0x00, 0x02, 0x01]),
+                &mut Vec::new()
+            ),
             Err(ParserError::ParseError(_))
         ));
     }

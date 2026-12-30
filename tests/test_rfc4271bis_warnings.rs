@@ -1495,6 +1495,88 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             "prefix_sid_ignored_sid_with_arguments",
             ValidationAction::None,
         ),
+        (
+            BgpValidationWarning::BierDuplicateSubDomain { sub_domain: 0 },
+            "bier_duplicate_sub_domain",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BierEncapSubTlvIgnored {
+                sub_domain: 0,
+                sub_tlv_type: 2,
+                reason: "label 1048575 + Max SI 1 exceeds the 20-bit range".into(),
+            },
+            "bier_encap_sub_tlv_ignored",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BierEncapSubTlvsIgnored {
+                sub_domain: None,
+                sub_tlv_type: 2,
+                reason: "label ranges overlap".into(),
+            },
+            "bier_encap_sub_tlvs_ignored",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BierTlvIgnored {
+                sub_domain: 0,
+                reason: "BitString length 1 is repeated".into(),
+            },
+            "bier_tlv_ignored",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BierDuplicateNexthopSubTlv { sub_domain: 0 },
+            "bier_duplicate_nexthop_sub_tlv",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::AigpMaxMetricValue,
+            "aigp_max_metric_value",
+            ValidationAction::AttributeDiscard,
+        ),
+        (
+            BgpValidationWarning::NhcDuplicateCharacteristic { code: 100 },
+            "nhc_duplicate_characteristic",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::NhcCharacteristicsOutOfOrder,
+            "nhc_characteristics_out_of_order",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::NhcNextHopLessNlri { afi: 1, safi: 133 },
+            "nhc_next_hop_less_nlri",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::NhcLinkLocalNextHopWithoutBgpId,
+            "nhc_link_local_next_hop_without_bgp_id",
+            ValidationAction::AttributeDiscard,
+        ),
+        (
+            BgpValidationWarning::NhcNextHopMismatch {
+                update_next_hop: vec![192, 0, 2, 2],
+                nhc_next_hop: vec![192, 0, 2, 1],
+            },
+            "nhc_next_hop_mismatch",
+            ValidationAction::AttributeDiscard,
+        ),
+        (
+            BgpValidationWarning::NhcMalformedCharacteristic {
+                code: 3,
+                reason: "BGPID characteristic length is 4, expected 8".into(),
+            },
+            "nhc_malformed_characteristic",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::NhcDuplicateBgpId,
+            "nhc_duplicate_bgp_id",
+            ValidationAction::None,
+        ),
     ];
 
     let mut seen_codes = HashSet::new();
@@ -1504,13 +1586,13 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         assert!(!warning.to_string().is_empty());
         seen_codes.insert(warning.code());
     }
-    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012/8669/9252).
-    assert_eq!(seen_codes.len(), 52);
+    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012/8669/9252/9793/7311/10093).
+    assert_eq!(seen_codes.len(), 65);
 
     // Every rule carries unique code and at least one RFC reference; the
     // warning's own code()/action() must agree with its static metadata.
     let rules = validation_rules();
-    assert_eq!(rules.len(), 52);
+    assert_eq!(rules.len(), 65);
     let mut rule_codes = HashSet::new();
     for rule in rules {
         assert!(

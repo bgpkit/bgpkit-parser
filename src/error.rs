@@ -592,6 +592,63 @@ pub enum BgpValidationWarning {
         endpoint_behavior: u16,
         argument_length: u8,
     },
+    /// Two BIER TLVs carry the same Sub-domain value (RFC 9793 §3). The entire
+    /// BIER path attribute MUST be ignored; the decoded TLVs stay available for
+    /// inspection and re-encode byte-identically.
+    BierDuplicateSubDomain { sub_domain: u8 },
+    /// A BIER Encapsulation sub-TLV is ignored because the label or BIFT-id
+    /// associated with its Maximum SI exceeds the 20-bit range (RFC 9793 §3.1,
+    /// §3.2).
+    BierEncapSubTlvIgnored {
+        sub_domain: u8,
+        sub_tlv_type: u8,
+        reason: String,
+    },
+    /// All BIER Encapsulation sub-TLVs of one type are ignored: a repeated
+    /// BitString length inside one BIER TLV (`sub_domain` is `Some`), or an
+    /// overlap among the ranges advertised by the same BFR (`sub_domain` is
+    /// `None`) (RFC 9793 §3.1, §3.2).
+    BierEncapSubTlvsIgnored {
+        sub_domain: Option<u8>,
+        sub_tlv_type: u8,
+        reason: String,
+    },
+    /// A whole BIER TLV is ignored because the same BitString length is
+    /// repeated across its non-MPLS Encapsulation sub-TLVs (RFC 9793 §3.2).
+    BierTlvIgnored { sub_domain: u8, reason: String },
+    /// More than one BIER Nexthop sub-TLV (type 4) appears in the same BIER TLV
+    /// or Encapsulation sub-TLV (RFC 9793 §3.3).
+    BierDuplicateNexthopSubTlv { sub_domain: u8 },
+    /// The first AIGP TLV carries the maximum accumulated metric value
+    /// 0xffffffffffffffff, which RFC 7311 §3.2 says SHOULD be considered
+    /// malformed and discarded. The decoded attribute is retained losslessly.
+    AigpMaxMetricValue,
+    /// An NHC carries more than one identical Characteristic TLV (same code,
+    /// length and value) (RFC 10093 §2.1). Sender-side finding; receivers must
+    /// accept repeated instances.
+    NhcDuplicateCharacteristic { code: u16 },
+    /// NHC Characteristic TLVs are not in increasing Characteristic Code order
+    /// (RFC 10093 §2.1). Sender-side finding; receivers must accept any order.
+    NhcCharacteristicsOutOfOrder,
+    /// An NHC accompanies an NLRI format that carries no next hop, such as
+    /// Flow-Spec (RFC 10093 §2.2). Sender-side finding.
+    NhcNextHopLessNlri { afi: u16, safi: u8 },
+    /// An IPv6 NHC header next hop is link-local only and the NHC carries no
+    /// valid BGPID TLV (RFC 10093 §2.2.1, §3.3.1). The next-hop match MUST be
+    /// considered to have failed, so the NHC is discarded.
+    NhcLinkLocalNextHopWithoutBgpId,
+    /// The next hop in the NHC header does not match the next hop of the route
+    /// (RFC 10093 §2.3). The NHC MUST be discarded without further processing.
+    NhcNextHopMismatch {
+        update_next_hop: Vec<u8>,
+        nhc_next_hop: Vec<u8>,
+    },
+    /// A malformed NHC Characteristic TLV was ignored and removed (RFC 10093
+    /// §2.4, §3.4). Other characteristics are processed as usual.
+    NhcMalformedCharacteristic { code: u16, reason: String },
+    /// More than one BGPID characteristic was present; instances beyond the
+    /// first are disregarded and are not propagated further (RFC 10093 §3.4).
+    NhcDuplicateBgpId,
 }
 
 /// Requirement level of an RFC clause behind a validation rule.
@@ -718,13 +775,26 @@ enum RuleId {
     PrefixSidMalformedSrv6ServiceTlv,
     PrefixSidInvalidSidStructure,
     PrefixSidIgnoredSidWithArguments,
+    BierDuplicateSubDomain,
+    BierEncapSubTlvIgnored,
+    BierEncapSubTlvsIgnored,
+    BierTlvIgnored,
+    BierDuplicateNexthopSubTlv,
+    AigpMaxMetricValue,
+    NhcDuplicateCharacteristic,
+    NhcCharacteristicsOutOfOrder,
+    NhcNextHopLessNlri,
+    NhcLinkLocalNextHopWithoutBgpId,
+    NhcNextHopMismatch,
+    NhcMalformedCharacteristic,
+    NhcDuplicateBgpId,
 }
 
 use RequirementLevel::{Must, MustNot, Should, ShouldNot};
 use RuleSide::{Both, Receiver, Sender};
 use ValidationAction::{AfiSafiDisable, AttributeDiscard, SessionReset, TreatAsWithdraw};
 
-static VALIDATION_RULES: [ValidationRule; 52] = [
+static VALIDATION_RULES: [ValidationRule; 65] = [
     ValidationRule {
         code: "attribute_flags_error",
         rfc_refs: &[
@@ -1129,6 +1199,85 @@ static VALIDATION_RULES: [ValidationRule; 52] = [
         rfc_refs: &[rfc_ref("RFC 9252", "3.2.1", Must, Receiver)],
         action: RuleAction::Fixed(ValidationAction::None),
     },
+    ValidationRule {
+        code: "bier_duplicate_sub_domain",
+        rfc_refs: &[rfc_ref("RFC 9793", "3", Must, Receiver)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bier_encap_sub_tlv_ignored",
+        rfc_refs: &[
+            rfc_ref("RFC 9793", "3.1", Must, Receiver),
+            rfc_ref("RFC 9793", "3.2", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bier_encap_sub_tlvs_ignored",
+        rfc_refs: &[
+            rfc_ref("RFC 9793", "3.1", Must, Receiver),
+            rfc_ref("RFC 9793", "3.1", MustNot, Receiver),
+            rfc_ref("RFC 9793", "3.2", Must, Receiver),
+            rfc_ref("RFC 9793", "3.2", MustNot, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bier_tlv_ignored",
+        rfc_refs: &[rfc_ref("RFC 9793", "3.2", Must, Receiver)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bier_duplicate_nexthop_sub_tlv",
+        rfc_refs: &[rfc_ref("RFC 9793", "3.3", MustNot, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "aigp_max_metric_value",
+        rfc_refs: &[rfc_ref("RFC 7311", "3.2", Should, Receiver)],
+        action: RuleAction::Fixed(AttributeDiscard),
+    },
+    ValidationRule {
+        code: "nhc_duplicate_characteristic",
+        rfc_refs: &[rfc_ref("RFC 10093", "2.1", MustNot, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "nhc_characteristics_out_of_order",
+        rfc_refs: &[rfc_ref("RFC 10093", "2.1", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "nhc_next_hop_less_nlri",
+        rfc_refs: &[rfc_ref("RFC 10093", "2.2", MustNot, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "nhc_link_local_next_hop_without_bgp_id",
+        rfc_refs: &[
+            rfc_ref("RFC 10093", "2.2.1", Must, Sender),
+            rfc_ref("RFC 10093", "3.3.1", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(AttributeDiscard),
+    },
+    ValidationRule {
+        code: "nhc_next_hop_mismatch",
+        rfc_refs: &[rfc_ref("RFC 10093", "2.3", Must, Receiver)],
+        action: RuleAction::Fixed(AttributeDiscard),
+    },
+    ValidationRule {
+        code: "nhc_malformed_characteristic",
+        rfc_refs: &[
+            rfc_ref("RFC 10093", "2.4", Should, Receiver),
+            rfc_ref("RFC 10093", "3.4", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "nhc_duplicate_bgp_id",
+        rfc_refs: &[rfc_ref("RFC 10093", "3.4", Must, Receiver)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
 ];
 
 /// All validation rules with their RFC references, in enum declaration order.
@@ -1259,6 +1408,23 @@ impl BgpValidationWarning {
             BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv { .. } => {
                 ValidationAction::TreatAsWithdraw
             }
+            BgpValidationWarning::BierDuplicateSubDomain { .. }
+            | BgpValidationWarning::BierEncapSubTlvIgnored { .. }
+            | BgpValidationWarning::BierEncapSubTlvsIgnored { .. }
+            | BgpValidationWarning::BierTlvIgnored { .. }
+            | BgpValidationWarning::BierDuplicateNexthopSubTlv { .. }
+            | BgpValidationWarning::NhcDuplicateCharacteristic { .. }
+            | BgpValidationWarning::NhcCharacteristicsOutOfOrder
+            | BgpValidationWarning::NhcNextHopLessNlri { .. }
+            | BgpValidationWarning::NhcMalformedCharacteristic { .. }
+            | BgpValidationWarning::NhcDuplicateBgpId => ValidationAction::None,
+            // RFC 7311 §3.2: an AIGP attribute whose first AIGP TLV is max
+            // metric SHOULD be considered malformed and discarded.
+            BgpValidationWarning::AigpMaxMetricValue => ValidationAction::AttributeDiscard,
+            // RFC 10093 §2.3 / §3.3.1: a next hop that does not match, or a
+            // link-local-only next hop without a BGPID, discards the NHC.
+            BgpValidationWarning::NhcLinkLocalNextHopWithoutBgpId
+            | BgpValidationWarning::NhcNextHopMismatch { .. } => ValidationAction::AttributeDiscard,
             // RFC 7606 §7.11: a malformed MP_REACH_NLRI next hop whose length
             // still decodes (an encoding the family does not allow) requires
             // session reset or AFI/SAFI disable; classify as the weaker
@@ -1376,6 +1542,29 @@ impl BgpValidationWarning {
             BgpValidationWarning::PrefixSidIgnoredSidWithArguments { .. } => {
                 RuleId::PrefixSidIgnoredSidWithArguments
             }
+            BgpValidationWarning::BierDuplicateSubDomain { .. } => RuleId::BierDuplicateSubDomain,
+            BgpValidationWarning::BierEncapSubTlvIgnored { .. } => RuleId::BierEncapSubTlvIgnored,
+            BgpValidationWarning::BierEncapSubTlvsIgnored { .. } => RuleId::BierEncapSubTlvsIgnored,
+            BgpValidationWarning::BierTlvIgnored { .. } => RuleId::BierTlvIgnored,
+            BgpValidationWarning::BierDuplicateNexthopSubTlv { .. } => {
+                RuleId::BierDuplicateNexthopSubTlv
+            }
+            BgpValidationWarning::AigpMaxMetricValue => RuleId::AigpMaxMetricValue,
+            BgpValidationWarning::NhcDuplicateCharacteristic { .. } => {
+                RuleId::NhcDuplicateCharacteristic
+            }
+            BgpValidationWarning::NhcCharacteristicsOutOfOrder => {
+                RuleId::NhcCharacteristicsOutOfOrder
+            }
+            BgpValidationWarning::NhcNextHopLessNlri { .. } => RuleId::NhcNextHopLessNlri,
+            BgpValidationWarning::NhcLinkLocalNextHopWithoutBgpId => {
+                RuleId::NhcLinkLocalNextHopWithoutBgpId
+            }
+            BgpValidationWarning::NhcNextHopMismatch { .. } => RuleId::NhcNextHopMismatch,
+            BgpValidationWarning::NhcMalformedCharacteristic { .. } => {
+                RuleId::NhcMalformedCharacteristic
+            }
+            BgpValidationWarning::NhcDuplicateBgpId => RuleId::NhcDuplicateBgpId,
         };
         &VALIDATION_RULES[id as usize]
     }
@@ -1676,6 +1865,78 @@ impl Display for BgpValidationWarning {
                     "SRv6 SID ignored: unknown Endpoint Behavior 0x{endpoint_behavior:04x} with non-zero Argument Length {argument_length} (RFC 9252 §3.2.1)"
                 )
             }
+            BgpValidationWarning::BierDuplicateSubDomain { sub_domain } => write!(
+                f,
+                "Duplicate BIER TLV for sub-domain {sub_domain}; the entire BIER attribute is ignored (RFC 9793 §3)"
+            ),
+            BgpValidationWarning::BierEncapSubTlvIgnored {
+                sub_domain,
+                sub_tlv_type,
+                reason,
+            } => write!(
+                f,
+                "BIER Encapsulation sub-TLV type {sub_tlv_type} for sub-domain {sub_domain} ignored: {reason} (RFC 9793 §3.1, §3.2)"
+            ),
+            BgpValidationWarning::BierEncapSubTlvsIgnored {
+                sub_domain,
+                sub_tlv_type,
+                reason,
+            } => match sub_domain {
+                Some(sub_domain) => write!(
+                    f,
+                    "All BIER Encapsulation sub-TLVs of type {sub_tlv_type} in the BIER TLV for sub-domain {sub_domain} ignored: {reason} (RFC 9793 §3.1, §3.2)"
+                ),
+                None => write!(
+                    f,
+                    "All BIER Encapsulation sub-TLVs of type {sub_tlv_type} advertised by the BFR ignored: {reason} (RFC 9793 §3.1, §3.2)"
+                ),
+            },
+            BgpValidationWarning::BierTlvIgnored {
+                sub_domain,
+                reason,
+            } => write!(
+                f,
+                "BIER TLV for sub-domain {sub_domain} ignored: {reason} (RFC 9793 §3.2)"
+            ),
+            BgpValidationWarning::BierDuplicateNexthopSubTlv { sub_domain } => write!(
+                f,
+                "Duplicate BIER Nexthop sub-TLV in sub-domain {sub_domain} (RFC 9793 §3.3)"
+            ),
+            BgpValidationWarning::AigpMaxMetricValue => write!(
+                f,
+                "AIGP TLV carries the maximum accumulated metric value 0xffffffffffffffff (RFC 7311 §3.2)"
+            ),
+            BgpValidationWarning::NhcDuplicateCharacteristic { code } => write!(
+                f,
+                "Duplicate identical NHC characteristic TLV with code {code} (RFC 10093 §2.1)"
+            ),
+            BgpValidationWarning::NhcCharacteristicsOutOfOrder => write!(
+                f,
+                "NHC characteristic TLVs are not in increasing Characteristic Code order (RFC 10093 §2.1)"
+            ),
+            BgpValidationWarning::NhcNextHopLessNlri { afi, safi } => write!(
+                f,
+                "NHC accompanies an NLRI format with no next hop (AFI {afi}, SAFI {safi}) (RFC 10093 §2.2)"
+            ),
+            BgpValidationWarning::NhcLinkLocalNextHopWithoutBgpId => write!(
+                f,
+                "NHC next hop is link-local only and no BGPID characteristic is present (RFC 10093 §2.2.1, §3.3.1)"
+            ),
+            BgpValidationWarning::NhcNextHopMismatch {
+                update_next_hop,
+                nhc_next_hop,
+            } => write!(
+                f,
+                "NHC next hop {nhc_next_hop:02x?} does not match the UPDATE next hop {update_next_hop:02x?} (RFC 10093 §2.3)"
+            ),
+            BgpValidationWarning::NhcMalformedCharacteristic { code, reason } => write!(
+                f,
+                "Malformed NHC characteristic TLV with code {code} ignored and removed: {reason} (RFC 10093 §2.4, §3.4)"
+            ),
+            BgpValidationWarning::NhcDuplicateBgpId => write!(
+                f,
+                "More than one NHC BGPID characteristic; instances beyond the first disregarded (RFC 10093 §3.4)"
+            ),
         }
     }
 }

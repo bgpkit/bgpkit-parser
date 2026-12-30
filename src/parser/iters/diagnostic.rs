@@ -412,6 +412,25 @@ fn locate_warning_span(
         | W::PrefixSidIgnoredSidWithArguments { .. } => {
             current_attr_span(40).or_else(|| section_span("bgp.update.path_attributes"))
         }
+        W::BierDuplicateSubDomain { .. }
+        | W::BierEncapSubTlvIgnored { .. }
+        | W::BierEncapSubTlvsIgnored { .. }
+        | W::BierTlvIgnored { .. }
+        | W::BierDuplicateNexthopSubTlv { .. } => {
+            current_attr_span(41).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::AigpMaxMetricValue => {
+            current_attr_span(26).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::NhcDuplicateCharacteristic { .. }
+        | W::NhcCharacteristicsOutOfOrder
+        | W::NhcNextHopLessNlri { .. }
+        | W::NhcLinkLocalNextHopWithoutBgpId
+        | W::NhcNextHopMismatch { .. }
+        | W::NhcMalformedCharacteristic { .. }
+        | W::NhcDuplicateBgpId => {
+            current_attr_span(39).or_else(|| section_span("bgp.update.path_attributes"))
+        }
     }
 }
 

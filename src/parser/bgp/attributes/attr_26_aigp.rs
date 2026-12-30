@@ -1,10 +1,18 @@
+use crate::error::BgpValidationWarning;
 use crate::models::*;
 use crate::parser::ReadUtils;
 use crate::ParserError;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+/// AIGP TLV length in octets, including the Type and Length fields
+/// (RFC 7311 §3).
+const AIGP_TLV_LENGTH: u16 = 11;
+
 /// Parse AIGP attribute TLVs (RFC 7311).
-pub fn parse_aigp(mut input: Bytes) -> Result<AttributeValue, ParserError> {
+pub fn parse_aigp(
+    mut input: Bytes,
+    warnings: &mut Vec<BgpValidationWarning>,
+) -> Result<AttributeValue, ParserError> {
     let mut tlvs = Vec::new();
 
     while input.remaining() > 0 {
@@ -19,6 +27,14 @@ pub fn parse_aigp(mut input: Bytes) -> Result<AttributeValue, ParserError> {
         if length < 3 {
             return Err(ParserError::ParseError(format!(
                 "invalid AIGP TLV length {length} for type {tlv_type}"
+            )));
+        }
+        // RFC 7311 §3: the AIGP TLV (type 1) has a fixed length of 11 octets
+        // (a 3-octet header plus the 8-octet accumulated metric). Any other
+        // length makes the AIGP attribute malformed (§3.2, attribute discard).
+        if tlv_type == 1 && length != AIGP_TLV_LENGTH {
+            return Err(ParserError::ParseError(format!(
+                "invalid AIGP TLV length {length} for type 1: must be {AIGP_TLV_LENGTH}"
             )));
         }
 
@@ -36,6 +52,17 @@ pub fn parse_aigp(mut input: Bytes) -> Result<AttributeValue, ParserError> {
             length,
             value,
         });
+    }
+
+    // RFC 7311 §3.2: an AIGP attribute whose first AIGP TLV carries the
+    // maximum value 0xffffffffffffffff SHOULD be considered malformed and
+    // discarded. The decoded attribute stays available for lossless audit.
+    let max_metric = tlvs
+        .iter()
+        .find(|tlv| tlv.tlv_type == 1)
+        .is_some_and(|tlv| tlv.value.as_ref() == [0xff; 8]);
+    if max_metric {
+        warnings.push(BgpValidationWarning::AigpMaxMetricValue);
     }
 
     Ok(AttributeValue::Aigp(Aigp { tlvs }))
@@ -60,12 +87,16 @@ pub fn encode_aigp(aigp: &Aigp) -> Bytes {
 mod tests {
     use super::*;
 
+    fn parse(input: Bytes) -> Result<AttributeValue, ParserError> {
+        parse_aigp(input, &mut Vec::new())
+    }
+
     #[test]
     fn test_parse_aigp_metric_tlv() {
         let input = Bytes::from_static(&[
             0x01, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a,
         ]);
-        let value = parse_aigp(input).unwrap();
+        let value = parse(input).unwrap();
         match value {
             AttributeValue::Aigp(aigp) => {
                 assert_eq!(aigp.tlvs.len(), 1);
@@ -80,7 +111,7 @@ mod tests {
     #[test]
     fn test_parse_aigp_unknown_tlv_and_round_trip() {
         let input = Bytes::from_static(&[0x7f, 0x00, 0x05, 0xaa, 0xbb]);
-        let value = parse_aigp(input.clone()).unwrap();
+        let value = parse(input.clone()).unwrap();
         match value {
             AttributeValue::Aigp(aigp) => {
                 assert_eq!(aigp.tlvs.len(), 1);
@@ -94,21 +125,55 @@ mod tests {
 
     #[test]
     fn test_parse_aigp_rejects_short_tlv() {
-        assert!(parse_aigp(Bytes::from_static(&[0x01, 0x00])).is_err());
+        assert!(parse(Bytes::from_static(&[0x01, 0x00])).is_err());
     }
 
     #[test]
     fn test_parse_aigp_rejects_invalid_length() {
         // TLV with length < 3 (type=1, length=2)
         let input = Bytes::from_static(&[0x01, 0x00, 0x02, 0x00]);
-        assert!(parse_aigp(input).is_err());
+        assert!(parse(input).is_err());
     }
 
     #[test]
     fn test_parse_aigp_rejects_truncated_value() {
         // TLV header claims 8 bytes total (value_len=5), but only 3 bytes after header
         let input = Bytes::from_static(&[0x01, 0x00, 0x08, 0x00, 0x00, 0x00]);
-        assert!(parse_aigp(input).is_err());
+        assert!(parse(input).is_err());
+    }
+
+    #[test]
+    fn test_parse_aigp_rejects_type1_length_other_than_11() {
+        // RFC 7311 §3: the AIGP TLV is always 11 octets.
+        let mut warnings = Vec::new();
+        let input = Bytes::from_static(&[0x01, 0x00, 0x05, 0xaa, 0xbb]);
+        assert!(parse_aigp(input, &mut warnings).is_err());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn test_parse_aigp_max_metric_value_warns() {
+        let input = Bytes::from_static(&[
+            0x01, 0x00, 0x0b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ]);
+        let mut warnings = Vec::new();
+        match parse_aigp(input, &mut warnings).unwrap() {
+            AttributeValue::Aigp(aigp) => assert_eq!(aigp.accumulated_metric(), Some(u64::MAX)),
+            value => panic!("expected AIGP, got {value:?}"),
+        }
+        assert_eq!(warnings, vec![BgpValidationWarning::AigpMaxMetricValue]);
+        assert_eq!(
+            warnings[0].action(),
+            crate::error::ValidationAction::AttributeDiscard
+        );
+
+        // One below the maximum is not flagged.
+        let input = Bytes::from_static(&[
+            0x01, 0x00, 0x0b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+        ]);
+        let mut warnings = Vec::new();
+        assert!(parse_aigp(input, &mut warnings).is_ok());
+        assert!(warnings.is_empty());
     }
 
     #[test]
