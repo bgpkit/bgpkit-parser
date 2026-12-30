@@ -2917,7 +2917,7 @@ impl Display for BgpValidationWarning {
                 max_afi_len,
             } => write!(
                 f,
-                "ROUTE-REFRESH ORF-Type {orf_type} entry Maxlen {max_len} exceeds the AFI maximum {max_afi_len} (RFC 5292 §2)"
+                "ROUTE-REFRESH ORF-Type {orf_type} entry Maxlen/Minlen {max_len} exceeds the AFI maximum {max_afi_len} (RFC 5292 §2)"
             ),
             BgpValidationWarning::RouteRefreshOrfMalformed { reason } => write!(
                 f,

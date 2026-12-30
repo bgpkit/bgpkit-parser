@@ -150,3 +150,36 @@ fn rfc5292_3_4_trailing_bits_are_irrelevant() {
     assert_eq!(p0, p1);
     assert_eq!(p0.prefix, "203.0.112.0/20".parse::<ipnet::IpNet>().unwrap());
 }
+
+#[test]
+fn rfc5292_2_unmodeled_afi_opaque_orf_block_is_not_malformed() {
+    // AFI 25 with a raw (non-64) ORF block: the opaque block stays readable and
+    // no RouteRefreshOrfMalformed warning is emitted.
+    let data = vec![0x01, 0x80, 0x00, 0x02, 0x00, 0x00];
+    let message = route_refresh(25, 0, 1, &data);
+    let orfs = message
+        .orfs()
+        .expect("opaque ORF block parses")
+        .expect("ORF data present");
+    assert_eq!(orfs.orf_blocks[0].orf_type, 128);
+    assert!(message.validation_warnings().is_empty());
+}
+
+#[test]
+fn rfc5292_2_minlen_above_afi_maximum_is_flagged() {
+    // Length 24, Minlen 33, Maxlen 0: Minlen exceeds the IPv4 host length.
+    let entry = address_prefix_entry(0x00, 1, 33, 0, 24, &[203, 0, 113]);
+    let message = orf_message(&entry);
+    let warnings = message.validation_warnings();
+    assert!(
+        warnings.iter().any(|w| matches!(
+            w,
+            BgpValidationWarning::RouteRefreshOrfInvalidMaxLen {
+                max_len: 33,
+                max_afi_len: 32,
+                ..
+            }
+        )),
+        "unexpected warnings: {warnings:?}"
+    );
+}

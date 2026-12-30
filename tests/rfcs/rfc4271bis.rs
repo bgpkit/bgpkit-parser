@@ -583,3 +583,67 @@ fn rfc4271bis_5_1_3_header_warnings_reach_the_diagnostic_iterator() {
         other => panic!("expected record, got {other:?}"),
     }
 }
+
+#[test]
+fn rfc4271bis_8_3_multi_tuple_capability_structure_checked_before_unsupported() {
+    // ADD-PATH: AFI 1, unmodeled SAFI 132, invalid Send/Receive 0 -> malformed.
+    let addpath_bad_sr = [69u8, 4, 0, 1, 132, 0];
+    let params = capabilities_param(&[&addpath_bad_sr]);
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert_eq!(
+        open.validation_warnings(),
+        vec![BgpValidationWarning::MalformedCapabilityValue {
+            capability_code: 69
+        }]
+    );
+
+    // Second tuple has an invalid Send/Receive 0 while the first is valid.
+    let addpath_second_bad = [69u8, 8, 0, 1, 132, 3, 0, 1, 1, 0];
+    let params = capabilities_param(&[&addpath_second_bad]);
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert_eq!(
+        open.validation_warnings(),
+        vec![BgpValidationWarning::MalformedCapabilityValue {
+            capability_code: 69
+        }]
+    );
+
+    // Extended Next Hop: first tuple has an unmodeled NLRI AFI (unmodeled = ok),
+    // second tuple has a non-zero high SAFI octet -> malformed.
+    let ext_bad_second = [
+        5u8, 12, 0x01, 0x00, 0x00, 0x01, 0, 2, 0x01, 0x00, 0x01, 0x01, 0, 2,
+    ];
+    let params = capabilities_param(&[&ext_bad_second]);
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert_eq!(
+        open.validation_warnings(),
+        vec![BgpValidationWarning::MalformedCapabilityValue { capability_code: 5 }]
+    );
+}
+
+#[test]
+fn rfc4271bis_5_1_3_bgp4mp_et_header_findings_reach_the_diagnostic_iterator() {
+    use bgpkit_parser::{BgpkitParser, DiagnosticEvent};
+    use std::io::Cursor;
+
+    let keepalive = message_wire([0x00; 16], 19, BgpMessageType::KEEPALIVE as u8, &[]);
+    // BGP4MP record for an AS4 message carrying the KEEPALIVE.
+    let mut wire = bgp4mp_message_wire(&keepalive);
+    // Convert the BGP4MP (16) record into BGP4MP_ET (17): the 12-octet common
+    // header (timestamp, type, subtype, length) is followed by the 4-octet
+    // microsecond field, then the identical BGP4MP body.
+    wire[5] = 17; // entry type low byte
+    let old_len = u32::from_be_bytes([wire[8], wire[9], wire[10], wire[11]]);
+    let new_len = old_len + 4;
+    wire[8..12].copy_from_slice(&new_len.to_be_bytes());
+    wire.splice(12..12, [0u8, 0, 0x01, 0xE2]); // 0.482 ms
+
+    let mut iter = BgpkitParser::from_reader(Cursor::new(wire)).into_diagnostic_iter();
+    match iter.next().expect("record event") {
+        DiagnosticEvent::Record { warnings, .. } => assert!(
+            warnings.contains(&BgpValidationWarning::MessageHeaderConnectionNotSynchronized),
+            "unexpected warnings: {warnings:?}"
+        ),
+        other => panic!("expected record, got {other:?}"),
+    }
+}

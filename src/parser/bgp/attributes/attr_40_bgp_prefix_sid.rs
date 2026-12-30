@@ -239,8 +239,6 @@ pub(crate) enum EvpnRouteKind {
     AutoDiscoveryPerEs,
     /// Ethernet A-D per EVI route (Route Type 1, zero ESI and non-zero tag)
     AutoDiscoveryPerEvi,
-    /// Ethernet A-D route whose per-ES/per-EVI distinction is not visible
-    AutoDiscovery,
     /// MAC/IP Advertisement route (Route Type 2)
     MacIp,
     /// Inclusive Multicast Ethernet Tag route (Route Type 3)
@@ -310,13 +308,12 @@ fn evpn_route_kind(route: &EvpnNlri) -> EvpnRouteKind {
                 let tag = u32::from_be_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
                 if tag == u32::MAX {
                     EvpnRouteKind::AutoDiscoveryPerEs
-                } else if tag != 0 {
-                    EvpnRouteKind::AutoDiscoveryPerEvi
                 } else {
-                    EvpnRouteKind::AutoDiscovery
+                    // VLAN-based and VLAN-bundle per-EVI routes set Tag ID 0.
+                    EvpnRouteKind::AutoDiscoveryPerEvi
                 }
             }
-            _ => EvpnRouteKind::AutoDiscovery,
+            _ => EvpnRouteKind::AutoDiscoveryPerEvi,
         },
         EvpnRouteType::MacIpAdvertisement => EvpnRouteKind::MacIp,
         EvpnRouteType::InclusiveMulticastEthernetTag => EvpnRouteKind::InclusiveMulticast,

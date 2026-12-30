@@ -66,6 +66,8 @@ pub(super) fn mp_reach_next_hop(
 pub(super) enum AsPathSource<'a> {
     Absent,
     Single(&'a [u8]),
+    /// Only an AS4_PATH was present: confederation segments are removed (RFC 6793 §6).
+    SingleAs4(&'a [u8]),
     Merged {
         as_path: &'a [u8],
         as4_path: &'a [u8],
@@ -152,16 +154,25 @@ impl<'a> AsPathView<'a> {
                 lead: &[],
                 lead_remaining: 0,
                 tail: &[],
+                tail_is_as4: false,
             },
             AsPathSource::Single(wire) => AsPathSegments {
                 lead: &[],
                 lead_remaining: 0,
                 tail: wire,
+                tail_is_as4: false,
+            },
+            AsPathSource::SingleAs4(wire) => AsPathSegments {
+                lead: &[],
+                lead_remaining: 0,
+                tail: wire,
+                tail_is_as4: true,
             },
             AsPathSource::Merged { as_path, as4_path } => AsPathSegments {
                 lead: as_path,
                 lead_remaining: wire_route_len(as_path) - wire_route_len(as4_path),
                 tail: as4_path,
+                tail_is_as4: true,
             },
         }
     }
@@ -177,6 +188,7 @@ impl<'a> AsPathView<'a> {
                     lead: &[],
                     lead_remaining: 0,
                     tail: &[],
+                    tail_is_as4: false,
                 },
             },
             AsPathSource::Single(wire) => {
@@ -189,6 +201,7 @@ impl<'a> AsPathView<'a> {
                             lead: &[],
                             lead_remaining: 0,
                             tail: &wire[end..],
+                            tail_is_as4: false,
                         },
                     }
                 } else {
@@ -198,11 +211,12 @@ impl<'a> AsPathView<'a> {
                             lead: &[],
                             lead_remaining: 0,
                             tail: &[],
+                            tail_is_as4: false,
                         },
                     }
                 }
             }
-            AsPathSource::Merged { .. } => AsPathIter {
+            AsPathSource::SingleAs4(_) | AsPathSource::Merged { .. } => AsPathIter {
                 cur_words: &[],
                 segs: self.wire_segments(),
             },
@@ -219,6 +233,7 @@ impl<'a> AsPathView<'a> {
         match self.source {
             AsPathSource::Absent => None,
             AsPathSource::Single(wire) => Some(wire_to_owned_as_path(wire)),
+            AsPathSource::SingleAs4(wire) => Some(wire_to_owned_as4_path(wire)),
             AsPathSource::Merged { as_path, as4_path } => {
                 let p1 = wire_to_owned_as_path(as_path);
                 let p2 = wire_to_owned_as_path(as4_path);
@@ -256,6 +271,10 @@ fn wire_to_owned_as_path(wire: &[u8]) -> AsPath {
     out
 }
 
+fn wire_to_owned_as4_path(wire: &[u8]) -> AsPath {
+    AsPath::without_confed_segments(&wire_to_owned_as_path(wire))
+}
+
 impl<'a> IntoIterator for AsPathView<'a> {
     type Item = Asn;
     type IntoIter = AsPathIter<'a>;
@@ -282,6 +301,8 @@ pub(super) struct AsPathSegments<'a> {
     lead: &'a [u8],
     lead_remaining: usize,
     tail: &'a [u8],
+    /// Tail is AS4_PATH: RFC 6793 §6 removes confederation segments.
+    tail_is_as4: bool,
 }
 
 impl<'a> AsPathSegments<'a> {
@@ -380,10 +401,12 @@ impl<'a> Iterator for AsPathSegments<'a> {
             let asn_bytes = &self.tail[2..end];
             self.tail = &self.tail[end..];
             let seg_type = AsPathSegmentType::from_wire(code);
-            if matches!(
-                seg_type,
-                AsPathSegmentType::ConfedSequence | AsPathSegmentType::ConfedSet
-            ) {
+            if self.tail_is_as4
+                && matches!(
+                    seg_type,
+                    AsPathSegmentType::ConfedSequence | AsPathSegmentType::ConfedSet
+                )
+            {
                 continue;
             }
             return Some(AsPathSegmentRef {
@@ -470,6 +493,43 @@ pub(super) fn single_wire_origins(wire: &[u8]) -> AsnsView<'_> {
     AsnsView { repr }
 }
 
+/// Zero-allocation origins of an AS4_PATH-only element: confederation segments are skipped.
+#[inline]
+pub(super) fn single_as4_wire_origins(wire: &[u8]) -> AsnsView<'_> {
+    let mut rest = wire;
+    let mut last_seg: Option<(u8, &[u8])> = None;
+    while rest.len() >= 2 {
+        let code = rest[0];
+        let count = rest[1] as usize;
+        let end = 2 + count * 4;
+        if end > rest.len() {
+            break;
+        }
+        let bytes = &rest[2..end];
+        rest = &rest[end..];
+        if matches!(code, AS_PATH_CONFED_SEQUENCE | AS_PATH_CONFED_SET) {
+            continue;
+        }
+        last_seg = Some((code, bytes));
+    }
+    let repr = match last_seg {
+        Some((AS_PATH_AS_SEQUENCE, bytes)) if bytes.len() >= 4 => {
+            let i = bytes.len() - 4;
+            OriginsRepr::One(Asn::new_32bit(u32::from_be_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+            ])))
+        }
+        Some((AS_PATH_AS_SET, bytes)) if !bytes.is_empty() => {
+            OriginsRepr::Set(bytes_as_be_u32_words(bytes))
+        }
+        _ => OriginsRepr::Empty,
+    };
+    AsnsView { repr }
+}
+
 /// Compute exact post-`coalesce()` origin ASNs of RFC 6793 merged `(as_path, as4_path)` without
 /// allocating.
 #[cold]
@@ -488,6 +548,7 @@ pub(super) fn merged_wire_origins<'a>(as_path: &'a [u8], as4_path: &'a [u8]) -> 
         lead: as_path,
         lead_remaining: wire_route_len(as_path) - wire_route_len(as4_path),
         tail: as4_path,
+        tail_is_as4: true,
     };
 
     let mut state = LastCoalesced::None;
@@ -988,6 +1049,7 @@ mod merged_lead_tests {
             lead: as_path,
             lead_remaining: wire_route_len(as_path) - wire_route_len(as4_path),
             tail: as4_path,
+            tail_is_as4: true,
         };
         segs.map(|seg| (seg_type_code(seg.seg_type), words(seg.asn_bytes)))
             .collect()

@@ -1074,9 +1074,12 @@ fn as4_path_confederation_and_aggregator_rules_match_on_all_paths() {
         .collect();
     let mut view_parser = BgpkitParser::from_reader(Cursor::new(wire.clone()));
     let mut view_elems = Vec::new();
+    let mut view_index = 0usize;
     while let Some(record) = view_parser.next_record_elems() {
         for elem_ref in record.iter() {
+            assert_elem_parity(view_index, &owned[view_index], &elem_ref);
             view_elems.push(elem_ref.to_bgp_elem());
+            view_index += 1;
         }
     }
     let route_paths: Vec<Option<AsPath>> = BgpkitParser::from_reader(Cursor::new(wire))
@@ -1103,4 +1106,165 @@ fn as4_path_confederation_and_aggregator_rules_match_on_all_paths() {
     assert_eq!(owned[1].as_path.as_ref(), Some(&expected_aggregator));
     assert_eq!(view_elems[1].as_path.as_ref(), Some(&expected_aggregator));
     assert_eq!(route_paths[1].as_ref(), Some(&expected_aggregator));
+}
+
+/// Single AS_PATH with confederation segments after the first segment keeps
+/// them in the borrowed iterator, matching `to_as_path()` and the owned path.
+#[test]
+fn multi_segment_confed_as_path_is_kept_on_borrowed_path() {
+    fn rib_record(attrs: &[u8]) -> Vec<u8> {
+        let mut body = BytesMut::new();
+        body.put_u32(1);
+        body.put_slice(&[24, 203, 0, 113]);
+        body.put_u16(1);
+        body.put_u16(0);
+        body.put_u32(1_700_000_001);
+        body.put_u16(attrs.len() as u16);
+        body.put_slice(attrs);
+        let header = CommonHeader {
+            timestamp: 1_700_000_000,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::RibIpv4Unicast as u16,
+            length: body.len() as u32,
+        };
+        let mut out = header.encode().to_vec();
+        out.extend_from_slice(&body);
+        out
+    }
+    let mut attrs = vec![0x40, 1, 1, 0];
+    // AS_PATH: CONFED_SEQUENCE(65001), CONFED_SET(65002), AS_SEQUENCE(64496).
+    attrs.extend_from_slice(&[
+        0x40, 2, 18, 0x03, 0x01, 0x00, 0x00, 0xfd, 0xe9, 0x04, 0x01, 0x00, 0x00, 0xfd, 0xea, 0x02,
+        0x01, 0x00, 0x00, 0xfb, 0xf0,
+    ]);
+    attrs.extend_from_slice(&[0x40, 3, 4, 192, 0, 2, 254]);
+    let mut peer_table = PeerIndexTable::default();
+    peer_table
+        .add_peer(Peer::new(
+            Ipv4Addr::new(192, 0, 2, 1),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            Asn::new_32bit(64501),
+        ))
+        .unwrap();
+    let mut wire = MrtRecord {
+        common_header: CommonHeader {
+            timestamp: 1_700_000_000,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::PeerIndexTable as u16,
+            length: 0,
+        },
+        message: MrtMessage::TableDumpV2Message(TableDumpV2Message::PeerIndexTable(peer_table)),
+    }
+    .encode()
+    .unwrap()
+    .to_vec();
+    wire.extend_from_slice(&rib_record(&attrs));
+
+    let owned: Vec<BgpElem> = BgpkitParser::from_reader(Cursor::new(wire.clone()))
+        .into_elem_iter()
+        .collect();
+    let mut view_parser = BgpkitParser::from_reader(Cursor::new(wire));
+    let mut checked = 0;
+    while let Some(record) = view_parser.next_record_elems() {
+        for (index, elem_ref) in record.iter().enumerate() {
+            assert_elem_parity(index, &owned[index], &elem_ref);
+            let path_view = elem_ref.as_path();
+            let flat: Vec<Asn> = path_view.to_vec();
+            let structure: Vec<Asn> = path_view
+                .to_as_path()
+                .unwrap()
+                .iter_segments()
+                .flatten()
+                .copied()
+                .collect();
+            assert_eq!(flat, structure, "borrowed iter and to_as_path disagree");
+            assert_eq!(
+                flat,
+                vec![
+                    Asn::new_32bit(65001),
+                    Asn::new_32bit(65002),
+                    Asn::new_32bit(64496)
+                ]
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 1);
+}
+
+/// AS4_PATH alone (no AS_PATH) is kept lossless in the attributes and its
+/// confederation segments are removed consistently across all element paths.
+#[test]
+fn sole_as4_path_confederation_is_removed_on_all_paths() {
+    fn rib_record(attrs: &[u8]) -> Vec<u8> {
+        let mut body = BytesMut::new();
+        body.put_u32(1);
+        body.put_slice(&[24, 203, 0, 113]);
+        body.put_u16(1);
+        body.put_u16(0);
+        body.put_u32(1_700_000_001);
+        body.put_u16(attrs.len() as u16);
+        body.put_slice(attrs);
+        let header = CommonHeader {
+            timestamp: 1_700_000_000,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::RibIpv4Unicast as u16,
+            length: body.len() as u32,
+        };
+        let mut out = header.encode().to_vec();
+        out.extend_from_slice(&body);
+        out
+    }
+    let mut attrs = vec![0x40, 1, 1, 0];
+    // AS4_PATH only: CONFED_SEQUENCE(65010), AS_SEQUENCE(126976).
+    attrs.extend_from_slice(&[
+        0xc0, 17, 12, 0x03, 0x01, 0x00, 0x00, 0xfd, 0xf2, 0x02, 0x01, 0x00, 0x01, 0xf0, 0x00,
+    ]);
+    attrs.extend_from_slice(&[0x40, 3, 4, 192, 0, 2, 254]);
+    let mut peer_table = PeerIndexTable::default();
+    peer_table
+        .add_peer(Peer::new(
+            Ipv4Addr::new(192, 0, 2, 1),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            Asn::new_32bit(64501),
+        ))
+        .unwrap();
+    let mut wire = MrtRecord {
+        common_header: CommonHeader {
+            timestamp: 1_700_000_000,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::PeerIndexTable as u16,
+            length: 0,
+        },
+        message: MrtMessage::TableDumpV2Message(TableDumpV2Message::PeerIndexTable(peer_table)),
+    }
+    .encode()
+    .unwrap()
+    .to_vec();
+    wire.extend_from_slice(&rib_record(&attrs));
+
+    let owned: Vec<BgpElem> = BgpkitParser::from_reader(Cursor::new(wire.clone()))
+        .into_elem_iter()
+        .collect();
+    let mut view_parser = BgpkitParser::from_reader(Cursor::new(wire));
+    while let Some(record) = view_parser.next_record_elems() {
+        for (index, elem_ref) in record.iter().enumerate() {
+            assert_elem_parity(index, &owned[index], &elem_ref);
+            assert_eq!(
+                elem_ref.as_path().to_vec(),
+                vec![Asn::new_32bit(126976)],
+                "confederation segment must be removed from the sole AS4_PATH"
+            );
+        }
+    }
+    assert_eq!(
+        owned[0].as_path,
+        Some(AsPath::from_segments(vec![AsPathSegment::sequence([
+            126976
+        ])]))
+    );
 }

@@ -871,3 +871,22 @@ fn rfc8955_4_2_14_flowspec_encode_rejects_bad_operator_lengths_and_families() {
     assert!(encode_flowspec_nlri_for_family(&flow_label, Afi::Ipv4, Safi::FlowSpec).is_err());
     assert!(encode_flowspec_nlri_for_family(&flow_label, Afi::Ipv6, Safi::FlowSpec).is_ok());
 }
+
+#[test]
+fn rfc8955_4_2_15_malformed_second_entry_is_not_suppressed_by_first_warning() {
+    // Entry 1: IP protocol equal 6 with 2-octet value -> SHOULD warning (None).
+    // Entry 2: length 0 -> malformed (AfiSafiDisable). The malformed finding
+    // must still be emitted after the earlier non-fatal warning.
+    let nlri = [0x04, 0x03, 0x91, 0x00, 0x06, 0x00];
+    let update = reach_update(&nlri);
+    let warnings = update.attributes.validation_warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| matches!(w, BgpValidationWarning::MalformedFlowSpecNlri { .. })),
+        "unexpected warnings: {warnings:?}"
+    );
+    assert!(warnings
+        .iter()
+        .any(|w| w.code() == "flowspec_non_recommended_value_length"));
+}

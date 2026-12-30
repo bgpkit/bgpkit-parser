@@ -183,6 +183,28 @@ pub fn parse_update_attrs(attrs: &[u8]) -> BgpUpdateMessage {
     .expect("UPDATE parses")
 }
 
+/// A BMP version 3 Route Monitoring frame for the deprecated RFC 7854 §8.2
+/// locally-originated signature: Global Instance Peer Type, L flag set, O
+/// clear, zero-filled Peer Address, Peer AS 65000.
+pub fn bmp_v3_local_origin_message(msg_type: u8, peer_flags: u8, body: &[u8]) -> Bytes {
+    let mut content = Vec::new();
+    content.push(0); // Global Instance Peer Type
+    content.push(peer_flags);
+    content.extend_from_slice(&0u64.to_be_bytes()); // Peer Distinguisher
+    content.extend_from_slice(&[0u8; 16]); // zero-filled Peer Address
+    content.extend_from_slice(&65000u32.to_be_bytes()); // Peer AS
+    content.extend_from_slice(&[192, 0, 2, 1]); // Peer BGP ID
+    content.extend_from_slice(&0u32.to_be_bytes());
+    content.extend_from_slice(&0u32.to_be_bytes());
+    content.extend_from_slice(body);
+    let length = 6 + content.len();
+    let mut wire = vec![3u8];
+    wire.extend_from_slice(&(length as u32).to_be_bytes());
+    wire.push(msg_type);
+    wire.extend_from_slice(&content);
+    Bytes::from(wire)
+}
+
 /// A BMP version 3 message with a 42-octet Per-Peer Header and the given body.
 ///
 /// `peer_type` uses the RFC 7854 §4.2 values (0 Global, 1 RD, 2 Local,

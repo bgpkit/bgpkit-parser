@@ -4,6 +4,9 @@
 
 use super::*;
 
+/// Packed `as_path_slot` bit marking an AS4_PATH-only span.
+const AS4_ONLY_FLAG: u64 = 1 << 32;
+
 /// Borrowed view over a single BGP element inside a [`RecordElems`] batch.
 ///
 /// Attributes are decoded lazily from `attr_bytes` when their accessors are called. The AS path and
@@ -236,7 +239,12 @@ impl<'a> ElemRef<'a> {
                 packed => {
                     let start = (packed & 0xFFFF) as usize;
                     let len = ((packed >> 16) & 0xFFFF) as usize;
-                    AsPathSource::Single(&self.attr_bytes[start..start + len])
+                    let slice = &self.attr_bytes[start..start + len];
+                    if packed & AS4_ONLY_FLAG != 0 {
+                        AsPathSource::SingleAs4(slice)
+                    } else {
+                        AsPathSource::Single(slice)
+                    }
                 }
             };
         }
@@ -296,10 +304,15 @@ impl<'a> ElemRef<'a> {
                 self.as_path_slot.set(SLOT_ABSENT);
                 AsPathSource::Absent
             }
-            (Some((s, l)), None) | (None, Some((s, l))) => {
+            (Some((s, l)), None) => {
                 let packed = (s as u64) | ((l as u64) << 16);
                 self.as_path_slot.set(packed);
                 AsPathSource::Single(&bytes[s as usize..s as usize + l as usize])
+            }
+            (None, Some((s, l))) => {
+                let packed = (s as u64) | ((l as u64) << 16) | AS4_ONLY_FLAG;
+                self.as_path_slot.set(packed);
+                AsPathSource::SingleAs4(&bytes[s as usize..s as usize + l as usize])
             }
             (Some((s1, l1)), Some((s2, l2))) => {
                 let p1 = &bytes[s1 as usize..s1 as usize + l1 as usize];
@@ -355,6 +368,7 @@ impl<'a> ElemRef<'a> {
                 repr: OriginsRepr::Absent,
             },
             AsPathSource::Single(wire) => single_wire_origins(wire),
+            AsPathSource::SingleAs4(wire) => single_as4_wire_origins(wire),
             AsPathSource::Merged { as_path, as4_path } => merged_wire_origins(as_path, as4_path),
         }
     }
@@ -818,7 +832,7 @@ impl<'a> ElemRef<'a> {
         let source = match (as_path_wire, as4_path_wire) {
             (None, None) => AsPathSource::Absent,
             (Some(path), None) => AsPathSource::Single(path),
-            (None, Some(path)) => AsPathSource::Single(path),
+            (None, Some(path)) => AsPathSource::SingleAs4(path),
             (Some(path), Some(as4_path)) => {
                 if wire_route_len(path) < wire_route_len(as4_path) || aggregator_non_trans {
                     AsPathSource::Single(path)
@@ -834,6 +848,7 @@ impl<'a> ElemRef<'a> {
         let origin_asns = match source {
             AsPathSource::Absent => None,
             AsPathSource::Single(wire) => Some(single_wire_origins(wire).to_vec()),
+            AsPathSource::SingleAs4(wire) => Some(single_as4_wire_origins(wire).to_vec()),
             AsPathSource::Merged { as_path, as4_path } => {
                 Some(merged_wire_origins(as_path, as4_path).to_vec())
             }

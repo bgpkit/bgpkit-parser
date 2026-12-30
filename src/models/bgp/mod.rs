@@ -158,17 +158,32 @@ impl BgpRouteRefreshMessage {
                     if let Some(max_bits) = max_bits {
                         for block in &orfs.orf_blocks {
                             for entry in &block.entries {
-                                if let RouteRefreshOrfValue::AddressPrefix { max_len, .. } =
-                                    &entry.value
+                                if let RouteRefreshOrfValue::AddressPrefix {
+                                    min_len,
+                                    max_len,
+                                    ..
+                                } = &entry.value
                                 {
-                                    if *max_len != 0 && usize::from(*max_len) > max_bits {
-                                        warnings.push(
+                                    // Maxlen is bounded by the host length; a Minlen
+                                    // above it with Maxlen unspecified is equally
+                                    // impossible to match.
+                                    let offending = if *max_len != 0 {
+                                        Some(*max_len)
+                                    } else if *min_len != 0 {
+                                        Some(*min_len)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(len) = offending {
+                                        if usize::from(len) > max_bits {
+                                            warnings.push(
                                             BgpValidationWarning::RouteRefreshOrfInvalidMaxLen {
                                                 orf_type: block.orf_type,
-                                                max_len: *max_len,
+                                                max_len: len,
                                                 max_afi_len: max_bits as u8,
                                             },
                                         );
+                                        }
                                     }
                                 }
                             }
@@ -176,6 +191,9 @@ impl BgpRouteRefreshMessage {
                     }
                 }
                 Ok(None) => {}
+                // An unmodeled AFI for the Address Prefix ORF is not malformed
+                // ORF data.
+                Err(crate::ParserError::Unsupported(_)) => {}
                 Err(error) => {
                     warnings.push(BgpValidationWarning::RouteRefreshOrfMalformed {
                         reason: error.to_string(),

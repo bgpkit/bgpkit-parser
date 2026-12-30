@@ -86,7 +86,6 @@ impl StatsReport {
                     | StatType::UpdatesInvalidatedDueToASPathLoop
                     | StatType::UpdatesInvalidatedDueToOriginatorId
                     | StatType::UpdatesInvalidatedDueToASConfedLoop
-                    | StatType::RoutesInAdjRibsIn
                     | StatType::UpdatesSubjectedToTreatAsWithdraw
                     | StatType::PrefixesSubjectedToTreatAsWithdraw
                     | StatType::DuplicateUpdateMessagesReceived => 4u16,

@@ -178,8 +178,11 @@ impl ExtendedNextHopCapability {
             )));
         }
 
+        let mut unsupported = false;
         while data.len() >= 6 {
-            let nlri_afi = cap_afi(&mut data)?;
+            // Validate the structure of EVERY tuple before an unmodeled
+            // AFI/SAFI turns the whole capability into Unsupported.
+            let nlri_afi_u16 = data.read_u16()?;
             // SAFI is encoded as 2 bytes in capability (RFC 8950 §3); the
             // modeled SAFI values fit the low octet, the high octet must be 0.
             let nlri_safi_u16 = data.read_u16()?;
@@ -189,16 +192,27 @@ impl ExtendedNextHopCapability {
                     nlri_safi_u16
                 )));
             }
-            let nlri_safi = cap_safi(nlri_safi_u16 as u8)?;
-            let nexthop_afi = cap_afi(&mut data)?;
-
-            entries.push(ExtendedNextHopEntry {
-                nlri_afi,
-                nlri_safi,
-                nexthop_afi,
-            });
+            let nexthop_afi_u16 = data.read_u16()?;
+            let nlri_afi = Afi::try_from(nlri_afi_u16).ok();
+            let nlri_safi = Safi::try_from(nlri_safi_u16 as u8).ok();
+            let nexthop_afi = Afi::try_from(nexthop_afi_u16).ok();
+            match (nlri_afi, nlri_safi, nexthop_afi) {
+                (Some(nlri_afi), Some(nlri_safi), Some(nexthop_afi)) => {
+                    entries.push(ExtendedNextHopEntry {
+                        nlri_afi,
+                        nlri_safi,
+                        nexthop_afi,
+                    });
+                }
+                _ => unsupported = true,
+            }
         }
 
+        if unsupported {
+            return Err(ParserError::Unsupported(
+                "Extended Next Hop capability uses an unmodeled AFI/SAFI".to_string(),
+            ));
+        }
         Ok(ExtendedNextHopCapability::new(entries))
     }
 
@@ -553,20 +567,33 @@ impl AddPathCapability {
             )));
         }
 
+        let mut unsupported = false;
         while data.len() >= 4 {
-            let afi = cap_afi(&mut data)?;
+            // Validate the Send/Receive field of EVERY tuple before an
+            // unmodeled AFI/SAFI turns the whole capability into Unsupported.
+            let afi_u16 = data.read_u16()?;
             let safi_u8 = data.read_u8()?;
-            let safi = cap_safi(safi_u8)?;
             let send_receive_u8 = data.read_u8()?;
             let send_receive = AddPathSendReceive::try_from(send_receive_u8)?;
-
-            address_families.push(AddPathAddressFamily {
-                afi,
-                safi,
-                send_receive,
-            });
+            let afi = Afi::try_from(afi_u16).ok();
+            let safi = Safi::try_from(safi_u8).ok();
+            match (afi, safi) {
+                (Some(afi), Some(safi)) => {
+                    address_families.push(AddPathAddressFamily {
+                        afi,
+                        safi,
+                        send_receive,
+                    });
+                }
+                _ => unsupported = true,
+            }
         }
 
+        if unsupported {
+            return Err(ParserError::Unsupported(
+                "ADD-PATH capability uses an unmodeled AFI/SAFI".to_string(),
+            ));
+        }
         Ok(AddPathCapability::new(address_families))
     }
 

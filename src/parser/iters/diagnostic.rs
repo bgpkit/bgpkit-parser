@@ -122,33 +122,7 @@ impl<R: Read> Iterator for DiagnosticIterator<R> {
             self.parser.warn_zebra_compat_once();
         }
 
-        let mut warnings = record_validation_warnings(&record);
-        // Header findings for OPEN, NOTIFICATION, KEEPALIVE and ROUTE-REFRESH
-        // records are dropped by parse_bgp_message; recover them from the raw
-        // record so Record events report them ahead of the body findings.
-        // UPDATE attributes already carry the header findings first.
-        let is_update = match &record.message {
-            MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(message)) => {
-                matches!(message.bgp_message, BgpMessage::Update(_))
-            }
-            MrtMessage::LegacyBgp(LegacyBgp::Message(message)) => {
-                matches!(message.bgp_message, BgpMessage::Update(_))
-            }
-            _ => false,
-        };
-        if !is_update {
-            if let Some(mut bgp_bytes) = raw_bgp_message_bytes(&raw_record) {
-                if let Ok((_, _, header_warnings)) =
-                    crate::parser::bgp::messages::read_bgp_message_header_with_warnings(
-                        &mut bgp_bytes,
-                    )
-                {
-                    let mut all = header_warnings;
-                    all.append(&mut warnings);
-                    warnings = all;
-                }
-            }
-        }
+        let warnings = record_validation_warnings_with_raw(&record, &raw_record);
         Some(DiagnosticEvent::Record {
             record,
             raw: raw_record,
@@ -228,6 +202,40 @@ impl<R: Read> Iterator for DissectingDiagnosticIterator<R> {
     }
 }
 
+/// Collect the RFC 7606 validation findings of an MRT record together with the
+/// BGP message-header findings that the raw record carries.
+///
+/// [`record_validation_warnings`] only sees the decoded [`MrtRecord`]; header
+/// findings for OPEN, NOTIFICATION, KEEPALIVE and ROUTE-REFRESH messages are
+/// not stored in the models, so the raw bytes are needed to recover them.
+pub fn record_validation_warnings_with_raw(
+    record: &MrtRecord,
+    raw: &RawMrtRecord,
+) -> Vec<BgpValidationWarning> {
+    let mut warnings = record_validation_warnings(record);
+    let is_update = match &record.message {
+        MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(message)) => {
+            matches!(message.bgp_message, BgpMessage::Update(_))
+        }
+        MrtMessage::LegacyBgp(LegacyBgp::Message(message)) => {
+            matches!(message.bgp_message, BgpMessage::Update(_))
+        }
+        _ => false,
+    };
+    if !is_update {
+        if let Some(mut bgp_bytes) = raw_bgp_message_bytes(raw) {
+            if let Ok((_, _, header_warnings)) =
+                crate::parser::bgp::messages::read_bgp_message_header_with_warnings(&mut bgp_bytes)
+            {
+                let mut all = header_warnings;
+                all.append(&mut warnings);
+                warnings = all;
+            }
+        }
+    }
+    warnings
+}
+
 /// Collect the RFC 7606 validation findings of an MRT record.
 ///
 /// This is the taxonomy walk the [`DiagnosticIterator`] applies per record;
@@ -268,19 +276,39 @@ fn update_warnings(message: &BgpMessage) -> Vec<BgpValidationWarning> {
     }
 }
 
-/// The raw BGP message bytes inside a BGP4MP or legacy BGP MRT record body.
-fn raw_bgp_message_bytes(raw: &crate::parser::mrt::RawMrtRecord) -> Option<bytes::Bytes> {
+/// The raw BGP message bytes inside a BGP4MP / BGP4MP_ET record body.
+///
+/// Only message-carrying subtypes are handled (State Change carries no BGP
+/// message); the legacy BGP entry type is not a full 19-octet-header message.
+fn raw_bgp_message_bytes(raw: &RawMrtRecord) -> Option<bytes::Bytes> {
     use crate::parser::mrt::frame::bgp4mp_asn_len;
+    use crate::parser::mrt::messages::bgp4mp::is_short_zebra_open;
     use crate::parser::ReadUtils;
     let entry_type = raw.common_header.entry_type as u16;
     let subtype = raw.common_header.entry_subtype;
-    let asn_len = match entry_type {
-        // BGP4MP; BGP4MP_ET carries a microsecond timestamp prefix that the
-        // body slicing below does not strip, so skip it here.
-        16 => bgp4mp_asn_len(subtype)?,
-        9 => AsnLength::Bits16,
-        _ => return None,
-    };
+    // BGP4MP_ET (17) strips the microsecond timestamp into the common header,
+    // so its body has the same layout as BGP4MP (16).
+    if !matches!(entry_type, 16 | 17) {
+        return None;
+    }
+    let asn_len = bgp4mp_asn_len(subtype)?;
+    let msg_type = Bgp4MpType::try_from(subtype).ok()?;
+    if !matches!(
+        msg_type,
+        Bgp4MpType::Message
+            | Bgp4MpType::MessageAs4
+            | Bgp4MpType::MessageLocal
+            | Bgp4MpType::MessageAs4Local
+            | Bgp4MpType::MessageAddpath
+            | Bgp4MpType::MessageLocalAddpath
+            | Bgp4MpType::MessageAs4Addpath
+            | Bgp4MpType::MessageLocalAs4Addpath
+    ) {
+        return None;
+    }
+    if is_short_zebra_open(&raw.message_bytes, &asn_len) {
+        return Some(raw.message_bytes.slice(asn_len.bytes() * 2..));
+    }
     let mut data = raw.message_bytes.clone();
     data.read_asn(asn_len).ok()?;
     data.read_asn(asn_len).ok()?;
@@ -511,10 +539,11 @@ fn locate_warning_span(
         | W::UnexpectedMessageTypeDataLength { .. } => {
             section_span("bgp.notification.data").or_else(|| section_span("bgp.notification"))
         }
-        W::TransportClassInvalidExtendedCommunity { .. }
-        | W::FlowSpecRedirectToIpv4Ignored
-        | W::FlowSpecRedirectToIpv6Ignored => {
+        W::TransportClassInvalidExtendedCommunity { .. } | W::FlowSpecRedirectToIpv4Ignored => {
             current_attr_span(16).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::FlowSpecRedirectToIpv6Ignored => {
+            current_attr_span(25).or_else(|| section_span("bgp.update.path_attributes"))
         }
         W::ClassfulTransportPrefixSidTransposition => {
             current_attr_span(40).or_else(|| section_span("bgp.update.path_attributes"))

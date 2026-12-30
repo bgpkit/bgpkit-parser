@@ -203,6 +203,19 @@ fn validate_attribute_flags(
     }
 }
 
+/// Decoder findings that already stand for the structural failure that made the
+/// decoder return `Err`: the generic attribute error must not be added on top.
+fn decode_error_warning_reported(warning: &BgpValidationWarning) -> bool {
+    matches!(
+        warning,
+        BgpValidationWarning::TunnelEncapMalformedAttribute { .. }
+            | BgpValidationWarning::TunnelEncapMalformedTlv { .. }
+            | BgpValidationWarning::TunnelEncapNoValidTlvs { .. }
+            | BgpValidationWarning::PrefixSidMalformedTlv { .. }
+            | BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv { .. }
+    )
+}
+
 pub(crate) fn is_raw_retained_attr(attr_type: AttrType) -> bool {
     matches!(
         attr_type,
@@ -411,6 +424,12 @@ impl AttributeValidationState {
     /// Number of validation findings recorded so far.
     pub(crate) fn warning_count(&self) -> usize {
         self.warnings.len()
+    }
+
+    /// Findings recorded since `start` (used to decide whether a decoder
+    /// already reported the failure that made it return `Err`).
+    pub(crate) fn warnings_since(&self, start: usize) -> &[BgpValidationWarning] {
+        &self.warnings[start..]
     }
 
     pub(crate) fn observe_parse_error(
@@ -901,15 +920,24 @@ fn nhc_attribute_warnings(
                 warnings.push(BgpValidationWarning::NhcNextHopLessNlri { afi, safi });
             }
         }
-        // A link-local-only NHC next hop is judged during decoding (§2.2.1,
-        // §3.3.1); when a BGPID is present, matching needs the peer's OPEN
-        // identity, which the offline parser does not see.
-        if has_no_global_ipv6(&nhc.next_hop) {
-            continue;
-        }
         let Some(route_next_hop) = &route_next_hop else {
             continue;
         };
+        // A link-local-only NHC next hop is judged during decoding (§2.2.1,
+        // §3.3.1); when a BGPID is present, matching needs the peer's OPEN
+        // identity, which the offline parser does not see. It still mismatches
+        // a route whose own next hop carries a global address (RFC 10093 §2.3).
+        if has_no_global_ipv6(&nhc.next_hop) {
+            let route_is_link_local_only =
+                route_next_hop.afi == 2 && attr_39_nhc::is_ipv6_link_local(&route_next_hop.address);
+            if !route_is_link_local_only {
+                warnings.push(BgpValidationWarning::NhcNextHopMismatch {
+                    update_next_hop: route_next_hop.address.clone(),
+                    nhc_next_hop: nhc.next_hop.clone(),
+                });
+            }
+            continue;
+        }
         let Some((nhc_afi, nhc_global)) = nhc_next_hop_global(nhc) else {
             continue;
         };
@@ -1422,11 +1450,17 @@ where
                 emit(value, flag);
             }
             Err(e) => {
-                // A decoder that already recorded a specific finding for this
-                // failure (for example a TruncatedMsg paired with a treat-as-
-                // withdraw warning) does not also get the generic attribute
-                // error with a different action.
-                if validation.warning_count() == warnings_before {
+                // A decoder that already recorded its specific structural
+                // failure warning for this error (for example a TruncatedMsg
+                // paired with a treat-as-withdraw warning) does not also get
+                // the generic attribute error with a different action. Other
+                // warnings recorded earlier (for example a SHOULD-level
+                // finding on a previous NLRI entry) do not suppress it.
+                let specific_failure = validation
+                    .warnings_since(warnings_before)
+                    .iter()
+                    .any(decode_error_warning_reported);
+                if !specific_failure {
                     validation.observe_parse_error(attr_type, partial, &e);
                 }
                 emit(

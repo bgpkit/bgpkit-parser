@@ -968,6 +968,15 @@ pub fn encode_nlri(
                     format!("{prefix_bits} bits exceeds AFI {:?} maximum", nlri.afi),
                 ));
             }
+            if !matches!(
+                (nlri.afi, &ct.prefix),
+                (Afi::Ipv4, ipnet::IpNet::V4(_)) | (Afi::Ipv6, ipnet::IpNet::V6(_))
+            ) {
+                return Err(EncodingError::unencodable(
+                    "Classful Transport NLRI prefix",
+                    format!("prefix {} does not match AFI {:?}", ct.prefix, nlri.afi),
+                ));
+            }
             if reachable {
                 if ct.withdrawal_compat.is_some() {
                     return Err(EncodingError::unencodable(

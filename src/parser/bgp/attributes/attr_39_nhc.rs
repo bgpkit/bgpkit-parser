@@ -16,9 +16,6 @@ const BGPID_CODE: u16 = 3;
 /// BGPID characteristic length: BGP Identifier (4) plus AS Number (4). RFC 10093 §3.1.
 const BGPID_LENGTH: usize = 8;
 
-/// AFI value of IPv6 (RFC 4760 §3).
-const AFI_IPV6: u16 = 2;
-
 pub fn parse_nhc(
     mut input: Bytes,
     warnings: &mut Vec<BgpValidationWarning>,
@@ -134,7 +131,7 @@ pub fn parse_nhc(
 
     // RFC 10093 §2.2.1 / §3.3.1: a next hop with no global part requires a
     // BGPID TLV; without one the next-hop match must be considered failed.
-    if afi == AFI_IPV6 && has_no_global_ipv6(&next_hop) && !seen_bgp_id {
+    if has_no_global_ipv6(&next_hop) && !seen_bgp_id {
         warnings.push(BgpValidationWarning::NhcLinkLocalNextHopWithoutBgpId);
     }
 
@@ -176,7 +173,7 @@ fn malformed_bgp_id_reason(raw: &[u8]) -> String {
 }
 
 /// Whether `bytes` is an IPv6 link-local address (fe80::/10).
-fn is_ipv6_link_local(bytes: &[u8]) -> bool {
+pub(crate) fn is_ipv6_link_local(bytes: &[u8]) -> bool {
     bytes.len() == 16 && bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80
 }
 
@@ -185,7 +182,12 @@ fn is_ipv6_link_local(bytes: &[u8]) -> bool {
 pub(crate) fn has_no_global_ipv6(next_hop: &[u8]) -> bool {
     match next_hop.len() {
         16 => is_ipv6_link_local(next_hop),
+        24 => is_ipv6_link_local(&next_hop[8..24]),
         32 => next_hop[..16].iter().all(|byte| *byte == 0) && is_ipv6_link_local(&next_hop[16..]),
+        48 => {
+            (next_hop[8..24].iter().all(|byte| *byte == 0) || is_ipv6_link_local(&next_hop[8..24]))
+                && is_ipv6_link_local(&next_hop[32..48])
+        }
         _ => false,
     }
 }

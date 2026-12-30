@@ -268,3 +268,23 @@ fn rfc9972_5_loc_rib_allows_types_8_and_10() {
         message.validation_warnings()
     );
 }
+
+#[test]
+fn rfc9972_3_1_stat_type_7_is_a_64bit_gauge() {
+    // Stat Type 7 (Number of routes in Adj-RIBs-In) is a 64-bit Gauge.
+    let message = parse_stats_report(BmpPeerType::Global, &[gauge_tlv(7, 1000)]);
+    assert!(
+        message.validation_warnings().is_empty(),
+        "unexpected warnings: {:?}",
+        message.validation_warnings()
+    );
+    // A 4-octet Stat Type 7 is the invalid length.
+    let message = parse_stats_report(BmpPeerType::Global, &[stat_tlv(7, &[0, 0, 0, 1])]);
+    assert!(message
+        .validation_warnings()
+        .contains(&BgpValidationWarning::BmpStatsInvalidLength {
+            stat_type: 7,
+            stat_len: 4,
+            expected: 8,
+        }));
+}

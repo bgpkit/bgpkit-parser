@@ -185,7 +185,11 @@ struct RouteRibAfiIter {
     peer_table: RoutePeerTable,
     afi: Afi,
     safi: Safi,
+    /// Entry header carries a 4-octet Path Identifier (AFI/SAFI RIB_ADDPATH).
     is_add_path: bool,
+    /// Entry attributes decode as ADD-PATH-enabled (also true for
+    /// RIB_GENERIC_ADDPATH, whose entries carry no Path Identifier).
+    attr_add_path: bool,
     prefix: NetworkPrefix,
     remaining_entries: u16,
 }
@@ -218,7 +222,7 @@ impl RouteRibAfiIter {
             let attributes = parse_route_attributes(
                 self.data.split_to(attribute_length),
                 &AsnLength::Bits32,
-                self.is_add_path,
+                self.attr_add_path,
                 Some(self.afi),
                 Some(self.safi),
                 Some(&prefixes),
@@ -433,6 +437,13 @@ fn parse_table_dump_v2_routes(
             let safi = Safi::try_from(safi_number).map_err(|_| {
                 ParserError::ParseError(format!("Unknown SAFI {safi_number} in RIB_GENERIC"))
             })?;
+            if !matches!(afi, Afi::Ipv4 | Afi::Ipv6)
+                || !matches!(safi, Safi::Unicast | Safi::Multicast)
+            {
+                return Err(ParserError::Unsupported(format!(
+                    "RIB_GENERIC family {afi:?}/{safi:?} is not supported by the IP prefix decoder"
+                )));
+            }
             let is_nlri_add_path = matches!(v2_type, TableDumpV2Type::RibGenericAddPath);
             let prefix = data.read_nlri_prefix(&afi, is_nlri_add_path)?;
             let entry_count = data.read_u16()?;
@@ -449,6 +460,7 @@ fn parse_table_dump_v2_routes(
                 afi,
                 safi,
                 is_add_path: false,
+                attr_add_path: is_nlri_add_path,
                 prefix,
                 remaining_entries: entry_count,
             }))
@@ -474,6 +486,7 @@ fn parse_table_dump_v2_routes(
                 afi,
                 safi,
                 is_add_path,
+                attr_add_path: is_add_path,
                 prefix,
                 remaining_entries: entry_count,
             }))

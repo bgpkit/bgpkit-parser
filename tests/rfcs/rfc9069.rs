@@ -76,8 +76,8 @@ fn peer_up(message: &BmpMessage) -> &PeerUpNotification {
 
 #[test]
 fn rfc9069_4_2_2_locally_sourced_routes_need_local_rib_peer_type() {
-    // UPDATE with an empty AS_PATH and the RFC 7854 L flag (0x40) marking a
-    // locally sourced route.
+    // Locally originated route (RFC 7854 §8.2 signature): L flag set, O clear,
+    // zero-filled Peer Address, empty AS_PATH, Global Instance Peer Type.
     let mut attrs = vec![0x40, 0x01, 0x01, 0x00]; // ORIGIN = IGP
     attrs.extend_from_slice(&[0x40, 0x02, 0x00]); // AS_PATH (empty)
     attrs.extend_from_slice(&[0x40, 0x03, 0x04, 192, 0, 2, 254]); // NEXT_HOP
@@ -86,12 +86,8 @@ fn rfc9069_4_2_2_locally_sourced_routes_need_local_rib_peer_type() {
         &update_body(&[], &attrs, &[24, 203, 0, 113]),
     );
 
-    let mut bytes = bmp_v3_message_with_flags(
-        u8::from(BmpMsgType::RouteMonitoring),
-        u8::from(BmpPeerType::Global),
-        0x40,
-        &update,
-    );
+    let mut bytes =
+        bmp_v3_local_origin_message(u8::from(BmpMsgType::RouteMonitoring), 0x40, &update);
     let message = parse_bmp_msg(&mut bytes).expect("Route Monitoring parses");
     assert_eq!(
         message.validation_warnings(),
@@ -102,7 +98,25 @@ fn rfc9069_4_2_2_locally_sourced_routes_need_local_rib_peer_type() {
         "bmp_locally_sourced_route_not_local_rib"
     );
 
-    // Control: the same route with the Loc-RIB Instance Peer Type is clean.
+    // Control: an ordinary post-policy Adj-RIB-In message (L flag 0x40, real
+    // peer address) is NOT locally sourced and stays clean.
+    let mut post_policy_attrs = vec![0x40, 0x01, 0x01, 0x00];
+    post_policy_attrs.extend_from_slice(&[0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0]);
+    post_policy_attrs.extend_from_slice(&[0x40, 0x03, 0x04, 192, 0, 2, 254]);
+    let post_policy_update = bgp_message_wire(
+        BgpMessageType::UPDATE,
+        &update_body(&[], &post_policy_attrs, &[24, 203, 0, 113]),
+    );
+    let mut bytes = bmp_v3_message_with_flags(
+        u8::from(BmpMsgType::RouteMonitoring),
+        u8::from(BmpPeerType::Global),
+        0x40,
+        &post_policy_update,
+    );
+    let message = parse_bmp_msg(&mut bytes).expect("post-policy Route Monitoring parses");
+    assert!(message.validation_warnings().is_empty());
+
+    // Control: the same locally originated route with the Loc-RIB Peer Type is clean.
     let mut bytes = bmp_v3_message_with_flags(
         u8::from(BmpMsgType::RouteMonitoring),
         u8::from(BmpPeerType::LocalRib),
@@ -112,8 +126,7 @@ fn rfc9069_4_2_2_locally_sourced_routes_need_local_rib_peer_type() {
     let message = parse_bmp_msg(&mut bytes).expect("Loc-RIB Route Monitoring parses");
     assert!(message.validation_warnings().is_empty());
 
-    // Control: an iBGP route with an empty AS_PATH but no L flag is legitimate
-    // and must not be reported as a locally sourced route.
+    // Control: an iBGP route with an empty AS_PATH and no L flag is legitimate.
     let mut bytes = bmp_v3_message(
         u8::from(BmpMsgType::RouteMonitoring),
         u8::from(BmpPeerType::Global),

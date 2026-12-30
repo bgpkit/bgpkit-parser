@@ -94,9 +94,6 @@ pub(crate) fn parse_route_refresh_orfs(
     if data.is_empty() {
         return Ok(None);
     }
-    let afi = Afi::try_from(afi).map_err(|_| {
-        ParserError::ParseError(format!("Unknown AFI {afi} in ROUTE-REFRESH ORF data"))
-    })?;
     let when_to_refresh = data[0];
     if !matches!(when_to_refresh, 0x01 | 0x02) {
         return Err(ParserError::ParseError(format!(
@@ -131,6 +128,11 @@ pub(crate) fn parse_route_refresh_orfs(
         let entry_bytes = &rest[3..3 + entries_len];
         rest = &rest[3 + entries_len..];
         if orf_type == 64 {
+            // Only the modeled Address Prefix ORF needs a known AFI; opaque
+            // ORF types stay raw for any AFI value.
+            let afi = Afi::try_from(afi).map_err(|_| {
+                ParserError::Unsupported(format!("Address Prefix ORF is not modeled for AFI {afi}"))
+            })?;
             let entries = parse_address_prefix_orfs(entry_bytes, afi)?;
             orf_blocks.push(RouteRefreshOrfBlock {
                 orf_type,

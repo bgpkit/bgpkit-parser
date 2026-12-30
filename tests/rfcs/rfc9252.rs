@@ -1269,3 +1269,40 @@ fn rfc9252_7_evpn_rt4_rejects_transposition() {
     let update = evpn_update(&evpn_nlri(4, &evpn_rt4_body()), &attr40);
     assert!(prefix_sid_warnings(&update.attributes).is_empty());
 }
+
+#[test]
+fn rfc9252_6_1_2_evpn_rt1_tag_zero_is_per_evi_function_length_bound() {
+    // VLAN-based / VLAN-bundle per-EVI Route Type 1 sets Ethernet Tag ID 0.
+    // TL=16 > FL=8 must be flagged by the per-EVI FL bound.
+    let mut body = vec![0u8; 10]; // ESI
+    body.extend_from_slice(&[0, 0, 0, 0]); // Ethernet Tag ID = 0
+    body.extend_from_slice(&[0, 0, 0x30]); // MPLS Label
+    let structure = sid_structure_tlv(32, 16, 8, 0, 16, 40);
+    let attr40 = prefix_sid_attr(&[service_tlv(
+        6,
+        &[sid_information_sub_tlv(
+            Ipv6Addr::UNSPECIFIED,
+            21,
+            Some(structure),
+        )],
+    )]);
+    let update = evpn_update(&evpn_nlri(1, &body), &attr40);
+    assert_warning(
+        &update.attributes,
+        "prefix_sid_invalid_sid_structure",
+        ValidationAction::None,
+    );
+
+    // Control: TL=8 <= FL=8 is clean.
+    let structure = sid_structure_tlv(32, 16, 8, 0, 8, 48);
+    let attr40 = prefix_sid_attr(&[service_tlv(
+        6,
+        &[sid_information_sub_tlv(
+            Ipv6Addr::UNSPECIFIED,
+            21,
+            Some(structure),
+        )],
+    )]);
+    let update = evpn_update(&evpn_nlri(1, &body), &attr40);
+    assert!(prefix_sid_warnings(&update.attributes).is_empty());
+}

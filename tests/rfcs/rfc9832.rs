@@ -479,15 +479,15 @@ fn rfc9832_11_3_2_1_26_prefix_sid_transposition_flagged_for_bgp_ct() {
     ));
 
     // Control: zero transposition offset and length is clean for BGP CT.
-    let mut attrs = origin_as_path_attrs();
-    attrs.extend_from_slice(&mp_reach_attr(1, 76, &[192, 0, 2, 1], &nlri));
+    let mut attrs = mp_reach_attr(1, 76, &[192, 0, 2, 1], &nlri);
+    attrs.extend_from_slice(&origin_as_path_attrs());
     attrs.extend_from_slice(&attr(0xc0, 40, &srv6_l3_service_tlv(0, 0)));
     let update = parse_update(&attrs);
-    assert!(!update
-        .attributes
-        .validation_warnings()
-        .iter()
-        .any(|w| w.code() == "classful_transport_prefix_sid_transposition"));
+    assert!(
+        update.attributes.validation_warnings().is_empty(),
+        "unexpected warnings: {:?}",
+        update.attributes.validation_warnings()
+    );
 }
 
 #[test]
@@ -598,4 +598,16 @@ fn rfc9832_6_2_ct_next_hop_with_nonzero_rd_is_flagged() {
             link_local: false,
         }
     ));
+}
+
+#[test]
+fn rfc9832_6_1_ct_encode_rejects_prefix_family_mismatch() {
+    // Parsed CT NLRI mutated to a mismatched AFI must not encode raw octets.
+    let rd = [0, 0, 0, 0, 0, 0, 0, 1];
+    let nlri = ct_nlri(&[100], rd, [192, 0, 2, 1]);
+    let update = ct_reach_update(&[nlri], &origin_as_path_attrs());
+    let mut reach = reach_nlri(&update);
+    reach.afi = Afi::Ipv6; // prefix stays IpNet::V4
+    let attribute = Attribute::from(AttributeValue::MpReachNlri(reach));
+    assert!(attribute.encode(AsnLength::Bits32).is_err());
 }

@@ -243,3 +243,63 @@ fn rfc8050_4_2_rib_generic_encode_rejects_subtype_mismatch() {
         );
     }
 }
+
+#[test]
+fn rfc8050_4_2_route_iterator_rejects_unsupported_rib_generic_family() {
+    use bgpkit_parser::ParserError;
+    let mut body = Vec::new();
+    body.extend_from_slice(&7u32.to_be_bytes());
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.push(133); // Flow-Spec
+    body.extend_from_slice(&[0x03, 0x03, 0x81, 0x06]);
+    body.extend_from_slice(&0u16.to_be_bytes());
+    // Peer index table first so the peer table is set.
+    let mut peer_table = PeerIndexTable::default();
+    peer_table
+        .add_peer(Peer::new(
+            Ipv4Addr::new(192, 0, 2, 1),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            Asn::new_32bit(64501),
+        ))
+        .unwrap();
+    let mut wire = MrtRecord {
+        common_header: CommonHeader {
+            timestamp: 1_700_000_000,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::PeerIndexTable as u16,
+            length: 0,
+        },
+        message: MrtMessage::TableDumpV2Message(TableDumpV2Message::PeerIndexTable(peer_table)),
+    }
+    .encode()
+    .unwrap()
+    .to_vec();
+    let header = CommonHeader {
+        timestamp: 1_700_000_001,
+        microsecond_timestamp: None,
+        entry_type: EntryType::TABLE_DUMP_V2,
+        entry_subtype: TableDumpV2Type::RibGeneric as u16,
+        length: body.len() as u32,
+    };
+    wire.extend_from_slice(&header.encode());
+    wire.extend_from_slice(&body);
+
+    let mut iter = BgpkitParser::from_reader(Cursor::new(wire)).into_fallible_route_iter();
+    let mut saw_unsupported = false;
+    let mut yielded_route = false;
+    for item in &mut iter {
+        match item {
+            Err(err) if matches!(err.error, ParserError::Unsupported(_)) => {
+                saw_unsupported = true;
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(_) => yielded_route = true,
+        }
+    }
+    assert!(saw_unsupported, "expected ParserError::Unsupported");
+    assert!(
+        !yielded_route,
+        "Flow-Spec RIB_GENERIC must not yield a route element"
+    );
+}

@@ -535,3 +535,66 @@ fn rfc10093_2_3_vpnv4_nhc_next_hop_match_is_clean() {
         attributes.validation_warnings()
     );
 }
+
+#[test]
+fn rfc10093_3_4_malformed_bgp_id_only_still_reports_attribute_error() {
+    // A BGPID TLV with a zero BGP Identifier is discarded and leaves the NHC
+    // with no characteristics: the generic attribute error must be emitted.
+    let mut attrs = clean_ipv4_attrs();
+    attrs.extend_from_slice(&nhc_attr(&nhc_value(
+        1,
+        1,
+        &[192, 0, 2, 254],
+        &[bgp_id_tlv([0, 0, 0, 0], 65000)],
+    )));
+    let update = parse_update(&attrs);
+    let warnings = update.attributes.validation_warnings();
+    assert!(warnings
+        .iter()
+        .any(|w| w.code() == "nhc_malformed_characteristic"));
+    assert!(
+        warnings.iter().any(|w| matches!(
+            w,
+            BgpValidationWarning::OptionalAttributeError {
+                attr_type: AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC,
+                ..
+            }
+        )),
+        "unexpected warnings: {warnings:?}"
+    );
+}
+
+#[test]
+fn rfc10093_2_3_link_local_only_nhc_mismatches_global_route_next_hop() {
+    // Route next hop is global 2001:db8::1; the NHC header carries a
+    // link-local-only next hop (with a BGPID TLV). The global parts differ.
+    let mut fe80 = vec![0u8; 16];
+    fe80[0] = 0xfe;
+    fe80[1] = 0x80;
+    fe80[15] = 1;
+    let mut global = vec![0u8; 16];
+    global[0] = 0x20;
+    global[1] = 0x01;
+    global[2] = 0x0d;
+    global[3] = 0xb8;
+    global[15] = 1;
+    let wire = {
+        let mut w = nhc_attr(&nhc_value(
+            2,
+            1,
+            &fe80,
+            &[bgp_id_tlv([192, 0, 2, 1], 65000)],
+        ));
+        w.extend_from_slice(&mp_reach_attr(2, 1, &global, &[]));
+        w
+    };
+    let attributes = parse_attrs(&wire, Some(Afi::Ipv6), Some(Safi::Unicast));
+    assert!(
+        attributes
+            .validation_warnings()
+            .iter()
+            .any(|w| matches!(w, BgpValidationWarning::NhcNextHopMismatch { .. })),
+        "unexpected warnings: {:?}",
+        attributes.validation_warnings()
+    );
+}

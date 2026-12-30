@@ -663,19 +663,7 @@ impl AsPath {
         }
         // RFC 6793 §6: remove AS_CONFED_SEQUENCE and AS_CONFED_SET segments from
         // AS4_PATH before the merge.
-        let as4_path = AsPath::from_segments(
-            as4path
-                .segments
-                .iter()
-                .filter(|segment| {
-                    !matches!(
-                        segment,
-                        AsPathSegment::ConfedSequence(_) | AsPathSegment::ConfedSet(_)
-                    )
-                })
-                .cloned()
-                .collect::<Vec<AsPathSegment>>(),
-        );
+        let as4_path = AsPath::without_confed_segments(as4path);
 
         // Keep route_len(AS_PATH) - route_len(AS4_PATH) AS numbers from the
         // leading part of the AS_PATH and prepend them to the AS4_PATH. The
@@ -733,7 +721,8 @@ impl AsPath {
         let aggregator_non_trans = aggregator_asn.is_some_and(|asn| asn.to_u32() != AS_TRANS);
         match (as_path, as4_path) {
             (None, None) => None,
-            (Some(path), None) | (None, Some(path)) => Some(path.clone()),
+            (Some(path), None) => Some(path.clone()),
+            (None, Some(as4_path)) => Some(AsPath::without_confed_segments(as4_path)),
             (Some(path), Some(as4_path)) => {
                 if aggregator_non_trans {
                     Some(path.clone())
@@ -742,6 +731,23 @@ impl AsPath {
                 }
             }
         }
+    }
+
+    /// A copy of this path with AS_CONFED_SEQUENCE and AS_CONFED_SET segments removed
+    /// (RFC 6793 §6).
+    pub fn without_confed_segments(path: &AsPath) -> AsPath {
+        AsPath::from_segments(
+            path.segments
+                .iter()
+                .filter(|segment| {
+                    !matches!(
+                        segment,
+                        AsPathSegment::ConfedSequence(_) | AsPathSegment::ConfedSet(_)
+                    )
+                })
+                .cloned()
+                .collect::<Vec<AsPathSegment>>(),
+        )
     }
 
     /// Iterate through the originating ASNs of this path. This functionality is provided for
