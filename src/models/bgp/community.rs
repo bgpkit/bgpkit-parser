@@ -202,6 +202,22 @@ impl ExtendedCommunity {
             _ => None,
         }
     }
+
+    /// The 24-bit ESI Label carried by an EVPN ESI Label Extended Community
+    /// (type 0x06, subtype 0x01; RFC 7432 §7.5).
+    ///
+    /// RFC 9252 §4 and §6.1.1 allow this field to carry a transposed part of
+    /// an SRv6 Service SID Argument. The EVPN sub-types other than MAC Mobility
+    /// are kept in the wire-preserving [`ExtendedCommunity::Raw`] form; this
+    /// accessor decodes the label from that form.
+    pub fn evpn_esi_label(&self) -> Option<u32> {
+        match self {
+            ExtendedCommunity::Raw(bytes) if bytes[0] == 0x06 && bytes[1] == 0x01 => {
+                Some(u32::from_be_bytes([0, bytes[5], bytes[6], bytes[7]]))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, Copy, Eq)]
