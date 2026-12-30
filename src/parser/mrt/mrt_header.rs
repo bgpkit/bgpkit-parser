@@ -3,10 +3,10 @@ use crate::ParserError;
 use bytes::Bytes;
 use std::io::Read;
 use zerocopy::big_endian::{U16, U32};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+use zerocopy::{Immutable, IntoBytes, KnownLayout};
 
 /// On-wire MRT common header layout (12 bytes, network byte order).
-#[derive(IntoBytes, FromBytes, KnownLayout, Immutable)]
+#[derive(IntoBytes, KnownLayout, Immutable)]
 #[repr(C)]
 struct RawMrtCommonHeader {
     timestamp: U32,
@@ -18,7 +18,7 @@ struct RawMrtCommonHeader {
 const _: () = assert!(size_of::<RawMrtCommonHeader>() == 12);
 
 /// On-wire MRT header with microseconds included (16 bytes, network byte order)
-#[derive(IntoBytes, FromBytes, KnownLayout, Immutable)]
+#[derive(IntoBytes, KnownLayout, Immutable)]
 #[repr(C)]
 struct RawMrtEtCommonHeader {
     timestamp: U32,
@@ -188,18 +188,16 @@ pub(crate) fn frame_common_header_captured<'a, T: Read>(
         ));
     }
 
-    // Single bounds check via zerocopy instead of four sequential cursor reads.
-    let raw = RawMrtCommonHeader::ref_from_bytes(&header.bytes[..12])
-        .expect("base_bytes is exactly 12 bytes with no alignment requirement");
-
-    let timestamp = raw.timestamp.get();
-    let entry_subtype = raw.entry_subtype.get();
+    let bytes = &header.bytes[..12];
+    let timestamp = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let entry_type_raw = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let entry_subtype = u16::from_be_bytes([bytes[6], bytes[7]]);
     // the length field does not include the length of the common header
-    let length = raw.length.get();
+    let length = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
 
     // The on-wire length counts every byte after the 12-byte base header, so it
     // frames the record even when the header contents are invalid.
-    let entry_type = match EntryType::try_from(raw.entry_type.get()) {
+    let entry_type = match EntryType::try_from(entry_type_raw) {
         Ok(entry_type) => entry_type,
         Err(error) => {
             return Ok(FramedHeaderRef {
@@ -231,12 +229,9 @@ pub(crate) fn frame_common_header_captured<'a, T: Read>(
                     "failed to fill whole buffer",
                 ));
             }
-            (
-                Some(u32::from_be_bytes(
-                    header.bytes[12..16].try_into().expect("four bytes"),
-                )),
-                length - 4,
-            )
+            let mut microsecond_bytes = [0u8; 4];
+            microsecond_bytes.copy_from_slice(&header.bytes[12..16]);
+            (Some(u32::from_be_bytes(microsecond_bytes)), length - 4)
         }
         _ => (None, length),
     };

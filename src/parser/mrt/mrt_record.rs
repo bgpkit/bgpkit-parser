@@ -12,9 +12,8 @@ use log::warn;
 use std::convert::TryFrom;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
-use std::str::FromStr;
 
 /// Raw MRT record containing the common header and unparsed message bytes.
 /// This allows for lazy parsing of the MRT message body, and provides
@@ -368,8 +367,8 @@ impl TryFrom<&BmpMessage> for MrtRecord {
         };
 
         let local_ip = match bmp_header.peer_ip {
-            IpAddr::V4(_) => IpAddr::from_str("0.0.0.0").unwrap(),
-            IpAddr::V6(_) => IpAddr::from_str("::").unwrap(),
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
         };
         let local_asn = match bmp_header.peer_asn.is_four_byte() {
             true => Asn::new_32bit(0),
@@ -427,6 +426,7 @@ mod tests {
     use crate::parser::mrt::messages::table_dump::encode_table_dump_batch;
     use std::io::Cursor;
     use std::net::Ipv4Addr;
+    use std::str::FromStr;
     use tempfile::tempdir;
 
     fn table_dump_message(prefix: &str) -> TableDumpMessage {

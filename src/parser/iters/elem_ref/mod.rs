@@ -325,7 +325,8 @@ pub(crate) fn next_batch<R: Read>(parser: &mut BgpkitParser<R>) -> NextBatch<'_>
                     };
                 }
                 let state = &mut parser.elem_view_state;
-                let peers = state.peers.as_deref().expect("checked peers is_some");
+                // Checked above; the empty fallback keeps the borrow local and cannot panic.
+                let peers = state.peers.as_deref().unwrap_or(&[]);
                 let entries_bytes = &state.body_buf[entries_offset..body_len];
                 return NextBatch::Rib(RecordElems::rib(
                     header,
@@ -536,10 +537,8 @@ pub(crate) fn next_record_elems_impl<R: Read>(
             body_len,
         } => {
             let state = &mut parser.elem_view_state;
-            let peers = state
-                .peers
-                .as_deref()
-                .expect("checked peers is_some before breaking");
+            // Checked before breaking out of the frame loop; the fallback cannot panic.
+            let peers = state.peers.as_deref().unwrap_or(&[]);
             let entries_bytes = &state.body_buf[entries_offset..body_len];
             Some(RecordElems::rib(
                 header,

@@ -5,5 +5,18 @@ use bgpkit_parser::parser::mrt::mrt_record::parse_mrt_record;
 
 fuzz_target!(|data: &[u8]| {
     let mut cursor = Cursor::new(data);
-    let _ = parse_mrt_record(&mut cursor);
+    // Drain the whole MRT stream so multi-record inputs reach every record decoder, not only
+    // the first record.
+    loop {
+        let before = cursor.position();
+        match parse_mrt_record(&mut cursor) {
+            Ok(record) => {
+                std::hint::black_box(record);
+            }
+            Err(_) => break,
+        }
+        if cursor.position() == before {
+            break;
+        }
+    }
 });

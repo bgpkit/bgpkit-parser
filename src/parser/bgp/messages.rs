@@ -17,10 +17,10 @@ use crate::parser::bgp::attributes::{
 use crate::parser::{encode_nlri_prefixes, parse_nlri_list_slice, ReadUtils};
 use log::warn;
 use zerocopy::big_endian::{U16, U32};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+use zerocopy::{Immutable, IntoBytes, KnownLayout};
 
 /// On-wire BGP OPEN fixed header layout (10 bytes, network byte order).
-#[derive(IntoBytes, FromBytes, KnownLayout, Immutable)]
+#[derive(IntoBytes, KnownLayout, Immutable)]
 #[repr(C)]
 struct RawBgpOpenHeader {
     version: u8,
@@ -34,7 +34,7 @@ const _: () = assert!(size_of::<RawBgpOpenHeader>() == 10);
 
 /// On-wire BGP ROUTE-REFRESH fixed body layout (4 bytes, network byte order).
 /// RFC 2918; the reserved byte carries the message subtype per RFC 7313.
-#[derive(IntoBytes, FromBytes, KnownLayout, Immutable)]
+#[derive(IntoBytes, KnownLayout, Immutable)]
 #[repr(C)]
 struct RawRouteRefreshHeader {
     afi: U16,
@@ -218,14 +218,10 @@ pub fn parse_bgp_route_refresh_message(
     input.has_n_remaining(4)?;
     let mut header_bytes = [0u8; 4];
     input.copy_to_slice(&mut header_bytes);
-    // Single bounds check via zerocopy instead of three sequential cursor reads.
-    let raw = RawRouteRefreshHeader::ref_from_bytes(&header_bytes)
-        .expect("header_bytes is exactly 4 bytes with no alignment requirement");
-
     Ok(BgpRouteRefreshMessage {
-        afi: raw.afi.get(),
-        subtype: raw.subtype,
-        safi: raw.safi,
+        afi: u16::from_be_bytes([header_bytes[0], header_bytes[1]]),
+        subtype: header_bytes[2],
+        safi: header_bytes[3],
         data: input.split_to(input.remaining()).to_vec(),
     })
 }
@@ -307,15 +303,16 @@ pub fn parse_bgp_open_message(input: &mut Bytes) -> Result<BgpOpenMessage, Parse
     input.has_n_remaining(10)?;
     let mut header_bytes = [0u8; 10];
     input.copy_to_slice(&mut header_bytes);
-    // Single bounds check via zerocopy instead of five sequential cursor reads.
-    let raw = RawBgpOpenHeader::ref_from_bytes(&header_bytes)
-        .expect("header_bytes is exactly 10 bytes with no alignment requirement");
-
-    let version = raw.version;
-    let asn = Asn::new_16bit(raw.asn.get());
-    let hold_time = raw.hold_time.get();
-    let bgp_identifier = Ipv4Addr::from(raw.bgp_identifier.get());
-    let mut opt_params_len: u16 = raw.opt_params_len as u16;
+    let version = header_bytes[0];
+    let asn = Asn::new_16bit(u16::from_be_bytes([header_bytes[1], header_bytes[2]]));
+    let hold_time = u16::from_be_bytes([header_bytes[3], header_bytes[4]]);
+    let bgp_identifier = Ipv4Addr::new(
+        header_bytes[5],
+        header_bytes[6],
+        header_bytes[7],
+        header_bytes[8],
+    );
+    let mut opt_params_len: u16 = header_bytes[9] as u16;
 
     let mut extended_length = false;
     let mut first = true;
@@ -938,8 +935,9 @@ impl BgpUpdateMessage {
             return false;
         }
 
-        // has only one attribute, check if it is withdrawal attribute
-        if let AttributeValue::MpUnreachNlri(nlri) = &self.attributes.inner.first().unwrap().value {
+        // has exactly one attribute (empty and >1 returned above), check if it is the
+        // withdrawal attribute
+        if let AttributeValue::MpUnreachNlri(nlri) = &self.attributes.inner[0].value {
             // Every family's collection has to be empty: an EVPN withdrawal
             // carries its routes in `evpn_nlris`, not in `prefixes`.
             if nlri.is_empty() {

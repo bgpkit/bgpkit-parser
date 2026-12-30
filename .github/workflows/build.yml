@@ -142,3 +142,34 @@ jobs:
         run: cargo install cargo-msrv --locked
       - name: Verify MSRV
         run: cargo msrv verify
+
+  semver:
+    name: SemVer
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      - name: Check the public API against the base commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Baseline on the git base of this change: the gate reports API breaks the change itself
+          # introduces. A release-tag baseline would flag breaks already merged in an unreleased
+          # 0.x cycle (and a second breaking PR compares equal versions), so it is not used here.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "baseline ${base} is not in this checkout; skipping"
+            exit 0
+          fi
+          cargo semver-checks check-release --baseline-rev "${base}"

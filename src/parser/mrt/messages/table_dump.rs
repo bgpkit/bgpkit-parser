@@ -121,9 +121,7 @@ fn parse_table_dump_entry(
         Afi::LinkState | Afi::L2vpn => {
             // Neither Link-State nor EVPN uses traditional prefixes, but we need
             // a placeholder; use 0.0.0.0/0.
-            Ok(ipnet::IpNet::V4(
-                ipnet::Ipv4Net::new(std::net::Ipv4Addr::new(0, 0, 0, 0), 0).unwrap(),
-            ))
+            Ok(ipnet::IpNet::V4(ipnet::Ipv4Net::default()))
         }
     }?;
 
