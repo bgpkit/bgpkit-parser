@@ -1,0 +1,14 @@
+//! Per-RFC wire-level conformance tests.
+//!
+//! Cargo does not treat `.rs` files under `tests/rfcs/` as separate test targets, so
+//! every per-RFC module is declared here and the whole RFC suite runs as one
+//! `rfcs` target: `cargo test --test rfcs -- rfc7607` filters to one RFC.
+//!
+//! Each `rfcXXXX.rs` module builds minimal wire bytes with `common` helpers, feeds
+//! them to the public parser entry points, and asserts the parsed values and the
+//! emitted `BgpValidationWarning` codes/actions. Test names carry the clause id
+//! (`rfc9012_3_1_4_egress_endpoint_ipv4`) so the clause ledger, the
+//! `validation_rules()` metadata and the tests join by id.
+
+mod common;
+mod rfc7607;

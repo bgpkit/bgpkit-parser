@@ -1,0 +1,138 @@
+//! Wire-building helpers shared by the per-RFC test modules.
+//!
+//! These build minimal BGP messages (and BGP4MP/MRT wrappers around them) from
+//! hand-selected field values so a test shows exactly which wire condition it
+//! exercises. The production parser is the only decoder under test; nothing
+//! here re-implements parsing.
+
+#![allow(dead_code)]
+
+use bgpkit_parser::models::*;
+
+/// A valid 2-octet ASN used as the control value in wire fixtures.
+pub const VALID_AS: u16 = 64512;
+
+/// 16-octet BGP marker followed by length, type and body.
+pub fn bgp_message_wire(msg_type: BgpMessageType, body: &[u8]) -> Vec<u8> {
+    let mut wire = vec![0xff; 16];
+    wire.extend_from_slice(&((19 + body.len()) as u16).to_be_bytes());
+    wire.push(msg_type as u8);
+    wire.extend_from_slice(body);
+    wire
+}
+
+/// OPEN body with version 4, the given My AS, Hold Time 180, identifier
+/// 192.0.2.1 and no optional parameters.
+pub fn open_body(asn: u16) -> Vec<u8> {
+    open_body_with(4, asn, 180, [192, 0, 2, 1], &[])
+}
+
+/// OPEN body with explicit fields; `optional_params` starts with the
+/// Optional Parameters Length octet in the returned body.
+pub fn open_body_with(
+    version: u8,
+    asn: u16,
+    hold_time: u16,
+    bgp_id: [u8; 4],
+    optional_params: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(10 + optional_params.len());
+    body.push(version);
+    body.extend_from_slice(&asn.to_be_bytes());
+    body.extend_from_slice(&hold_time.to_be_bytes());
+    body.extend_from_slice(&bgp_id);
+    body.push(optional_params.len() as u8);
+    body.extend_from_slice(optional_params);
+    body
+}
+
+/// OPEN message wire bytes with the given My AS.
+pub fn open_message_wire(asn: u16) -> Vec<u8> {
+    bgp_message_wire(BgpMessageType::OPEN, &open_body(asn))
+}
+
+/// One OPTIONAL PARAMETER (type 2, Capabilities) carrying the given capabilities.
+pub fn capabilities_param(caps: &[&[u8]]) -> Vec<u8> {
+    let mut inner = Vec::new();
+    for cap in caps {
+        inner.extend_from_slice(cap);
+    }
+    let mut param = Vec::with_capacity(2 + inner.len());
+    param.push(2); // Optional Parameter Type: Capabilities
+    param.push(inner.len() as u8);
+    param.extend_from_slice(&inner);
+    param
+}
+
+/// One path attribute with a 1-octet length field.
+pub fn attr(flags: u8, type_code: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + value.len());
+    out.push(flags);
+    out.push(type_code);
+    out.push(value.len() as u8);
+    out.extend_from_slice(value);
+    out
+}
+
+/// One path attribute with an extended (2-octet) length field; sets the
+/// Extended Length flag on the flags octet.
+pub fn attr_ext(flags: u8, type_code: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + value.len());
+    out.push(flags | 0x10);
+    out.push(type_code);
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value);
+    out
+}
+
+/// BGP UPDATE body from withdrawn bytes, attribute bytes and NLRI bytes.
+pub fn update_body(withdrawn: &[u8], attrs: &[u8], announced: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&(withdrawn.len() as u16).to_be_bytes());
+    msg.extend_from_slice(withdrawn);
+    msg.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+    msg.extend_from_slice(attrs);
+    msg.extend_from_slice(announced);
+    msg
+}
+
+/// BGP UPDATE message wire bytes.
+pub fn update_message_wire(withdrawn: &[u8], attrs: &[u8], announced: &[u8]) -> Vec<u8> {
+    bgp_message_wire(
+        BgpMessageType::UPDATE,
+        &update_body(withdrawn, attrs, announced),
+    )
+}
+
+/// Wrap one BGP message in a BGP4MP MessageAs4 MRT record.
+pub fn bgp4mp_message_wire(bgp_message: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&64496u32.to_be_bytes());
+    body.extend_from_slice(&64497u32.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&[192, 0, 2, 1]);
+    body.extend_from_slice(&[192, 0, 2, 2]);
+    body.extend_from_slice(bgp_message);
+
+    let header = CommonHeader {
+        timestamp: 1_700_000_000,
+        microsecond_timestamp: None,
+        entry_type: EntryType::BGP4MP,
+        entry_subtype: Bgp4MpType::MessageAs4 as u16,
+        length: body.len() as u32,
+    };
+    let mut wire = header.encode().to_vec();
+    wire.extend_from_slice(&body);
+    wire
+}
+
+/// Wrap an OPEN message with the given My AS in a BGP4MP MessageAs4 record.
+pub fn bgp4mp_open_wire(asn: u16) -> Vec<u8> {
+    bgp4mp_message_wire(&open_message_wire(asn))
+}
+
+/// Wrap an UPDATE message in a BGP4MP MessageAs4 record.
+pub fn bgp4mp_update_wire(withdrawn: &[u8], attrs: &[u8], announced: &[u8]) -> Vec<u8> {
+    bgp4mp_message_wire(&update_message_wire(withdrawn, attrs, announced))
+}
