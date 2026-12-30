@@ -225,8 +225,9 @@ pub(crate) fn validate_mp_next_hop(
                 }
             }
             // A 4-octet IPv4 next hop is the pre-existing <1/128>/<1/129>
-            // mode the parser decodes as IPv4. VPN-IPv4 next hops (12 octets)
-            // do not decode and surface as attribute parse errors.
+            // mode the parser decodes as IPv4. 12-octet VPN-IPv4 next hops
+            // decode only for Classful Transport (SAFI 76); for SAFI 128/129
+            // they do not decode and surface as attribute parse errors.
             NextHopAddress::Ipv4(_) | NextHopAddress::VpnIpv4(_, _) => {}
         },
         _ => {}

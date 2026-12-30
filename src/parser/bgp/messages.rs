@@ -8,11 +8,10 @@ use crate::error::{
     check_max, BgpValidationResult, BgpValidationWarning, EncodingError, ParserError,
     ValidationAction,
 };
+use crate::models::capabilities::BgpCapabilityType;
+#[cfg(test)]
 use crate::models::capabilities::{
-    AddPathCapability, BgpCapabilityType, BgpExtendedMessageCapability, BgpRoleCapability,
-    BgpsecCapability, EnhancedRouteRefreshCapability, ExtendedNextHopCapability,
-    FourOctetAsCapability, GracefulRestartCapability, LongLivedGracefulRestartCapability,
-    MultiprotocolExtensionsCapability, RouteRefreshCapability,
+    AddPathCapability, BgpExtendedMessageCapability, FourOctetAsCapability, RouteRefreshCapability,
 };
 use crate::models::error::BgpError;
 use crate::parser::bgp::attributes::{
@@ -339,56 +338,13 @@ pub fn parse_capability_tlvs(param_data: &mut Bytes) -> Result<Vec<Capability>, 
         let capability_data = param_data.read_n_bytes(len as usize)?;
         let capability_type = BgpCapabilityType::from(code);
 
-        // Parse specific capability types with fallback to raw bytes
-        macro_rules! parse_capability {
-            ($parser:path, $variant:ident) => {
-                match $parser(Bytes::from(capability_data.clone())) {
-                    Ok(parsed) => CapabilityValue::$variant(parsed),
-                    Err(_) => CapabilityValue::Raw(capability_data),
-                }
-            };
-        }
-
-        let capability_value = match capability_type {
-            BgpCapabilityType::MULTIPROTOCOL_EXTENSIONS_FOR_BGP_4 => {
-                parse_capability!(
-                    MultiprotocolExtensionsCapability::parse,
-                    MultiprotocolExtensions
-                )
-            }
-            BgpCapabilityType::ROUTE_REFRESH_CAPABILITY_FOR_BGP_4 => {
-                parse_capability!(RouteRefreshCapability::parse, RouteRefresh)
-            }
-            BgpCapabilityType::EXTENDED_NEXT_HOP_ENCODING => {
-                parse_capability!(ExtendedNextHopCapability::parse, ExtendedNextHop)
-            }
-            BgpCapabilityType::GRACEFUL_RESTART_CAPABILITY => {
-                parse_capability!(GracefulRestartCapability::parse, GracefulRestart)
-            }
-            BgpCapabilityType::SUPPORT_FOR_4_OCTET_AS_NUMBER_CAPABILITY => {
-                parse_capability!(FourOctetAsCapability::parse, FourOctetAs)
-            }
-            BgpCapabilityType::ADD_PATH_CAPABILITY => {
-                parse_capability!(AddPathCapability::parse, AddPath)
-            }
-            BgpCapabilityType::BGP_ROLE => {
-                parse_capability!(BgpRoleCapability::parse, BgpRole)
-            }
-            BgpCapabilityType::BGP_EXTENDED_MESSAGE => {
-                parse_capability!(BgpExtendedMessageCapability::parse, BgpExtendedMessage)
-            }
-            BgpCapabilityType::ENHANCED_ROUTE_REFRESH_CAPABILITY => {
-                parse_capability!(EnhancedRouteRefreshCapability::parse, EnhancedRouteRefresh)
-            }
-            BgpCapabilityType::BGPSEC_CAPABILITY => {
-                parse_capability!(BgpsecCapability::parse, Bgpsec)
-            }
-            BgpCapabilityType::LONG_LIVED_GRACEFUL_RESTART_CAPABILITY => {
-                parse_capability!(
-                    LongLivedGracefulRestartCapability::parse,
-                    LongLivedGracefulRestart
-                )
-            }
+        // Parse recognized capability types through the shared dispatch helper
+        // with fallback to raw bytes.
+        let capability_value = match crate::models::capabilities::parse_known_capability(
+            code,
+            Bytes::from(capability_data.clone()),
+        ) {
+            Some(Ok(parsed)) => parsed,
             _ => CapabilityValue::Raw(capability_data),
         };
 

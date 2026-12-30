@@ -286,6 +286,49 @@ impl BgpOpenMessage {
     pub fn validation_warnings(&self) -> Vec<crate::error::BgpValidationWarning> {
         use crate::error::BgpValidationWarning;
         let mut warnings = Vec::new();
+        let mut peer_as_zero = self.asn.to_u32() == 0;
+        let mut capabilities_parameter_count = 0usize;
+        let mut capability_instances: Vec<(u8, &Capability)> = Vec::new();
+        let mut add_path_count = 0usize;
+        let mut roles: Vec<u8> = Vec::new();
+        let mut unsupported_params: Vec<u8> = Vec::new();
+        for param in &self.opt_params {
+            if param.param_type != 2 {
+                unsupported_params.push(param.param_type);
+            } else {
+                capabilities_parameter_count += 1;
+            }
+            if let ParamValue::Capacities(capabilities) = &param.param_value {
+                for capability in capabilities {
+                    let code: u8 = capability.ty.into();
+                    match code {
+                        65 => {
+                            if let CapabilityValue::FourOctetAs(cap) = &capability.value {
+                                if cap.asn == 0 {
+                                    peer_as_zero = true;
+                                }
+                            }
+                        }
+                        69 => add_path_count += 1,
+                        _ => {}
+                    }
+                    if param.param_type != 2 {
+                        continue;
+                    }
+                    capability_instances.push((code, capability));
+                    if code == 9 {
+                        match &capability.value {
+                            CapabilityValue::BgpRole(role) => roles.push(role.role as u8),
+                            // A code-9 capability whose value failed typed parsing is kept
+                            // raw; a one-octet value (e.g. unassigned role 5-255) still
+                            // carries a Role value for duplicate detection.
+                            CapabilityValue::Raw(bytes) if bytes.len() == 1 => roles.push(bytes[0]),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         if self.version != 4 {
             warnings.push(BgpValidationWarning::OpenUnsupportedVersion {
                 version: self.version,
@@ -293,21 +336,6 @@ impl BgpOpenMessage {
         }
         if self.bgp_identifier.is_unspecified() {
             warnings.push(BgpValidationWarning::OpenBgpIdentifierZero);
-        }
-        let mut peer_as_zero = self.asn.to_u32() == 0;
-        for param in &self.opt_params {
-            let ParamValue::Capacities(capabilities) = &param.param_value else {
-                continue;
-            };
-            for capability in capabilities {
-                if capability.ty == BgpCapabilityType::SUPPORT_FOR_4_OCTET_AS_NUMBER_CAPABILITY {
-                    if let CapabilityValue::FourOctetAs(cap) = &capability.value {
-                        if cap.asn == 0 {
-                            peer_as_zero = true;
-                        }
-                    }
-                }
-            }
         }
         if peer_as_zero {
             warnings.push(BgpValidationWarning::OpenMyAsZero);
@@ -317,40 +345,10 @@ impl BgpOpenMessage {
                 hold_time: self.hold_time,
             });
         }
-        let capability_count = self
-            .opt_params
-            .iter()
-            .filter_map(|param| match &param.param_value {
-                ParamValue::Capacities(capabilities) => Some(capabilities.as_slice()),
-                ParamValue::Raw(_) => None,
-            })
-            .flatten()
-            .filter(|capability| capability.ty == BgpCapabilityType::ADD_PATH_CAPABILITY)
-            .count();
-        if capability_count > 1 {
-            warnings.push(BgpValidationWarning::MultipleAddPathCapabilities { capability_count });
-        }
-        let mut roles: Vec<u8> = Vec::new();
-        for param in &self.opt_params {
-            if param.param_type != 2 {
-                continue;
-            }
-            let ParamValue::Capacities(capabilities) = &param.param_value else {
-                continue;
-            };
-            for capability in capabilities {
-                if capability.ty != BgpCapabilityType::BGP_ROLE {
-                    continue;
-                }
-                match &capability.value {
-                    CapabilityValue::BgpRole(role) => roles.push(role.role as u8),
-                    // A code-9 capability whose value failed typed parsing is kept
-                    // raw; a one-octet value (e.g. unassigned role 5-255) still
-                    // carries a Role value for duplicate detection.
-                    CapabilityValue::Raw(bytes) if bytes.len() == 1 => roles.push(bytes[0]),
-                    _ => {}
-                }
-            }
+        if add_path_count > 1 {
+            warnings.push(BgpValidationWarning::MultipleAddPathCapabilities {
+                capability_count: add_path_count,
+            });
         }
         if let Some(&first) = roles.first() {
             if roles.iter().all(|&role| role == first) {
@@ -361,26 +359,8 @@ impl BgpOpenMessage {
                 warnings.push(BgpValidationWarning::ConflictingRoleCapabilities { roles });
             }
         }
-
-        // RFC 4271bis §8.3 / RFC 4271 §6.2: an optional parameter type other
-        // than Capabilities (2) is an unrecognized parameter. RFC 9072's
-        // extended-length marker (255) is consumed before this list only in
-        // the first position, so a later type-255 parameter lands here too.
-        let mut capabilities_parameter_count = 0usize;
-        let mut capability_instances: Vec<(u8, &Capability)> = Vec::new();
-        for param in &self.opt_params {
-            if param.param_type != 2 {
-                warnings.push(BgpValidationWarning::UnsupportedOptionalParameter {
-                    parameter_type: param.param_type,
-                });
-                continue;
-            }
-            capabilities_parameter_count += 1;
-            if let ParamValue::Capacities(capabilities) = &param.param_value {
-                for capability in capabilities {
-                    capability_instances.push((capability.ty.into(), capability));
-                }
-            }
+        for parameter_type in unsupported_params {
+            warnings.push(BgpValidationWarning::UnsupportedOptionalParameter { parameter_type });
         }
         // RFC 4271bis §5.2.2.1: the Capabilities Optional Parameter MUST occur
         // only once; receivers must accept multiple instances.

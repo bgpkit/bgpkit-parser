@@ -65,7 +65,6 @@ pub(crate) use crate::parser::bgp::attributes::attr_16_25_extended_communities::
     parse_ipv6_extended_community as parse_ipv6_extended_communities_attribute,
     parse_ipv6_extended_community_one,
 };
-pub use crate::parser::bgp::attributes::attr_23_tunnel_encap::parse_tunnel_encapsulation_attribute;
 use crate::parser::bgp::attributes::attr_23_tunnel_encap::{
     encode_tunnel_encapsulation_attribute, parse_tunnel_encapsulation_attribute_with_context,
 };
@@ -1111,20 +1110,22 @@ pub fn parse_attributes(
         None,
         |value, flag| inner.push(Attribute { value, flag }),
     )?;
-    if inner
-        .iter()
-        .any(|attribute| matches!(attribute.value, AttributeValue::DomainPath(_)))
-    {
+    // The wire walker already recorded every attribute type code in `attr_mask`,
+    // so the post-parse family/NHC/community checks run only for attribute types
+    // that are present instead of rescanning `inner` on every parsed message.
+    let mask0 = attr_mask[0];
+    let has_attr = |ty: AttrType| {
+        let code = u8::from(ty);
+        code < 64 && (mask0 & (1u64 << code)) != 0
+    };
+    if has_attr(AttrType::BGP_DOMAIN_PATH) {
         let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
         let families = DomainPathFamilies::from_attributes(&inner, declared);
         if let Some(warning) = domain_path_family_warning(families) {
             validation_warnings.push(warning);
         }
     }
-    if inner
-        .iter()
-        .any(|attribute| matches!(attribute.value, AttributeValue::BgpPrefixSid(_)))
-    {
+    if has_attr(AttrType::BGP_PREFIX_SID) {
         let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
         let context = PrefixSidRouteContext::from_attributes(&inner, declared);
         for attribute in &inner {
@@ -1133,20 +1134,13 @@ pub fn parse_attributes(
             }
         }
     }
-    if inner
-        .iter()
-        .any(|attribute| matches!(attribute.value, AttributeValue::Nhc(_)))
-    {
+    if has_attr(AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC) {
         let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
         validation_warnings.extend(nhc_attribute_warnings(&inner, declared));
     }
-    if inner.iter().any(|attribute| {
-        matches!(
-            attribute.value,
-            AttributeValue::ExtendedCommunities(_)
-                | AttributeValue::Ipv6AddressSpecificExtendedCommunities(_)
-        )
-    }) {
+    if has_attr(AttrType::EXTENDED_COMMUNITIES)
+        || has_attr(AttrType::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES)
+    {
         validation_warnings.extend(extended_community_attribute_warnings(&inner));
     }
 
@@ -1420,65 +1414,28 @@ where
                     Ok(AttributeValue::Development(value))
                 }
                 AttrType::ONLY_TO_CUSTOMER => parse_only_to_customer(attr_data),
-                AttrType::AIGP => {
-                    let mut aigp_warnings = Vec::new();
-                    let parsed = parse_aigp(attr_data, &mut aigp_warnings);
-                    for warning in aigp_warnings {
-                        validation.add_warning(warning);
-                    }
-                    parsed
-                }
+                AttrType::AIGP => parse_aigp(attr_data, &mut validation.warnings),
                 AttrType::TUNNEL_ENCAPSULATION => {
-                    let mut tunnel_warnings = Vec::new();
-                    let parsed = parse_tunnel_encapsulation_attribute_with_context(
+                    parse_tunnel_encapsulation_attribute_with_context(
                         attr_data,
                         afi,
                         safi,
-                        &mut tunnel_warnings,
-                    );
-                    for warning in tunnel_warnings {
-                        validation.add_warning(warning);
-                    }
-                    parsed
+                        &mut validation.warnings,
+                    )
                 }
                 AttrType::TRAFFIC_ENGINEERING => parse_traffic_engineering(attr_data),
                 AttrType::BGP_LS_ATTRIBUTE => parse_link_state_attribute(attr_data),
                 AttrType::BGP_DOMAIN_PATH => parse_domain_path(attr_data),
-                AttrType::BGPSEC_PATH => {
-                    let mut bgpsec_warnings = Vec::new();
-                    let parsed = parse_bgpsec_path(attr_data, &mut bgpsec_warnings);
-                    for warning in bgpsec_warnings {
-                        validation.add_warning(warning);
-                    }
-                    parsed
-                }
+                AttrType::BGPSEC_PATH => parse_bgpsec_path(attr_data, &mut validation.warnings),
                 AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC => {
-                    let mut nhc_warnings = Vec::new();
-                    let parsed = parse_nhc(attr_data, &mut nhc_warnings);
-                    for warning in nhc_warnings {
-                        validation.add_warning(warning);
-                    }
-                    parsed
+                    parse_nhc(attr_data, &mut validation.warnings)
                 }
                 AttrType::SFP_ATTRIBUTE => parse_sfp(attr_data),
                 AttrType::BFD_DISCRIMINATOR => parse_bfd_discriminator(attr_data),
                 AttrType::BGP_PREFIX_SID => {
-                    let mut prefix_sid_warnings = Vec::new();
-                    let parsed =
-                        parse_bgp_prefix_sid_with_warnings(attr_data, &mut prefix_sid_warnings);
-                    for warning in prefix_sid_warnings {
-                        validation.add_warning(warning);
-                    }
-                    parsed
+                    parse_bgp_prefix_sid_with_warnings(attr_data, &mut validation.warnings)
                 }
-                AttrType::BIER => {
-                    let mut bier_warnings = Vec::new();
-                    let parsed = parse_bier(attr_data, &mut bier_warnings);
-                    for warning in bier_warnings {
-                        validation.add_warning(warning);
-                    }
-                    parsed
-                }
+                AttrType::BIER => parse_bier(attr_data, &mut validation.warnings),
                 _ => Err(ParserError::Unsupported(format!(
                     "unsupported attribute type: {attr_type:?}"
                 ))),
@@ -1577,11 +1534,7 @@ where
 /// classic IPv4 unicast NLRI without MP_REACH_NLRI: the attribute section was
 /// decoded before the NLRI family was known, so the family is (1, 1) here.
 pub(crate) fn validate_prefix_sid_classic_nlri(attributes: &mut crate::models::Attributes) {
-    if !attributes
-        .inner
-        .iter()
-        .any(|attribute| matches!(attribute.value, AttributeValue::BgpPrefixSid(_)))
-    {
+    if !attributes.has_attr(AttrType::BGP_PREFIX_SID) {
         return;
     }
     let context = PrefixSidRouteContext::from_attributes(&attributes.inner, Some((1, 1)));

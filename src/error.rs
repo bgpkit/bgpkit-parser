@@ -844,9 +844,9 @@ pub enum BgpValidationWarning {
     /// A BMP Loc-RIB Peer Down Notification does not use reason code 6
     /// (RFC 9069 §5.3).
     BmpLocalRibPeerDownInvalidReason { reason: u8 },
-    /// A BMP Route Monitoring message conveys a locally sourced route (empty
-    /// AS_PATH) with a Peer Type other than the Loc-RIB Instance Peer Type
-    /// (RFC 9069 §4.2).
+    /// A BMP Route Monitoring message conveys a locally sourced route
+    /// (RFC 7854 §8.2 local-origin header) with a Peer Type other than the
+    /// Loc-RIB Instance Peer Type (RFC 9069 §4.2).
     BmpLocallySourcedRouteNotLocalRib,
     /// An Address Prefix ORF entry (ROUTE-REFRESH, ORF-Type 64) carries a
     /// Maxlen greater than the maximum host address length of the message's
@@ -1958,21 +1958,7 @@ impl BgpValidationWarning {
                 actual_flags,
                 ..
             } if (*actual_flags & 0x40) != 0 => ValidationAction::AttributeDiscard,
-            // RFC 7606 §3(c) (attribute flags error), §3(e) & §4 (malformed attribute
-            // list / length overrun / trailing header fragment), plus well-known
-            // attribute and AS_PATH errors: treat-as-withdraw.
-            BgpValidationWarning::AttributeFlagsError { .. }
-            | BgpValidationWarning::MalformedAttributeList { .. }
-            | BgpValidationWarning::MissingWellKnownAttribute { .. }
-            | BgpValidationWarning::UnrecognizedWellKnownAttribute { .. }
-            | BgpValidationWarning::InvalidOriginAttribute { .. }
-            | BgpValidationWarning::InvalidNextHopAttribute { .. }
-            | BgpValidationWarning::MalformedAsPath { .. }
-            | BgpValidationWarning::AsPathContainsAs0
-            | BgpValidationWarning::AsPathContainsAsSet { .. }
-            | BgpValidationWarning::AsPathContainsConfedSet { .. } => {
-                ValidationAction::TreatAsWithdraw
-            }
+            BgpValidationWarning::AttributeFlagsError { .. } => ValidationAction::TreatAsWithdraw,
             BgpValidationWarning::DuplicateAttribute { attr_type } => match attr_type {
                 // RFC 7606 §3(g): duplicate MP_REACH_NLRI or MP_UNREACH_NLRI is fatal.
                 AttrType::MP_REACHABLE_NLRI | AttrType::MP_UNREACHABLE_NLRI => {
@@ -1980,146 +1966,17 @@ impl BgpValidationWarning {
                 }
                 _ => ValidationAction::AttributeDiscard,
             },
-            BgpValidationWarning::As4PathContainsAs0
-            | BgpValidationWarning::AggregatorContainsAs0 { .. } => {
-                ValidationAction::AttributeDiscard
-            }
-            BgpValidationWarning::InvalidNetworkField { .. }
-            | BgpValidationWarning::InvalidRouteRefreshLength { .. }
-            | BgpValidationWarning::OpenMyAsZero
-            | BgpValidationWarning::OpenHoldTimeUnacceptable { .. }
-            | BgpValidationWarning::OpenUnsupportedVersion { .. }
-            | BgpValidationWarning::OpenBgpIdentifierZero
-            | BgpValidationWarning::ConflictingRoleCapabilities { .. }
-            | BgpValidationWarning::MessageHeaderConnectionNotSynchronized
-            | BgpValidationWarning::UnsupportedOptionalParameter { .. }
-            | BgpValidationWarning::MalformedCapabilityValue { .. } => {
-                ValidationAction::SessionReset
-            }
             BgpValidationWarning::MalformedNlri { nlri_type, .. } => match *nlri_type {
                 "mp_reach" | "mp_unreach" => ValidationAction::AfiSafiDisable,
                 _ => ValidationAction::SessionReset,
             },
-            BgpValidationWarning::UnknownRouteRefreshSubtype { .. }
-            | BgpValidationWarning::DuplicateRoleCapability { .. }
-            | BgpValidationWarning::MpAttributeNotFirst { .. }
-            | BgpValidationWarning::MultipleNlriCarriers { .. }
-            | BgpValidationWarning::MultipleAddPathCapabilities { .. }
-            | BgpValidationWarning::DuplicateCapability { .. }
-            | BgpValidationWarning::MultipleCapabilitiesParameters { .. }
-            | BgpValidationWarning::MultipleGracefulRestartCapabilities { .. }
-            | BgpValidationWarning::MessageHeaderLengthTooLarge { .. }
-            | BgpValidationWarning::MessageHeaderLengthMismatch { .. }
-            | BgpValidationWarning::NextHopWithMpReach
-            | BgpValidationWarning::NextHopWithoutLegacyNlri
-            | BgpValidationWarning::BmpMissingRequiredTlv { .. }
-            | BgpValidationWarning::BmpRouteMirroringNoTlvs
-            | BgpValidationWarning::BmpRouteMirroringErroredPduWithoutBgpMessage
-            | BgpValidationWarning::BmpStatsReportEmpty
-            | BgpValidationWarning::ReservedAttributeFlags { .. }
-            | BgpValidationWarning::TrailingBitsNonZero { .. }
-            | BgpValidationWarning::NextHopWithOnlyMpReach
-            | BgpValidationWarning::TunnelEncapMalformedEgressEndpoint { .. }
-            | BgpValidationWarning::TunnelEncapMalformedSubTlv { .. }
-            | BgpValidationWarning::TunnelEncapDuplicateSubTlv { .. }
-            | BgpValidationWarning::TunnelEncapDisregardedSubTlv { .. }
-            | BgpValidationWarning::FlowSpecNonRecommendedValueLength { .. }
-            | BgpValidationWarning::PrefixSidTlvIgnoredForFamily { .. }
-            | BgpValidationWarning::PrefixSidDuplicateTlv { .. }
-            | BgpValidationWarning::PrefixSidInvalidSidStructure { .. }
-            | BgpValidationWarning::PrefixSidIgnoredSidWithArguments { .. } => {
-                ValidationAction::None
-            }
-            BgpValidationWarning::PrefixSidMissingLabelIndex
-            | BgpValidationWarning::PrefixSidMalformedTlv { .. } => {
-                ValidationAction::AttributeDiscard
-            }
-            BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv { .. } => {
-                ValidationAction::TreatAsWithdraw
-            }
-            BgpValidationWarning::BierEncapSubTlvIgnored { .. }
-            | BgpValidationWarning::BierEncapSubTlvsIgnored { .. }
-            | BgpValidationWarning::BierTlvIgnored { .. }
-            | BgpValidationWarning::BierDuplicateNexthopSubTlv { .. }
-            | BgpValidationWarning::NhcDuplicateCharacteristic { .. }
-            | BgpValidationWarning::NhcCharacteristicsOutOfOrder
-            | BgpValidationWarning::NhcNextHopLessNlri { .. }
-            | BgpValidationWarning::NhcMalformedCharacteristic { .. }
-            | BgpValidationWarning::NhcDuplicateBgpId => ValidationAction::None,
-            // RFC 7311 §3.2: an AIGP attribute whose first AIGP TLV is max
-            // metric SHOULD be considered malformed and discarded.
-            BgpValidationWarning::AigpMaxMetricValue => ValidationAction::AttributeDiscard,
-            // RFC 10093 §2.3 / §3.3.1: a next hop that does not match, or a
-            // link-local-only next hop without a BGPID, discards the NHC.
-            BgpValidationWarning::NhcLinkLocalNextHopWithoutBgpId
-            | BgpValidationWarning::NhcNextHopMismatch { .. } => ValidationAction::AttributeDiscard,
-            BgpValidationWarning::LlgrWithoutGracefulRestart
-            | BgpValidationWarning::InvalidShutdownCommunicationSubcode { .. }
-            | BgpValidationWarning::ShutdownCommunicationMalformedLength { .. }
-            | BgpValidationWarning::ShutdownCommunicationInvalidUtf8 { .. }
-            | BgpValidationWarning::UnexpectedMessageTypeDataLength { .. }
-            | BgpValidationWarning::FlowSpecRedirectToIpv4Ignored
-            | BgpValidationWarning::FlowSpecRedirectToIpv6Ignored
-            | BgpValidationWarning::ClassfulTransportPrefixSidTransposition
-            | BgpValidationWarning::BmpStatsInvalidLength { .. }
-            | BgpValidationWarning::BmpStatsDuplicateGlobal { .. }
-            | BgpValidationWarning::BmpStatsDuplicateAfiSafi { .. }
-            | BgpValidationWarning::BmpStatsPeerTypeMismatch { .. }
-            | BgpValidationWarning::BmpStatsCountDiscrepancy { .. }
-            | BgpValidationWarning::BmpPeerUpInvalidVrTableNameLength { .. }
-            | BgpValidationWarning::BmpPeerUpInvalidVrTableNameUtf8 { .. }
-            | BgpValidationWarning::BmpLocalRibPeerUpMissingFourOctetAs
-            | BgpValidationWarning::BmpLocalRibPeerUpMissingAddressFamily
-            | BgpValidationWarning::BmpLocalRibPeerDownInvalidReason { .. }
-            | BgpValidationWarning::BmpLocallySourcedRouteNotLocalRib
-            | BgpValidationWarning::RouteRefreshOrfInvalidMaxLen { .. }
-            | BgpValidationWarning::RouteRefreshOrfMalformed { .. }
-            | BgpValidationWarning::As4PathConfedSegmentsDiscarded { .. }
-            | BgpValidationWarning::GeoPeerTableMixedNanCoordinates { .. } => {
-                ValidationAction::None
-            }
-            BgpValidationWarning::TransportClassInvalidExtendedCommunity { .. } => {
-                ValidationAction::TreatAsWithdraw
-            }
-            BgpValidationWarning::BierDuplicateSubDomain { .. } => {
-                ValidationAction::AttributeDiscard
-            }
-            // RFC 7606 §7.11: a malformed MP_REACH_NLRI next hop whose length
-            // still decodes (an encoding the family does not allow) requires
-            // session reset or AFI/SAFI disable; classify as the weaker
-            // allowed action, matching the parser's other MP_REACH findings.
-            BgpValidationWarning::InvalidMpReachNextHop { .. }
-            | BgpValidationWarning::VpnNextHopNonZeroRd { .. }
-            | BgpValidationWarning::FlowSpecNextHopLengthNonZero { .. }
-            | BgpValidationWarning::MalformedFlowSpecNlri { .. } => {
-                ValidationAction::AfiSafiDisable
-            }
-            // RFC 4271bis §8.4.5.1: a next-hop length that matches no next-hop
-            // encoding leaves the NLRI after it unlocatable, so the attribute
-            // is malformed and the session reset approach MUST be used.
-            BgpValidationWarning::MpReachNextHopLengthMismatch { .. } => {
-                ValidationAction::SessionReset
-            }
-            BgpValidationWarning::TunnelEncapMalformedAttribute { .. }
-            | BgpValidationWarning::TunnelEncapMalformedTlv { .. }
-            | BgpValidationWarning::TunnelEncapNoValidTlvs { .. } => {
-                ValidationAction::TreatAsWithdraw
-            }
-            // RFC 8205 §5.2: syntactical or protocol errors in the BGPsec_PATH
-            // attribute, and the BGPsec UPDATE rules whose violation makes the
-            // attribute invalid (AS_PATH coexistence, single-prefix, MP_REACH
-            // carriage, one Signature Segment per Secure_Path Segment), are
-            // handled with treat-as-withdraw.
-            BgpValidationWarning::BgpsecPathMalformed { .. }
-            | BgpValidationWarning::BgpsecPathWithAsPath
-            | BgpValidationWarning::BgpsecUpdateMultiplePrefixes { .. }
-            | BgpValidationWarning::BgpsecPrefixNotInMpReach
-            | BgpValidationWarning::BgpsecSignatureSegmentCountMismatch { .. } => {
-                ValidationAction::TreatAsWithdraw
-            }
-            // RFC 8205 §3.1: the sender MUST zero the unassigned Flags bits and
-            // the receiver ignores them; sender-side finding only.
-            BgpValidationWarning::BgpsecSecurePathUnassignedFlags { .. } => ValidationAction::None,
+            // Every other rule carries a fixed action in its static metadata.
+            other => match other.rule().action {
+                RuleAction::Fixed(action) => action,
+                RuleAction::ByPayload(allowed) => {
+                    allowed.first().copied().unwrap_or(ValidationAction::None)
+                }
+            },
         }
     }
 
@@ -2908,7 +2765,7 @@ impl Display for BgpValidationWarning {
             ),
             BgpValidationWarning::BmpLocallySourcedRouteNotLocalRib => write!(
                 f,
-                "BMP Route Monitoring conveys a locally sourced route (empty AS_PATH) without the Loc-RIB Instance Peer Type (RFC 9069 §4.2)"
+                "BMP Route Monitoring conveys a locally sourced route (RFC 7854 §8.2 local-origin header) without the Loc-RIB Instance Peer Type (RFC 9069 §4.2)"
             ),
             BgpValidationWarning::RouteRefreshOrfInvalidMaxLen {
                 orf_type,

@@ -241,7 +241,7 @@ impl Attributes {
     /// once the NLRI fields are parsed, because the attribute-level check cannot see them.
     #[cfg(feature = "parser")]
     pub(crate) fn check_domain_path_with_classic_nlri(&mut self, has_classic_nlri: bool) {
-        if !has_classic_nlri {
+        if !has_classic_nlri || !self.has_attr(AttrType::BGP_DOMAIN_PATH) {
             return;
         }
 

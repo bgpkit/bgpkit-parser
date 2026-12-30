@@ -1,3 +1,5 @@
+#[cfg(feature = "parser")]
+use super::CapabilityValue;
 use crate::error::ParserError;
 use crate::models::network::{Afi, Safi};
 #[cfg(feature = "parser")]
@@ -29,27 +31,40 @@ pub(crate) fn capability_raw_is_malformed(_code: u8, _data: &[u8]) -> bool {
     false
 }
 
+/// Parse one recognized capability value from its raw bytes. Returns `None`
+/// for unrecognized capability codes. Shared by the OPEN message walker and
+/// the raw-capability malformedness check so both use the same dispatch.
+#[cfg(feature = "parser")]
+pub(crate) fn parse_known_capability(
+    code: u8,
+    data: Bytes,
+) -> Option<Result<CapabilityValue, ParserError>> {
+    let parsed = match code {
+        1 => MultiprotocolExtensionsCapability::parse(data)
+            .map(CapabilityValue::MultiprotocolExtensions),
+        2 => RouteRefreshCapability::parse(data).map(CapabilityValue::RouteRefresh),
+        5 => ExtendedNextHopCapability::parse(data).map(CapabilityValue::ExtendedNextHop),
+        6 => BgpExtendedMessageCapability::parse(data).map(CapabilityValue::BgpExtendedMessage),
+        7 => BgpsecCapability::parse(data).map(CapabilityValue::Bgpsec),
+        9 => BgpRoleCapability::parse(data).map(CapabilityValue::BgpRole),
+        64 => GracefulRestartCapability::parse(data).map(CapabilityValue::GracefulRestart),
+        65 => FourOctetAsCapability::parse(data).map(CapabilityValue::FourOctetAs),
+        69 => AddPathCapability::parse(data).map(CapabilityValue::AddPath),
+        70 => {
+            EnhancedRouteRefreshCapability::parse(data).map(CapabilityValue::EnhancedRouteRefresh)
+        }
+        71 => LongLivedGracefulRestartCapability::parse(data)
+            .map(CapabilityValue::LongLivedGracefulRestart),
+        _ => return None,
+    };
+    Some(parsed)
+}
+
 #[cfg(feature = "parser")]
 pub(crate) fn capability_raw_is_malformed(code: u8, data: &[u8]) -> bool {
-    let bytes = || Bytes::copy_from_slice(data);
-    let result: Result<(), ParserError> = match code {
-        1 => MultiprotocolExtensionsCapability::parse(bytes()).map(|_| ()),
-        2 => RouteRefreshCapability::parse(bytes()).map(|_| ()),
-        5 => ExtendedNextHopCapability::parse(bytes()).map(|_| ()),
-        6 => BgpExtendedMessageCapability::parse(bytes()).map(|_| ()),
-        7 => BgpsecCapability::parse(bytes()).map(|_| ()),
-        9 => BgpRoleCapability::parse(bytes()).map(|_| ()),
-        64 => GracefulRestartCapability::parse(bytes()).map(|_| ()),
-        65 => FourOctetAsCapability::parse(bytes()).map(|_| ()),
-        69 => AddPathCapability::parse(bytes()).map(|_| ()),
-        70 => EnhancedRouteRefreshCapability::parse(bytes()).map(|_| ()),
-        71 => LongLivedGracefulRestartCapability::parse(bytes()).map(|_| ()),
-        _ => return false,
-    };
-    match result {
-        Ok(()) => false,
-        Err(ParserError::Unsupported(_)) => false,
-        Err(_) => true,
+    match parse_known_capability(code, Bytes::copy_from_slice(data)) {
+        Some(Ok(_)) | Some(Err(ParserError::Unsupported(_))) | None => false,
+        Some(Err(_)) => true,
     }
 }
 
