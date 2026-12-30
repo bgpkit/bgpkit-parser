@@ -76,7 +76,7 @@ impl TunnelParseContext {
 /// Parse BGP Tunnel Encapsulation attribute (type 23).
 ///
 /// This entry point has no route family context; the shared attribute walker
-/// uses [`parse_tunnel_encapsulation_attribute_with_context`] so that the
+/// uses `parse_tunnel_encapsulation_attribute_with_context` so that the
 /// AFI/SAFI-gated RFC 9012 rules can run and findings reach the validation
 /// warning sink.
 pub fn parse_tunnel_encapsulation_attribute(data: Bytes) -> Result<AttributeValue, ParserError> {

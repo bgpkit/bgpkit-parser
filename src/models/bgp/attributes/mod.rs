@@ -239,6 +239,7 @@ impl Attributes {
     /// RFC 10039 §4 does not allow D-PATH on classic IPv4 unicast NLRI, which an UPDATE can
     /// carry next to an IPVPN/EVPN MP_REACH_NLRI announcement. The UPDATE parser calls this
     /// once the NLRI fields are parsed, because the attribute-level check cannot see them.
+    #[cfg(feature = "parser")]
     pub(crate) fn check_domain_path_with_classic_nlri(&mut self, has_classic_nlri: bool) {
         if !has_classic_nlri {
             return;
@@ -269,6 +270,7 @@ impl Attributes {
     /// MP_REACH_NLRI SHOULD NOT carry the NEXT_HOP attribute; a receiver SHOULD
     /// ignore the attribute if present. The UPDATE parser calls this once the
     /// NLRI fields are known, since the attribute-level check cannot see them.
+    #[cfg(feature = "parser")]
     pub(crate) fn check_next_hop_with_only_mp_reach(&mut self, has_only_mp_reach_nlri: bool) {
         if !has_only_mp_reach_nlri {
             return;
@@ -281,6 +283,7 @@ impl Attributes {
     /// RFC 4271bis §7.1.1: an UPDATE carrying MP_REACH_NLRI MUST NOT carry
     /// NEXT_HOP even when classic IPv4 NLRI is also present. The RFC 4760
     /// MP_REACH-only case keeps its dedicated finding.
+    #[cfg(feature = "parser")]
     pub(crate) fn check_next_hop_with_mp_reach(
         &mut self,
         has_mp_reach: bool,
@@ -295,6 +298,7 @@ impl Attributes {
     /// IPv4 encoding is in use (classic NLRI present). An UPDATE with no
     /// classic NLRI and no MP_REACH_NLRI (for example a withdrawal-only
     /// UPDATE) has no use for NEXT_HOP.
+    #[cfg(feature = "parser")]
     pub(crate) fn check_next_hop_without_legacy_nlri(
         &mut self,
         has_mp_reach: bool,
@@ -313,6 +317,7 @@ impl Attributes {
     /// NLRI, and must advertise only one prefix. Peer AS, confederation,
     /// pCount=0 and signature verification need session or RPKI context that
     /// MRT messages do not carry, so they stay out of the parser.
+    #[cfg(feature = "parser")]
     pub(crate) fn check_bgpsec_path_update(
         &mut self,
         announced_prefixes: &[NetworkPrefix],

@@ -8,12 +8,14 @@ use bytes::{BufMut, Bytes, BytesMut};
 /// Map an unknown AFI/Synchronization value inside a capability to
 /// `ParserError::Unsupported` so the capability stays raw without being
 /// reported as malformed (unknown values may be valid on the wire).
+#[cfg(feature = "parser")]
 fn cap_afi(data: &mut Bytes) -> Result<Afi, ParserError> {
     let value = data.read_u16()?;
     Afi::try_from(value)
         .map_err(|_| ParserError::Unsupported(format!("unsupported AFI {value} in capability")))
 }
 
+#[cfg(feature = "parser")]
 fn cap_safi(value: u8) -> Result<Safi, ParserError> {
     Safi::try_from(value)
         .map_err(|_| ParserError::Unsupported(format!("unsupported SAFI {value} in capability")))
@@ -22,6 +24,12 @@ fn cap_safi(value: u8) -> Result<Safi, ParserError> {
 /// Whether a recognized capability kept raw because typed decoding failed is
 /// actually malformed. Unknown AFI/SAFI (or role) values re-parse with
 /// `ParserError::Unsupported` and are not malformed.
+#[cfg(not(feature = "parser"))]
+pub(crate) fn capability_raw_is_malformed(_code: u8, _data: &[u8]) -> bool {
+    false
+}
+
+#[cfg(feature = "parser")]
 pub(crate) fn capability_raw_is_malformed(code: u8, data: &[u8]) -> bool {
     let bytes = || Bytes::copy_from_slice(data);
     let result: Result<(), ParserError> = match code {

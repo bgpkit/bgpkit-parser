@@ -113,7 +113,7 @@ impl BgpRouteRefreshMessage {
     /// blocks of the modeled Address Prefix ORF type (64) have their entries
     /// decoded; other ORF types keep their entry bytes in
     /// [`RouteRefreshOrfBlock::raw_entries`].
-    pub fn orfs(&self) -> Result<Option<RouteRefreshOrf>, crate::ParserError> {
+    pub fn orfs(&self) -> Result<Option<RouteRefreshOrf>, crate::error::ParserError> {
         if self.subtype != 0 {
             return Ok(None);
         }
@@ -193,7 +193,7 @@ impl BgpRouteRefreshMessage {
                 Ok(None) => {}
                 // An unmodeled AFI for the Address Prefix ORF is not malformed
                 // ORF data.
-                Err(crate::ParserError::Unsupported(_)) => {}
+                Err(crate::error::ParserError::Unsupported(_)) => {}
                 Err(error) => {
                     warnings.push(BgpValidationWarning::RouteRefreshOrfMalformed {
                         reason: error.to_string(),
@@ -619,14 +619,16 @@ impl BgpNotificationMessage {
     /// code/subcode, and `Err` when the Data field is not a well-formed
     /// capability list.
     #[cfg(feature = "parser")]
-    pub fn unsupported_capabilities(&self) -> Result<Option<Vec<Capability>>, crate::ParserError> {
+    pub fn unsupported_capabilities(
+        &self,
+    ) -> Result<Option<Vec<Capability>>, crate::error::ParserError> {
         if self.error.get_codes() != (2, 7) {
             return Ok(None);
         }
         let mut data = bytes::Bytes::from(self.data.clone());
         let capabilities = crate::parser::bgp::messages::parse_capability_tlvs(&mut data)?;
         if !data.is_empty() {
-            return Err(crate::ParserError::ParseError(format!(
+            return Err(crate::error::ParserError::ParseError(format!(
                 "NOTIFICATION capability data has {} trailing byte(s)",
                 data.len()
             )));

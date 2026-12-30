@@ -7,7 +7,7 @@
 //! SRv6 Service Sub-TLVs (SID Information, type 1), which in turn carry
 //! SRv6 Service Data Sub-Sub-TLVs (SID Structure, type 1).
 //!
-//! [`BgpPrefixSidAttribute`] keeps the framed TLVs verbatim in `tlvs` so
+//! `BgpPrefixSidAttribute` keeps the framed TLVs verbatim in `tlvs` so
 //! unknown TLV types and their values re-encode byte-for-byte. The typed
 //! accessors decode the known TLVs on demand; for a recognized TLV that
 //! appears more than once the first occurrence is used (RFC 8669 §6,
