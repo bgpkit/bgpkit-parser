@@ -670,3 +670,108 @@ fn rfc10093_2_3_different_link_local_only_next_hops_mismatch() {
         attributes.validation_warnings()
     );
 }
+
+#[test]
+fn rfc10093_2_3_link_local_only_nhc_must_not_match_global_route_next_hop() {
+    let mut fe80_1 = vec![0u8; 16];
+    fe80_1[0] = 0xfe;
+    fe80_1[1] = 0x80;
+    fe80_1[15] = 1;
+    let mut global = vec![0u8; 16];
+    global[0] = 0x20;
+    global[1] = 0x01;
+    global[2] = 0x0d;
+    global[3] = 0xb8;
+    global[15] = 1;
+
+    // (a) 32-octet route next hop global || fe80::1 vs 16-octet NHC fe80::1.
+    let mut route32 = global.clone();
+    route32.extend_from_slice(&fe80_1);
+    let mut wire = nhc_attr(&nhc_value(
+        2,
+        1,
+        &fe80_1,
+        &[bgp_id_tlv([192, 0, 2, 1], 65000)],
+    ));
+    wire.extend_from_slice(&mp_reach_attr(2, 1, &route32, &[]));
+    let attributes = parse_attrs(&wire, Some(Afi::Ipv6), Some(Safi::Unicast));
+    assert!(
+        attributes
+            .validation_warnings()
+            .iter()
+            .any(|w| matches!(w, BgpValidationWarning::NhcNextHopMismatch { .. })),
+        "unexpected warnings: {:?}",
+        attributes.validation_warnings()
+    );
+
+    // (a2) 48-octet VPNv6 global || fe80::1 vs 16-octet NHC fe80::1.
+    let mut route48 = vec![0u8; 8];
+    route48.extend_from_slice(&global);
+    route48.extend_from_slice(&[0u8; 8]);
+    route48.extend_from_slice(&fe80_1);
+    let mut wire = nhc_attr(&nhc_value(
+        2,
+        1,
+        &fe80_1,
+        &[bgp_id_tlv([192, 0, 2, 1], 65000)],
+    ));
+    wire.extend_from_slice(&mp_reach_attr(2, 128, &route48, &[]));
+    let attributes = parse_attrs(&wire, Some(Afi::Ipv6), Some(Safi::MplsVpn));
+    assert!(
+        attributes
+            .validation_warnings()
+            .iter()
+            .any(|w| matches!(w, BgpValidationWarning::NhcNextHopMismatch { .. })),
+        "unexpected warnings: {:?}",
+        attributes.validation_warnings()
+    );
+}
+
+#[test]
+fn rfc10093_2_3_link_local_route_must_not_match_unspecified_nhc() {
+    let mut fe80_1 = vec![0u8; 16];
+    fe80_1[0] = 0xfe;
+    fe80_1[1] = 0x80;
+    fe80_1[15] = 1;
+    let zero16 = vec![0u8; 16];
+    let mut wire = nhc_attr(&nhc_value(
+        2,
+        1,
+        &zero16,
+        &[bgp_id_tlv([192, 0, 2, 1], 65000)],
+    ));
+    wire.extend_from_slice(&mp_reach_attr(2, 1, &fe80_1, &[]));
+    let attributes = parse_attrs(&wire, Some(Afi::Ipv6), Some(Safi::Unicast));
+    assert!(
+        attributes
+            .validation_warnings()
+            .iter()
+            .any(|w| matches!(w, BgpValidationWarning::NhcNextHopMismatch { .. })),
+        "unexpected warnings: {:?}",
+        attributes.validation_warnings()
+    );
+}
+
+#[test]
+fn rfc10093_2_3_first_slot_link_local_route_matches_link_local_nhc() {
+    // 32-octet route next hop fe80::1 || fe80::1 vs 16-octet NHC fe80::1.
+    let mut fe80_1 = vec![0u8; 16];
+    fe80_1[0] = 0xfe;
+    fe80_1[1] = 0x80;
+    fe80_1[15] = 1;
+    let mut route32 = fe80_1.clone();
+    route32.extend_from_slice(&fe80_1);
+    let mut wire = nhc_attr(&nhc_value(
+        2,
+        1,
+        &fe80_1,
+        &[bgp_id_tlv([192, 0, 2, 1], 65000)],
+    ));
+    wire.extend_from_slice(&mp_reach_attr(2, 1, &route32, &[]));
+    let attributes = parse_attrs(&wire, Some(Afi::Ipv6), Some(Safi::Unicast));
+    assert!(
+        attributes.validation_warnings().is_empty(),
+        "unexpected warnings: {:?}",
+        attributes.validation_warnings()
+    );
+}

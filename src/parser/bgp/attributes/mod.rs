@@ -761,42 +761,78 @@ fn domain_path_family_warning(families: DomainPathFamilies) -> Option<BgpValidat
     })
 }
 
-/// The global part of a route's next hop, comparable with the NHC header.
+/// The global and link-local parts of a route's next hop, comparable with the
+/// NHC header.
 struct RouteNextHopGlobal {
     afi: u16,
-    /// Global address bytes; all zero when the route next hop is link-local only.
-    address: Vec<u8>,
+    /// Global address bytes; `None` when the route next hop has no global part
+    /// under the same rule as `has_no_global_ipv6`.
+    global: Option<Vec<u8>>,
     /// Link-local part when the next hop carries one.
     link_local: Option<Vec<u8>>,
+}
+
+fn v6_plain_parts(address: &std::net::Ipv6Addr) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let bytes = address.octets().to_vec();
+    if attr_39_nhc::is_ipv6_link_local(&bytes) {
+        (None, Some(bytes))
+    } else {
+        (Some(bytes), None)
+    }
 }
 
 /// The AFI, global and link-local parts of an MP_REACH_NLRI next hop
 /// (RFC 10093 §2.3 compares against the global part, or the link-local part
 /// when neither side has a global address).
 fn mp_next_hop_global(next_hop: &NextHopAddress) -> RouteNextHopGlobal {
-    let from_v6 = |address: &std::net::Ipv6Addr| -> (u16, Vec<u8>, Option<Vec<u8>>) {
-        let bytes = address.octets().to_vec();
-        if attr_39_nhc::is_ipv6_link_local(&bytes) {
-            (2, vec![0u8; 16], Some(bytes))
-        } else {
-            (2, bytes, None)
+    let (afi, global, link_local) = match next_hop {
+        NextHopAddress::Ipv4(address) => (1u16, Some(address.octets().to_vec()), None),
+        NextHopAddress::Ipv6(address) => {
+            let (global, local) = v6_plain_parts(address);
+            (2, global, local)
         }
-    };
-    let (afi, address, link_local) = match next_hop {
-        NextHopAddress::Ipv4(address) => (1u16, address.octets().to_vec(), None),
-        NextHopAddress::Ipv6(address) => from_v6(address),
-        NextHopAddress::Ipv6LinkLocal(global, local) => {
-            (2, global.octets().to_vec(), Some(local.octets().to_vec()))
+        NextHopAddress::Ipv6LinkLocal(global_addr, local_addr) => {
+            let global_bytes = global_addr.octets().to_vec();
+            let local_bytes = local_addr.octets().to_vec();
+            let mut wire = Vec::with_capacity(32);
+            wire.extend_from_slice(&global_bytes);
+            wire.extend_from_slice(&local_bytes);
+            if has_no_global_ipv6(&wire) {
+                (2, None, Some(local_bytes))
+            } else {
+                (2, Some(global_bytes), Some(local_bytes))
+            }
         }
-        NextHopAddress::VpnIpv4(_, address) => (1, address.octets().to_vec(), None),
-        NextHopAddress::VpnIpv6(_, address) => from_v6(address),
-        NextHopAddress::VpnIpv6LinkLocal(_, global, _, local) => {
-            (2, global.octets().to_vec(), Some(local.octets().to_vec()))
+        NextHopAddress::VpnIpv4(_, address) => (1, Some(address.octets().to_vec()), None),
+        NextHopAddress::VpnIpv6(_, address) => {
+            let bytes = address.octets().to_vec();
+            let mut wire = Vec::with_capacity(24);
+            wire.extend_from_slice(&[0u8; 8]);
+            wire.extend_from_slice(&bytes);
+            if has_no_global_ipv6(&wire) {
+                (2, None, Some(bytes))
+            } else {
+                (2, Some(bytes), None)
+            }
+        }
+        NextHopAddress::VpnIpv6LinkLocal(rd1, global_addr, rd2, local_addr) => {
+            let global_bytes = global_addr.octets().to_vec();
+            let local_bytes = local_addr.octets().to_vec();
+            let mut wire = Vec::with_capacity(48);
+            wire.extend_from_slice(&rd1.0);
+            wire.extend_from_slice(&global_bytes);
+            wire.extend_from_slice(&rd2.0);
+            wire.extend_from_slice(&local_bytes);
+            if has_no_global_ipv6(&wire) {
+                (2, None, Some(local_bytes))
+            } else {
+                (2, Some(global_bytes), Some(local_bytes))
+            }
         }
     };
     RouteNextHopGlobal {
         afi,
-        address,
+        global,
         link_local,
     }
 }
@@ -813,12 +849,11 @@ fn nhc_link_local(next_hop: &[u8]) -> Option<&[u8]> {
 }
 
 fn route_next_hop_bytes(next_hop: &RouteNextHopGlobal) -> Vec<u8> {
-    if next_hop.address.iter().all(|byte| *byte == 0) {
-        if let Some(local) = &next_hop.link_local {
-            return local.clone();
-        }
-    }
-    next_hop.address.clone()
+    next_hop
+        .global
+        .clone()
+        .or_else(|| next_hop.link_local.clone())
+        .unwrap_or_default()
 }
 
 /// The AFI and global address bytes of an NHC header next hop, decoded by
@@ -939,24 +974,16 @@ fn nhc_attribute_warnings(
                 .find_map(|attribute| match &attribute.value {
                     AttributeValue::NextHop(IpAddr::V4(address)) => Some(RouteNextHopGlobal {
                         afi: 1,
-                        address: address.octets().to_vec(),
+                        global: Some(address.octets().to_vec()),
                         link_local: None,
                     }),
                     AttributeValue::NextHop(IpAddr::V6(address)) => {
-                        let bytes = address.octets().to_vec();
-                        if attr_39_nhc::is_ipv6_link_local(&bytes) {
-                            Some(RouteNextHopGlobal {
-                                afi: 2,
-                                address: vec![0u8; 16],
-                                link_local: Some(bytes),
-                            })
-                        } else {
-                            Some(RouteNextHopGlobal {
-                                afi: 2,
-                                address: bytes,
-                                link_local: None,
-                            })
-                        }
+                        let (global, link_local) = v6_plain_parts(address);
+                        Some(RouteNextHopGlobal {
+                            afi: 2,
+                            global,
+                            link_local,
+                        })
                     }
                     _ => None,
                 })
@@ -984,7 +1011,9 @@ fn nhc_attribute_warnings(
             // Compare the link-local parts; when both sides are link-local only
             // the match still depends on the addresses themselves.
             let nhc_local = nhc_link_local(&nhc.next_hop);
-            let matched = nhc_local.is_some() && route_next_hop.link_local.as_deref() == nhc_local;
+            let matched = route_next_hop.global.is_none()
+                && nhc_local.is_some()
+                && route_next_hop.link_local.as_deref() == nhc_local;
             if !matched {
                 warnings.push(BgpValidationWarning::NhcNextHopMismatch {
                     update_next_hop: route_next_hop_bytes(route_next_hop),
@@ -998,7 +1027,7 @@ fn nhc_attribute_warnings(
         };
         // RFC 10093 §2.3: compare the header next hop to the route's next hop.
         let matched =
-            nhc_afi == route_next_hop.afi && nhc_global == route_next_hop.address.as_slice();
+            nhc_afi == route_next_hop.afi && route_next_hop.global.as_deref() == Some(nhc_global);
         if !matched {
             warnings.push(BgpValidationWarning::NhcNextHopMismatch {
                 update_next_hop: route_next_hop_bytes(route_next_hop),
