@@ -64,3 +64,95 @@ fn rfc10085_2_1_4_redirect_to_ipv4_ignored_with_as_set() {
         update.attributes.validation_warnings()
     );
 }
+
+fn flowspec_update_v6(as_path: &[u8]) -> BgpUpdateMessage {
+    // IPv6 Flow-Spec (AFI 2 / SAFI 133), MP_REACH_NLRI first: one match-all
+    // destination prefix component (length 0, offset 0).
+    let mut attrs = mp_reach_attr(2, u8::from(Safi::FlowSpec), &[], &[0x03, 0x01, 0x00, 0x00]);
+    attrs.extend_from_slice(&[0x40, 0x01, 0x01, 0x00]); // ORIGIN = IGP
+    attrs.extend_from_slice(as_path);
+    // IPv6 Address Specific Extended Community, subtype 0x0c: redirect-to-IPv6
+    // target 2001:db8::1, C bit set.
+    let mut ec = vec![0x00, 0x0c];
+    ec.extend_from_slice(
+        &"2001:db8::1"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets(),
+    );
+    ec.extend_from_slice(&[0x00, 0x01]);
+    attrs.extend_from_slice(&attr(0xc0, 25, &ec));
+    parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[])),
+        false,
+        &AsnLength::Bits32,
+    )
+    .expect("IPv6 Flow-Spec UPDATE parses")
+}
+
+#[test]
+fn rfc10085_2_1_5_redirect_to_ipv6_ignored_with_as_set() {
+    // Attribute 25 alone (no attribute 16) must still produce the finding.
+    let as_set = attr(0x40, 2, &[0x01, 0x01, 0x00, 0x00, 0xfb, 0xf0]);
+    let update = flowspec_update_v6(&as_set);
+    let warnings = update.attributes.validation_warnings();
+    assert!(
+        warnings.contains(&BgpValidationWarning::FlowSpecRedirectToIpv6Ignored),
+        "missing redirect-to-IPv6 ignored finding: {warnings:?}"
+    );
+
+    // Control: an AS_SEQUENCE AS_PATH keeps the community valid and the update clean.
+    let as_sequence = attr(0x40, 2, &[0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0]);
+    let update = flowspec_update_v6(&as_sequence);
+    assert!(
+        update.attributes.validation_warnings().is_empty(),
+        "unexpected warnings: {:?}",
+        update.attributes.validation_warnings()
+    );
+}
+
+#[test]
+fn rfc10085_2_1_6_redirect_to_ipv6_finding_spans_attribute_25() {
+    use bgpkit_parser::models::DissectionNode;
+    use bgpkit_parser::{BgpkitParser, DissectedDiagnosticEvent};
+    use std::io::Cursor;
+
+    fn find_node<'a>(node: &'a DissectionNode, field: &str) -> Option<&'a DissectionNode> {
+        if node.field == field {
+            return Some(node);
+        }
+        node.children
+            .iter()
+            .find_map(|child| find_node(child, field))
+    }
+
+    let as_set = attr(0x40, 2, &[0x01, 0x01, 0x00, 0x00, 0xfb, 0xf0]);
+    let mut attrs = mp_reach_attr(2, u8::from(Safi::FlowSpec), &[], &[0x03, 0x01, 0x00, 0x00]);
+    attrs.extend_from_slice(&[0x40, 0x01, 0x01, 0x00]);
+    attrs.extend_from_slice(&as_set);
+    let mut ec = vec![0x00, 0x0c];
+    ec.extend_from_slice(
+        &"2001:db8::1"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets(),
+    );
+    ec.extend_from_slice(&[0x00, 0x01]);
+    attrs.extend_from_slice(&attr(0xc0, 25, &ec));
+    let wire = bgp4mp_update_wire(&[], &attrs, &[]);
+    let mut iter = BgpkitParser::from_reader(Cursor::new(wire))
+        .into_diagnostic_iter()
+        .with_dissection();
+    match iter.next().expect("record event") {
+        DissectedDiagnosticEvent::Record { tree, warnings, .. } => {
+            let attr25 = find_node(&tree, "bgp.attr.25").expect("bgp.attr.25 node");
+            let warning = warnings
+                .iter()
+                .find(|w| w.warning.code() == "flowspec_redirect_to_ipv6_ignored")
+                .expect("redirect-to-IPv6 warning");
+            assert_eq!(warning.span.offset, attr25.offset);
+            assert_eq!(warning.span.length, attr25.length);
+        }
+        other => panic!("expected record, got {other:?}"),
+    }
+}

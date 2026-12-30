@@ -47,7 +47,9 @@ const AS_PATH_AS_SEQUENCE: u8 = 2;
 const AS_PATH_CONFED_SEQUENCE: u8 = 3;
 const AS_PATH_CONFED_SET: u8 = 4;
 
-use crate::parser::mrt::frame::{FLAG_ADD_PATH, FLAG_AFI_IPV6, FLAG_SAFI_MULTICAST};
+use crate::parser::mrt::frame::{
+    FLAG_ADD_PATH, FLAG_AFI_IPV6, FLAG_ATTR_ADD_PATH, FLAG_SAFI_MULTICAST,
+};
 /// Set for an element of a `BGP4MP` update. A dump's entry decodes `NEXT_HOP` with the record's
 /// family; an update's `NEXT_HOP` is always the IPv4 address RFC 4271 defines.
 const FLAG_UPDATE: u8 = 1 << 3;

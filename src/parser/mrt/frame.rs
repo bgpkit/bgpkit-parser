@@ -290,6 +290,9 @@ pub(crate) fn assemble_error_bytes(header: &[u8], body: &[u8]) -> Vec<u8> {
 pub(crate) const FLAG_AFI_IPV6: u8 = 1 << 0;
 pub(crate) const FLAG_SAFI_MULTICAST: u8 = 1 << 1;
 pub(crate) const FLAG_ADD_PATH: u8 = 1 << 2;
+/// Entry attributes are ADD-PATH-enabled although the entry header carries no
+/// Path Identifier (RIB_GENERIC_ADDPATH, RFC 8050 §4.2).
+pub(crate) const FLAG_ATTR_ADD_PATH: u8 = 1 << 5;
 
 /// AFI, SAFI and ADD-PATH state of a `TABLE_DUMP_V2` RIB subtype; `None` for
 /// the non-RIB subtypes.
@@ -452,6 +455,9 @@ fn rib_generic_header(
     }
     if safi == Safi::Multicast {
         flags |= FLAG_SAFI_MULTICAST;
+    }
+    if is_add_path {
+        flags |= FLAG_ATTR_ADD_PATH;
     }
     Ok((prefix, entry_count, flags, total - body.len()))
 }

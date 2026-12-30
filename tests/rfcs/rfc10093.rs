@@ -598,3 +598,75 @@ fn rfc10093_2_3_link_local_only_nhc_mismatches_global_route_next_hop() {
         attributes.validation_warnings()
     );
 }
+
+#[test]
+fn rfc10093_2_3_matching_link_local_only_next_hops_are_clean() {
+    let mut ll = vec![0u8; 16];
+    ll[0] = 0xfe;
+    ll[1] = 0x80;
+    ll[15] = 1;
+
+    // 32-octet [::] || fe80::1 on both the route and the NHC header.
+    let mut nh32 = vec![0u8; 16];
+    nh32.extend_from_slice(&ll);
+    let mut wire = nhc_attr(&nhc_value(
+        2,
+        1,
+        &nh32,
+        &[bgp_id_tlv([192, 0, 2, 1], 65000)],
+    ));
+    wire.extend_from_slice(&mp_reach_attr(2, 1, &nh32, &[]));
+    let attributes = parse_attrs(&wire, Some(Afi::Ipv6), Some(Safi::Unicast));
+    assert!(
+        attributes.validation_warnings().is_empty(),
+        "unexpected warnings: {:?}",
+        attributes.validation_warnings()
+    );
+
+    // 48-octet VPNv6 form: RD || :: || RD || fe80::1.
+    let mut nh48 = vec![0u8; 8];
+    nh48.extend_from_slice(&[0u8; 16]);
+    nh48.extend_from_slice(&[0u8; 8]);
+    nh48.extend_from_slice(&ll);
+    let mut wire = nhc_attr(&nhc_value(
+        2,
+        128,
+        &nh48,
+        &[bgp_id_tlv([192, 0, 2, 1], 65000)],
+    ));
+    wire.extend_from_slice(&mp_reach_attr(2, 128, &nh48, &[]));
+    let attributes = parse_attrs(&wire, Some(Afi::Ipv6), Some(Safi::MplsVpn));
+    assert!(
+        attributes.validation_warnings().is_empty(),
+        "unexpected warnings: {:?}",
+        attributes.validation_warnings()
+    );
+}
+
+#[test]
+fn rfc10093_2_3_different_link_local_only_next_hops_mismatch() {
+    let mut ll_route = vec![0u8; 16];
+    ll_route[0] = 0xfe;
+    ll_route[1] = 0x80;
+    ll_route[15] = 1;
+    let mut ll_nhc = vec![0u8; 16];
+    ll_nhc[0] = 0xfe;
+    ll_nhc[1] = 0x80;
+    ll_nhc[15] = 2;
+    let mut wire = nhc_attr(&nhc_value(
+        2,
+        1,
+        &ll_nhc,
+        &[bgp_id_tlv([192, 0, 2, 1], 65000)],
+    ));
+    wire.extend_from_slice(&mp_reach_attr(2, 1, &ll_route, &[]));
+    let attributes = parse_attrs(&wire, Some(Afi::Ipv6), Some(Safi::Unicast));
+    assert!(
+        attributes
+            .validation_warnings()
+            .iter()
+            .any(|w| matches!(w, BgpValidationWarning::NhcNextHopMismatch { .. })),
+        "unexpected warnings: {:?}",
+        attributes.validation_warnings()
+    );
+}

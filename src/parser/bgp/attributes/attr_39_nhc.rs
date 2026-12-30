@@ -183,7 +183,10 @@ pub(crate) fn has_no_global_ipv6(next_hop: &[u8]) -> bool {
     match next_hop.len() {
         16 => is_ipv6_link_local(next_hop),
         24 => is_ipv6_link_local(&next_hop[8..24]),
-        32 => next_hop[..16].iter().all(|byte| *byte == 0) && is_ipv6_link_local(&next_hop[16..]),
+        32 => {
+            (next_hop[..16].iter().all(|byte| *byte == 0) || is_ipv6_link_local(&next_hop[..16]))
+                && is_ipv6_link_local(&next_hop[16..])
+        }
         48 => {
             (next_hop[8..24].iter().all(|byte| *byte == 0) || is_ipv6_link_local(&next_hop[8..24]))
                 && is_ipv6_link_local(&next_hop[32..48])

@@ -1268,3 +1268,204 @@ fn sole_as4_path_confederation_is_removed_on_all_paths() {
         ])]))
     );
 }
+
+/// RIB_GENERIC_ADDPATH entry attributes decode as ADD-PATH-enabled on the
+/// borrowed view too: a full RFC 4760 MP_REACH_NLRI with ADD-PATH prefixes is
+/// decoded (next hop + prefixes) instead of falling into `unknown`.
+#[test]
+fn rib_generic_addpath_mp_reach_matches_owned_paths() {
+    let peer_table = {
+        let mut t = PeerIndexTable::default();
+        t.add_peer(Peer::new(
+            Ipv4Addr::new(192, 0, 2, 1),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            Asn::new_32bit(64501),
+        ))
+        .unwrap();
+        t
+    };
+    let mut peer_record = MrtRecord {
+        common_header: CommonHeader {
+            timestamp: 1_700_000_000,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::PeerIndexTable as u16,
+            length: 0,
+        },
+        message: MrtMessage::TableDumpV2Message(TableDumpV2Message::PeerIndexTable(peer_table)),
+    }
+    .encode()
+    .unwrap()
+    .to_vec();
+
+    let mut attrs = vec![
+        0x40, 1, 1, 0, // ORIGIN IGP
+        0x40, 2, 6, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0, // AS_PATH [64496]
+    ];
+    // MP_REACH_NLRI: AFI 2, SAFI 1, 16-byte next hop 2001:db8::fe, reserved,
+    // ADD-PATH prefix (path id 42) 2001:db8::/32.
+    let mut mp_value = vec![0x00, 0x02, 0x01, 0x10];
+    let mut nh = [0u8; 16];
+    nh[0] = 0x20;
+    nh[1] = 0x01;
+    nh[2] = 0x0d;
+    nh[3] = 0xb8;
+    nh[15] = 0xfe;
+    mp_value.extend_from_slice(&nh);
+    mp_value.push(0x00); // reserved
+    mp_value.extend_from_slice(&42u32.to_be_bytes());
+    mp_value.push(32);
+    mp_value.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    attrs.push(0x80);
+    attrs.push(14);
+    attrs.push(mp_value.len() as u8);
+    attrs.extend_from_slice(&mp_value);
+
+    let mut body = BytesMut::new();
+    body.put_u32(1); // sequence
+    body.put_u16(2); // AFI IPv6
+    body.put_u8(1); // SAFI Unicast
+    body.put_u32(42); // NLRI ADD-PATH path id
+    body.put_u8(32);
+    body.put_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    body.put_u16(1); // entry count
+    body.put_u16(0); // peer index
+    body.put_u32(1_700_000_001);
+    body.put_u16(attrs.len() as u16);
+    body.put_slice(&attrs);
+    let header = CommonHeader {
+        timestamp: 1_700_000_000,
+        microsecond_timestamp: None,
+        entry_type: EntryType::TABLE_DUMP_V2,
+        entry_subtype: TableDumpV2Type::RibGenericAddPath as u16,
+        length: body.len() as u32,
+    };
+    peer_record.extend_from_slice(&header.encode());
+    peer_record.extend_from_slice(&body);
+
+    let owned: Vec<BgpElem> = BgpkitParser::from_reader(Cursor::new(peer_record.clone()))
+        .into_elem_iter()
+        .collect();
+    assert_eq!(owned.len(), 1);
+    let expected_next_hop = Some(IpAddr::V6("2001:db8::fe".parse().unwrap()));
+    assert_eq!(owned[0].next_hop, expected_next_hop);
+    assert!(
+        owned[0].unknown.as_ref().is_none_or(|u| u.is_empty()),
+        "owned path must decode MP_REACH_NLRI: {:?}",
+        owned[0].unknown
+    );
+
+    let mut view_parser = BgpkitParser::from_reader(Cursor::new(peer_record));
+    let mut checked = 0;
+    while let Some(record) = view_parser.next_record_elems() {
+        for elem_ref in record.iter() {
+            assert_elem_parity(checked, &owned[checked], &elem_ref);
+            assert_eq!(elem_ref.next_hop(), expected_next_hop);
+            let borrowed = elem_ref.to_bgp_elem();
+            assert_eq!(borrowed.next_hop, expected_next_hop);
+            assert!(borrowed.unknown.as_ref().is_none_or(|u| u.is_empty()));
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 1);
+}
+
+/// ElemRef's AGGREGATOR scan follows the owned paths: only the first decodable
+/// 8-octet AGGREGATOR counts (a malformed 6-octet one is skipped, a duplicate
+/// after an AS_TRANS one does not suppress AS4_PATH).
+#[test]
+fn aggregator_scan_matches_owned_paths() {
+    fn rib_record(attrs: &[u8], timestamp: u32) -> Vec<u8> {
+        let mut body = BytesMut::new();
+        body.put_u32(1);
+        body.put_slice(&[24, 203, 0, 113]);
+        body.put_u16(1);
+        body.put_u16(0);
+        body.put_u32(timestamp);
+        body.put_u16(attrs.len() as u16);
+        body.put_slice(attrs);
+        let header = CommonHeader {
+            timestamp,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::RibIpv4Unicast as u16,
+            length: body.len() as u32,
+        };
+        let mut out = header.encode().to_vec();
+        out.extend_from_slice(&body);
+        out
+    }
+    let base_attrs = |aggregator_extra: &[u8]| -> Vec<u8> {
+        let mut a = vec![
+            0x40, 1, 1, 0, // ORIGIN IGP
+            0x40, 2, 6, 0x02, 0x01, 0x00, 0x00, 0x5b, 0xa0, // AS_PATH [23456]
+            0x40, 3, 4, 192, 0, 2, 254, // NEXT_HOP
+        ];
+        a.extend_from_slice(&[
+            0xc0, 17, 6, 0x02, 0x01, 0x00, 0x01, 0xf0, 0x00, // AS4_PATH [126976]
+        ]);
+        a.extend_from_slice(aggregator_extra);
+        a
+    };
+    // Case 1: malformed 6-octet AGGREGATOR (65000) in a 4-octet-ASN record.
+    let case_malformed = base_attrs(&[0xc0, 7, 6, 0xfd, 0xe8, 192, 0, 2, 1]);
+    // Case 2: AGGREGATOR(AS_TRANS) then duplicate AGGREGATOR(65000).
+    let mut dup = vec![0xc0, 7, 8, 0x00, 0x00, 0x5b, 0xa0, 192, 0, 2, 1];
+    dup.extend_from_slice(&[0xc0, 7, 8, 0x00, 0x00, 0xfd, 0xe8, 192, 0, 2, 2]);
+    let case_duplicate = base_attrs(&dup);
+
+    let mut peer_table = PeerIndexTable::default();
+    peer_table
+        .add_peer(Peer::new(
+            Ipv4Addr::new(192, 0, 2, 1),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            Asn::new_32bit(64501),
+        ))
+        .unwrap();
+    let mut wire = MrtRecord {
+        common_header: CommonHeader {
+            timestamp: 1_700_000_000,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::PeerIndexTable as u16,
+            length: 0,
+        },
+        message: MrtMessage::TableDumpV2Message(TableDumpV2Message::PeerIndexTable(peer_table)),
+    }
+    .encode()
+    .unwrap()
+    .to_vec();
+    wire.extend_from_slice(&rib_record(&case_malformed, 1_700_000_001));
+    wire.extend_from_slice(&rib_record(&case_duplicate, 1_700_000_002));
+
+    let owned: Vec<BgpElem> = BgpkitParser::from_reader(Cursor::new(wire.clone()))
+        .into_elem_iter()
+        .collect();
+    let mut view_parser = BgpkitParser::from_reader(Cursor::new(wire.clone()));
+    let mut view_elems = Vec::new();
+    let mut index = 0usize;
+    while let Some(record) = view_parser.next_record_elems() {
+        for elem_ref in record.iter() {
+            assert_elem_parity(index, &owned[index], &elem_ref);
+            view_elems.push(elem_ref.to_bgp_elem());
+            index += 1;
+        }
+    }
+    let route_paths: Vec<Option<AsPath>> = BgpkitParser::from_reader(Cursor::new(wire))
+        .into_route_iter()
+        .map(|route| route.as_path.as_deref().cloned())
+        .collect();
+    let expected = AsPath::from_segments(vec![AsPathSegment::sequence([126976])]);
+    for (i, path) in [&owned[0].as_path, &owned[1].as_path]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(path.as_ref(), Some(&expected), "owned elem #{i}");
+    }
+    for (i, elem) in view_elems.iter().enumerate() {
+        assert_eq!(elem.as_path.as_ref(), Some(&expected), "borrowed elem #{i}");
+    }
+    for (i, path) in route_paths.iter().enumerate() {
+        assert_eq!(path.as_ref(), Some(&expected), "route elem #{i}");
+    }
+}

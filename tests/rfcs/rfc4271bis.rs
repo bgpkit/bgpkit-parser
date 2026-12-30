@@ -647,3 +647,12 @@ fn rfc4271bis_5_1_3_bgp4mp_et_header_findings_reach_the_diagnostic_iterator() {
         other => panic!("expected record, got {other:?}"),
     }
 }
+
+#[test]
+fn rfc4271bis_5_1_3_record_validation_warnings_with_raw_is_public() {
+    // The helper must be reachable through the crate root.
+    let _: fn(
+        &bgpkit_parser::models::MrtRecord,
+        &bgpkit_parser::parser::mrt::RawMrtRecord,
+    ) -> Vec<BgpValidationWarning> = bgpkit_parser::record_validation_warnings_with_raw;
+}

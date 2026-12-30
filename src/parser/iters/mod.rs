@@ -29,8 +29,8 @@ mod update;
 // Re-export all iterator types for convenience
 pub use default::{ElemIterator, RecordIterator};
 pub use diagnostic::{
-    record_validation_warnings, span_record_warnings, DiagnosticEvent, DiagnosticIterator,
-    DissectedDiagnosticEvent, DissectingDiagnosticIterator,
+    record_validation_warnings, record_validation_warnings_with_raw, span_record_warnings,
+    DiagnosticEvent, DiagnosticIterator, DissectedDiagnosticEvent, DissectingDiagnosticIterator,
 };
 pub use elem_ref::{
     AsPathIter, AsPathView, AsnsIter, AsnsView, CommunitiesIter, CommunitiesView, ElemRef,

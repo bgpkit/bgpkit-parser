@@ -17,8 +17,9 @@ const AS4_ONLY_FLAG: u64 = 1 << 32;
 /// AS_TRANS, `Some(false)` for another 4-octet AS, `None` when the value is not
 /// a recognized 6- or 8-octet AGGREGATOR.
 fn aggregator_wire_is_as_trans(value: &[u8]) -> Option<bool> {
+    // ElemRef serves 4-octet-ASN records only, where a decodable AGGREGATOR is
+    // exactly 8 octets; 6-octet values fall back to Raw on the owned path.
     let asn = match value.len() {
-        6 => u32::from(u16::from_be_bytes([value[0], value[1]])),
         8 => u32::from_be_bytes([value[0], value[1], value[2], value[3]]),
         _ => return None,
     };
@@ -154,7 +155,7 @@ impl<'a> ElemRef<'a> {
 
     #[inline]
     fn is_add_path(&self) -> bool {
-        (self.flags & FLAG_ADD_PATH) != 0
+        (self.flags & (FLAG_ADD_PATH | FLAG_ATTR_ADD_PATH)) != 0
     }
 
     /// Report the attribute this element's block ended at, once.
@@ -254,6 +255,7 @@ impl<'a> ElemRef<'a> {
         let mut as_path_span: Option<(u16, u16)> = None;
         let mut as4_path_span: Option<(u16, u16)> = None;
         let mut aggregator_non_trans = false;
+        let mut aggregator_seen = false;
 
         loop {
             match step_attr(bytes, pos) {
@@ -286,12 +288,16 @@ impl<'a> ElemRef<'a> {
                         && validate_as_path_wire(&bytes[val_start..val_end])
                     {
                         as4_path_span = Some((val_start as u16, (val_end - val_start) as u16));
-                    } else if code == u8::from(AttrType::AGGREGATOR) && !aggregator_non_trans {
-                        // RFC 6793 §4.2.3: a non-AS_TRANS AGGREGATOR makes the
-                        // receiver ignore AS4_PATH.
-                        if let Some(false) = aggregator_wire_is_as_trans(&bytes[val_start..val_end])
+                    } else if code == u8::from(AttrType::AGGREGATOR) && !aggregator_seen {
+                        // RFC 6793 §4.2.3: the first decodable AGGREGATOR decides
+                        // whether AS4_PATH is ignored (non-AS_TRANS) or merged.
+                        if let Some(is_as_trans) =
+                            aggregator_wire_is_as_trans(&bytes[val_start..val_end])
                         {
-                            aggregator_non_trans = true;
+                            aggregator_seen = true;
+                            if !is_as_trans {
+                                aggregator_non_trans = true;
+                            }
                         }
                     }
                     pos = val_end;
@@ -513,6 +519,7 @@ impl<'a> ElemRef<'a> {
         let mut as_path_wire: Option<&[u8]> = None;
         let mut as4_path_wire: Option<&[u8]> = None;
         let mut aggregator_non_trans = false;
+        let mut aggregator_seen = false;
         let mut communities: Vec<MetaCommunity> = Vec::new();
         let mut unknown: Vec<AttrRaw> = Vec::new();
         let mut deprecated: Vec<AttrRaw> = Vec::new();
@@ -641,8 +648,13 @@ impl<'a> ElemRef<'a> {
                         // entries and BGP4MP AS4 updates. In both, AGGREGATOR carries a 4-octet
                         // ASN, so decoding it at 2 octets would warn on every ordinary attribute.
                         AttrType::AGGREGATOR => {
-                            if aggregator_wire_is_as_trans(val) == Some(false) {
-                                aggregator_non_trans = true;
+                            if !aggregator_seen {
+                                if let Some(is_as_trans) = aggregator_wire_is_as_trans(val) {
+                                    aggregator_seen = true;
+                                    if !is_as_trans {
+                                        aggregator_non_trans = true;
+                                    }
+                                }
                             }
                             match crate::parser::bgp::attributes::parse_aggregator_slice(
                                 bytes::Bytes::copy_from_slice(val),
