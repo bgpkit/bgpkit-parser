@@ -50,4 +50,28 @@ nlri_type: string, reason: string, } } | { "FlowSpecNonRecommendedValueLength": 
 /**
  * "initiation" or "termination"
  */
-message: string, tlv_type: number, } } | "BmpRouteMirroringNoTlvs" | "BmpRouteMirroringErroredPduWithoutBgpMessage" | "BmpStatsReportEmpty";
+message: string, tlv_type: number, } } | "BmpRouteMirroringNoTlvs" | "BmpRouteMirroringErroredPduWithoutBgpMessage" | "BmpStatsReportEmpty" | { "BgpsecPathMalformed": { 
+/**
+ * Human-readable description of the structural failure
+ */
+reason: string, } } | "BgpsecPathWithAsPath" | { "BgpsecUpdateMultiplePrefixes": { 
+/**
+ * Number of prefixes carried by the UPDATE
+ */
+prefix_count: number, } } | "BgpsecPrefixNotInMpReach" | { "BgpsecSignatureSegmentCountMismatch": { 
+/**
+ * Algorithm Suite Identifier of the mismatched Signature_Block
+ */
+algorithm_suite: number, 
+/**
+ * Number of Secure_Path Segments in the Secure_Path
+ */
+secure_path_segments: number, 
+/**
+ * Number of Signature Segments carried in the block
+ */
+signature_segments: number, } } | { "BgpsecSecurePathUnassignedFlags": { 
+/**
+ * Raw Flags octet of the first offending Secure_Path Segment
+ */
+flags: number, } };

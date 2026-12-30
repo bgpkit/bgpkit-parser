@@ -55,6 +55,14 @@ pub enum ParserError {
         safi: Safi,
         reason: String,
     },
+    /// A BGPsec_PATH attribute value is not syntactically valid: its
+    /// Secure_Path Length or a Signature_Block Length is inconsistent with the
+    /// attribute value, the Secure_Path carries no segment, or the
+    /// Signature_Block sequence is empty or longer than two blocks (RFC 8205
+    /// §3, §3.1, §3.2). The attribute stays raw.
+    MalformedBgpsecPath {
+        reason: String,
+    },
 }
 
 impl Error for ParserError {}
@@ -183,6 +191,9 @@ impl Display for ParserError {
                 f,
                 "Error: malformed Flow-Spec NLRI for AFI {afi:?}/SAFI {safi:?}: {reason}"
             ),
+            ParserError::MalformedBgpsecPath { reason } => {
+                write!(f, "Error: malformed BGPsec_PATH attribute: {reason}")
+            }
         }
     }
 }
@@ -717,6 +728,47 @@ pub enum BgpValidationWarning {
     /// A BMP Statistics Report carries zero statistics (RFC 7854 §4.8: at
     /// least one statistic MUST be carried). Sender-side finding.
     BmpStatsReportEmpty,
+    /// The BGPsec_PATH attribute value is syntactically invalid: the
+    /// Secure_Path Length or a Signature_Block Length is inconsistent with the
+    /// value, the Secure_Path carries no Secure_Path Segment, or the
+    /// Signature_Block sequence is empty or longer than two blocks (RFC 8205
+    /// §3, §3.1, §3.2, §5.2 check 1). The attribute stays raw; RFC 8205 §5.2
+    /// requires treat-as-withdraw.
+    BgpsecPathMalformed {
+        /// Human-readable description of the structural failure
+        reason: String,
+    },
+    /// An UPDATE carries both BGPSEC_PATH and AS_PATH (RFC 8205 §3, §4.1,
+    /// §5.2 step 4). The attributes are mutually exclusive;
+    /// treat-as-withdraw.
+    BgpsecPathWithAsPath,
+    /// A BGPsec UPDATE advertises more than one prefix (RFC 8205 §4.1: a
+    /// BGPsec UPDATE MUST advertise a route to only a single prefix).
+    /// Treat-as-withdraw.
+    BgpsecUpdateMultiplePrefixes {
+        /// Number of prefixes carried by the UPDATE
+        prefix_count: usize,
+    },
+    /// A BGPsec UPDATE carries classic NLRI instead of encoding its prefix in
+    /// MP_REACH_NLRI (RFC 8205 §4.1). Treat-as-withdraw.
+    BgpsecPrefixNotInMpReach,
+    /// A Signature_Block does not contain one Signature Segment for each
+    /// Secure_Path Segment (RFC 8205 §3.2, §5.2 check 3). Treat-as-withdraw.
+    BgpsecSignatureSegmentCountMismatch {
+        /// Algorithm Suite Identifier of the mismatched Signature_Block
+        algorithm_suite: u8,
+        /// Number of Secure_Path Segments in the Secure_Path
+        secure_path_segments: usize,
+        /// Number of Signature Segments carried in the block
+        signature_segments: usize,
+    },
+    /// A Secure_Path Segment has unassigned Flags bits set (RFC 8205 §3.1:
+    /// the sender MUST set them to 0 and the receiver ignores them).
+    /// Sender-side finding; the Flags octet is preserved for re-encoding.
+    BgpsecSecurePathUnassignedFlags {
+        /// Raw Flags octet of the first offending Secure_Path Segment
+        flags: u8,
+    },
 }
 
 /// Requirement level of an RFC clause behind a validation rule.
@@ -871,13 +923,19 @@ enum RuleId {
     BmpRouteMirroringNoTlvs,
     BmpRouteMirroringErroredPduWithoutBgpMessage,
     BmpStatsReportEmpty,
+    BgpsecPathMalformed,
+    BgpsecPathWithAsPath,
+    BgpsecUpdateMultiplePrefixes,
+    BgpsecPrefixNotInMpReach,
+    BgpsecSignatureSegmentCountMismatch,
+    BgpsecSecurePathUnassignedFlags,
 }
 
 use RequirementLevel::{Must, MustNot, Should, ShouldNot};
 use RuleSide::{Both, Receiver, Sender};
 use ValidationAction::{AfiSafiDisable, AttributeDiscard, SessionReset, TreatAsWithdraw};
 
-static VALIDATION_RULES: [ValidationRule; 80] = [
+static VALIDATION_RULES: [ValidationRule; 86] = [
     ValidationRule {
         code: "attribute_flags_error",
         rfc_refs: &[
@@ -1489,6 +1547,54 @@ static VALIDATION_RULES: [ValidationRule; 80] = [
         rfc_refs: &[rfc_ref("RFC 7854", "4.8", Must, Sender)],
         action: RuleAction::Fixed(ValidationAction::None),
     },
+    ValidationRule {
+        code: "bgpsec_path_malformed",
+        rfc_refs: &[
+            rfc_ref("RFC 8205", "3", Must, Receiver),
+            rfc_ref("RFC 8205", "3.1", Must, Receiver),
+            rfc_ref("RFC 8205", "3.2", Must, Receiver),
+            rfc_ref("RFC 8205", "5.2", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "bgpsec_path_with_as_path",
+        rfc_refs: &[
+            rfc_ref("RFC 8205", "3", MustNot, Receiver),
+            rfc_ref("RFC 8205", "4.1", MustNot, Receiver),
+            rfc_ref("RFC 8205", "5.2", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "bgpsec_update_multiple_prefixes",
+        rfc_refs: &[
+            rfc_ref("RFC 8205", "4.1", Must, Receiver),
+            rfc_ref("RFC 8205", "5.2", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "bgpsec_prefix_not_in_mp_reach",
+        rfc_refs: &[
+            rfc_ref("RFC 8205", "4.1", Must, Receiver),
+            rfc_ref("RFC 8205", "5.2", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "bgpsec_signature_segment_count_mismatch",
+        rfc_refs: &[
+            rfc_ref("RFC 8205", "3.2", Must, Receiver),
+            rfc_ref("RFC 8205", "5.2", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "bgpsec_secure_path_unassigned_flags",
+        rfc_refs: &[rfc_ref("RFC 8205", "3.1", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
 ];
 
 /// All validation rules with their RFC references, in enum declaration order.
@@ -1712,6 +1818,21 @@ impl BgpValidationWarning {
             | BgpValidationWarning::TunnelEncapNoValidTlvs { .. } => {
                 ValidationAction::TreatAsWithdraw
             }
+            // RFC 8205 §5.2: syntactical or protocol errors in the BGPsec_PATH
+            // attribute, and the BGPsec UPDATE rules whose violation makes the
+            // attribute invalid (AS_PATH coexistence, single-prefix, MP_REACH
+            // carriage, one Signature Segment per Secure_Path Segment), are
+            // handled with treat-as-withdraw.
+            BgpValidationWarning::BgpsecPathMalformed { .. }
+            | BgpValidationWarning::BgpsecPathWithAsPath
+            | BgpValidationWarning::BgpsecUpdateMultiplePrefixes { .. }
+            | BgpValidationWarning::BgpsecPrefixNotInMpReach
+            | BgpValidationWarning::BgpsecSignatureSegmentCountMismatch { .. } => {
+                ValidationAction::TreatAsWithdraw
+            }
+            // RFC 8205 §3.1: the sender MUST zero the unassigned Flags bits and
+            // the receiver ignores them; sender-side finding only.
+            BgpValidationWarning::BgpsecSecurePathUnassignedFlags { .. } => ValidationAction::None,
         }
     }
 
@@ -1864,6 +1985,18 @@ impl BgpValidationWarning {
                 RuleId::BmpRouteMirroringErroredPduWithoutBgpMessage
             }
             BgpValidationWarning::BmpStatsReportEmpty => RuleId::BmpStatsReportEmpty,
+            BgpValidationWarning::BgpsecPathMalformed { .. } => RuleId::BgpsecPathMalformed,
+            BgpValidationWarning::BgpsecPathWithAsPath => RuleId::BgpsecPathWithAsPath,
+            BgpValidationWarning::BgpsecUpdateMultiplePrefixes { .. } => {
+                RuleId::BgpsecUpdateMultiplePrefixes
+            }
+            BgpValidationWarning::BgpsecPrefixNotInMpReach => RuleId::BgpsecPrefixNotInMpReach,
+            BgpValidationWarning::BgpsecSignatureSegmentCountMismatch { .. } => {
+                RuleId::BgpsecSignatureSegmentCountMismatch
+            }
+            BgpValidationWarning::BgpsecSecurePathUnassignedFlags { .. } => {
+                RuleId::BgpsecSecurePathUnassignedFlags
+            }
         };
         &VALIDATION_RULES[id as usize]
     }
@@ -2295,6 +2428,33 @@ impl Display for BgpValidationWarning {
             BgpValidationWarning::BmpStatsReportEmpty => write!(
                 f,
                 "BMP Statistics Report carries zero statistics (RFC 7854 §4.8)"
+            ),
+            BgpValidationWarning::BgpsecPathMalformed { reason } => {
+                write!(f, "Malformed BGPsec_PATH attribute: {reason}")
+            }
+            BgpValidationWarning::BgpsecPathWithAsPath => write!(
+                f,
+                "BGPsec_PATH and AS_PATH are mutually exclusive in an UPDATE (RFC 8205 §3/§4.1)"
+            ),
+            BgpValidationWarning::BgpsecUpdateMultiplePrefixes { prefix_count } => write!(
+                f,
+                "BGPsec UPDATE advertises {prefix_count} prefixes; a BGPsec UPDATE must advertise a route to only a single prefix (RFC 8205 §4.1)"
+            ),
+            BgpValidationWarning::BgpsecPrefixNotInMpReach => write!(
+                f,
+                "BGPsec UPDATE carries classic NLRI; the prefix of a BGPsec UPDATE must be encoded in MP_REACH_NLRI (RFC 8205 §4.1)"
+            ),
+            BgpValidationWarning::BgpsecSignatureSegmentCountMismatch {
+                algorithm_suite,
+                secure_path_segments,
+                signature_segments,
+            } => write!(
+                f,
+                "BGPsec Signature_Block (algorithm suite {algorithm_suite}) carries {signature_segments} Signature Segment(s) for {secure_path_segments} Secure_Path Segment(s) (RFC 8205 §3.2/§5.2)"
+            ),
+            BgpValidationWarning::BgpsecSecurePathUnassignedFlags { flags } => write!(
+                f,
+                "BGPsec Secure_Path Segment Flags 0x{flags:02x} has unassigned bits set; the sender must set them to zero and the receiver ignores them (RFC 8205 §3.1)"
             ),
         }
     }

@@ -25,8 +25,9 @@ pub use tunnel_encap::*;
 use crate::models::network::*;
 use capabilities::{
     AddPathCapability, BgpCapabilityType, BgpExtendedMessageCapability, BgpRoleCapability,
-    EnhancedRouteRefreshCapability, ExtendedNextHopCapability, FourOctetAsCapability,
-    GracefulRestartCapability, MultiprotocolExtensionsCapability, RouteRefreshCapability,
+    BgpsecCapability, EnhancedRouteRefreshCapability, ExtendedNextHopCapability,
+    FourOctetAsCapability, GracefulRestartCapability, MultiprotocolExtensionsCapability,
+    RouteRefreshCapability,
 };
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use std::net::Ipv4Addr;
@@ -321,7 +322,7 @@ impl BgpOpenMessage {
         // failed typed decoding is retained raw and reported as malformed.
         for (code, capability) in &capability_instances {
             if matches!(capability.value, CapabilityValue::Raw(_))
-                && matches!(*code, 1 | 2 | 5 | 6 | 64 | 65 | 69 | 70)
+                && matches!(*code, 1 | 2 | 5 | 6 | 7 | 64 | 65 | 69 | 70)
             {
                 warnings.push(BgpValidationWarning::MalformedCapabilityValue {
                     capability_code: *code,
@@ -427,6 +428,8 @@ pub enum CapabilityValue {
     BgpRole(BgpRoleCapability),
     /// BGP Extended Message capability - RFC 8654
     BgpExtendedMessage(BgpExtendedMessageCapability),
+    /// BGPsec capability - RFC 8205 §2.1
+    Bgpsec(BgpsecCapability),
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Eq)]

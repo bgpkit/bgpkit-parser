@@ -596,6 +596,80 @@ impl FourOctetAsCapability {
     }
 }
 
+/// BGPsec capability - RFC 8205 §2.1
+///
+/// Capability code 7, Capability Length 3. The value is:
+///
+/// ```text
+///  0   1   2   3      4      5   6   7
+/// +---------------------------------------+
+/// | Version          | Dir |  Unassigned  |
+/// +---------------------------------------+
+/// |                AFI (2 octets)         |
+/// +---------------------------------------+
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BgpsecCapability {
+    /// BGPsec version, 4-bit field; RFC 8205 §2.1 defines version 0.
+    pub version: u8,
+    /// Direction bit: `true` to send BGPsec UPDATEs, `false` to receive them.
+    pub send: bool,
+    /// The three unassigned bits of the first octet, preserved for round-trip.
+    pub unassigned: u8,
+    /// Address Family Identifier.
+    pub afi: Afi,
+}
+
+impl BgpsecCapability {
+    /// Create a BGPsec capability with the unassigned bits set to zero.
+    pub const fn new(version: u8, send: bool, afi: Afi) -> Self {
+        Self {
+            version,
+            send,
+            unassigned: 0,
+            afi,
+        }
+    }
+
+    /// Parse the BGPsec capability value from raw bytes - RFC 8205 §2.1.
+    ///
+    /// RFC 8205 §2.1: "The capability length for this capability MUST be set
+    /// to 3." Any other length is rejected so the caller retains the bytes raw
+    /// and reports the finding.
+    #[cfg(feature = "parser")]
+    pub fn parse(mut data: Bytes) -> Result<Self, ParserError> {
+        if data.len() != 3 {
+            return Err(ParserError::ParseError(format!(
+                "BGPsec capability length {} is not 3",
+                data.len()
+            )));
+        }
+
+        let first = data.read_u8()?;
+        let version = first >> 4;
+        let send = (first & 0x08) != 0;
+        let unassigned = first & 0x07;
+        let afi = Afi::try_from(data.read_u16()?)?;
+
+        Ok(Self {
+            version,
+            send,
+            unassigned,
+            afi,
+        })
+    }
+
+    /// Encode the BGPsec capability to its 3-octet value - RFC 8205 §2.1.
+    #[cfg(feature = "parser")]
+    pub fn encode(&self) -> Bytes {
+        let first =
+            ((self.version & 0x0f) << 4) | (u8::from(self.send) << 3) | (self.unassigned & 0x07);
+        let afi = u16::from(self.afi);
+        Bytes::copy_from_slice(&[first, (afi >> 8) as u8, afi as u8])
+    }
+}
+
 /// BGP Role capability - RFC 9234
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1269,5 +1343,40 @@ mod tests {
         let invalid_bytes = Bytes::from(vec![0x01]);
         let result = BgpExtendedMessageCapability::parse(invalid_bytes);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_bgpsec_capability() {
+        use crate::models::network::Afi;
+
+        // Version 0, receive (Dir=0), AFI 1 (IPv4): 00 00 01.
+        let capability = BgpsecCapability::new(0, false, Afi::Ipv4);
+        assert_eq!(capability.encode().as_ref(), &[0x00, 0x00, 0x01]);
+        assert_eq!(
+            BgpsecCapability::parse(capability.encode()).unwrap(),
+            capability
+        );
+
+        // Version 1, send (Dir=1), unassigned bits 0b010, AFI 2 (IPv6).
+        let capability = BgpsecCapability {
+            version: 1,
+            send: true,
+            unassigned: 0x02,
+            afi: Afi::Ipv6,
+        };
+        let encoded = capability.encode();
+        assert_eq!(encoded.as_ref(), &[0x1a, 0x00, 0x02]);
+        assert_eq!(BgpsecCapability::parse(encoded).unwrap(), capability);
+    }
+
+    #[test]
+    fn test_bgpsec_capability_invalid_length() {
+        for len in [0usize, 1, 2, 4] {
+            let data = Bytes::from(vec![0u8; len]);
+            assert!(
+                BgpsecCapability::parse(data).is_err(),
+                "length {len} must be rejected"
+            );
+        }
     }
 }

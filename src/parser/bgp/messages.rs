@@ -10,8 +10,9 @@ use crate::error::{
 };
 use crate::models::capabilities::{
     AddPathCapability, BgpCapabilityType, BgpExtendedMessageCapability, BgpRoleCapability,
-    EnhancedRouteRefreshCapability, ExtendedNextHopCapability, FourOctetAsCapability,
-    GracefulRestartCapability, MultiprotocolExtensionsCapability, RouteRefreshCapability,
+    BgpsecCapability, EnhancedRouteRefreshCapability, ExtendedNextHopCapability,
+    FourOctetAsCapability, GracefulRestartCapability, MultiprotocolExtensionsCapability,
+    RouteRefreshCapability,
 };
 use crate::models::error::BgpError;
 use crate::parser::bgp::attributes::{
@@ -378,6 +379,9 @@ pub fn parse_capability_tlvs(param_data: &mut Bytes) -> Result<Vec<Capability>, 
             BgpCapabilityType::ENHANCED_ROUTE_REFRESH_CAPABILITY => {
                 parse_capability!(EnhancedRouteRefreshCapability::parse, EnhancedRouteRefresh)
             }
+            BgpCapabilityType::BGPSEC_CAPABILITY => {
+                parse_capability!(BgpsecCapability::parse, Bgpsec)
+            }
             _ => CapabilityValue::Raw(capability_data),
         };
 
@@ -570,6 +574,7 @@ fn encode_bgp_open_param_value(param: &OptParam) -> Result<Bytes, EncodingError>
                     CapabilityValue::AddPath(ap) => ap.encode(),
                     CapabilityValue::BgpRole(br) => br.encode(),
                     CapabilityValue::BgpExtendedMessage(bem) => bem.encode(),
+                    CapabilityValue::Bgpsec(cap) => cap.encode(),
                     CapabilityValue::Raw(raw) => Bytes::from(raw.clone()),
                 };
                 put_u8_len_slice(&mut buf, "BGP capability value length", &encoded_value)?;
@@ -734,6 +739,11 @@ pub fn parse_bgp_update_message(
         attributes.has_attr(AttrType::MP_REACHABLE_NLRI),
         announced_bytes_present,
     );
+    // RFC 8205 §3 / §4.1 / §5.2: BGPSEC_PATH replaces AS_PATH, the advertised
+    // prefix must be carried in MP_REACH_NLRI, and only one prefix may be
+    // advertised in a BGPsec UPDATE. Peer, signing and validation context is
+    // out of scope for single-message parsing.
+    attributes.check_bgpsec_path_update(&announced_prefixes, announced_bytes_present);
 
     // Sender-side conformance check: an UPDATE should carry at most one NLRI
     // carrier (WITHDRAWN ROUTES, classic NLRI, MP_REACH_NLRI, or MP_UNREACH_NLRI).

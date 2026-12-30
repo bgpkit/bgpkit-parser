@@ -346,6 +346,13 @@ fn capability_summary(cap: &Capability) -> String {
             cap.ty,
             ap.address_families.len()
         ),
+        CapabilityValue::Bgpsec(bgpsec) => format!(
+            "{:?}: version {} {:?}/{}",
+            cap.ty,
+            bgpsec.version,
+            bgpsec.afi,
+            if bgpsec.send { "send" } else { "receive" }
+        ),
         _ => format!("{:?}", cap.ty),
     }
 }
@@ -543,6 +550,11 @@ fn render_attribute(value: &AttributeValue) -> Option<String> {
         AttributeValue::Aigp(v) => format!("AIGP: {v:?}"),
         AttributeValue::BfdDiscriminator(v) => format!("BFD_DISCRIMINATOR: {v:?}"),
         AttributeValue::DomainPath(v) => format!("BGP_DOMAIN_PATH: {v:?}"),
+        AttributeValue::BgpsecPath(v) => format!(
+            "BGPSEC_PATH: {} secure path segment(s), {} signature block(s)",
+            v.secure_path.len(),
+            v.signature_blocks.len()
+        ),
         AttributeValue::Nhc(v) => format!("NEXT_HOP_DEPENDENT_CHARACTERISTIC: {v:?}"),
         AttributeValue::TrafficEngineering(v) => format!("TRAFFIC_ENGINEERING: {v:?}"),
         AttributeValue::TunnelEncapsulation(v) => format!("TUNNEL_ENCAPSULATION: {v:?}"),

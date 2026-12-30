@@ -196,6 +196,7 @@ fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
             | AttributeValue::TrafficEngineering(_)
             | AttributeValue::Aigp(_)
             | AttributeValue::DomainPath(_)
+            | AttributeValue::BgpsecPath(_)
             | AttributeValue::Nhc(_)
             | AttributeValue::BfdDiscriminator(_)
             | AttributeValue::BgpPrefixSid(_)

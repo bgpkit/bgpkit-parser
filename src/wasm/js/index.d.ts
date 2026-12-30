@@ -49,8 +49,8 @@ export function parseRisLiveMessageRaw(message: string): RisLiveRawFull;
 /**
  * Parse a single BGP UPDATE message (with header) with full attribute
  * fidelity: elements, every path attribute (including the ones the elem
- * projection drops — originator ID, cluster list, AIGP, raw-retained
- * BGPSEC_PATH/ATTR_SET, ...), and RFC 7606 validation warnings.
+ * projection drops — originator ID, cluster list, AIGP, typed BGPSEC_PATH,
+ * raw-retained ATTR_SET, ...), and RFC 7606 validation warnings.
  */
 export function parseBgpUpdateFull(data: Uint8Array): BgpUpdateFull;
 

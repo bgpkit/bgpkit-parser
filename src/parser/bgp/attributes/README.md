@@ -28,6 +28,7 @@
 | BGP Link-State           | [RFC7752][rfc7752] | 29    | Yes       |
 | BGP Domain Path          | [RFC10039][rfc10039] | 36    | Yes       |
 | Next Hop-Dependent Characteristic | [RFC10093][rfc10093] | 39 | Yes |
+| BGPsec_PATH              | [RFC8205][rfc8205] | 33    | Yes       |
 
 ## Known Limitations
 
@@ -36,7 +37,6 @@
 | ATTR_SET                        | [RFC6368][rfc6368]            | 128       | Raw-retained / model only  | Structured nested parser not yet implemented |
 | PMSI_TUNNEL                     | [RFC6514][rfc6514]            | 22        | Raw-retained              | Structured parser not implemented |
 | PE_DISTINGUISHER_LABELS         | [RFC6514][rfc6514]            | 27        | Raw-retained              | Structured parser not implemented |
-| BGPSEC_PATH                     | [RFC8205][rfc8205]            | 33        | Raw-retained              | Structured parser not implemented |
 
 **Legend:**
 - **Raw-retained**: Attribute value bytes are preserved as `AttributeValue::Raw(AttrRaw)` and can be re-encoded, but no structured parser exists yet.

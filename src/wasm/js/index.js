@@ -82,7 +82,7 @@ function parseRisLiveMessageRaw(message) {
  *
  * Like parseBgpUpdate() but additionally returns every path attribute
  * (including the ones the elem projection drops, e.g. originator ID,
- * cluster list, AIGP, raw-retained BGPSEC_PATH/ATTR_SET) and RFC 7606
+ * cluster list, AIGP, typed BGPSEC_PATH, raw-retained ATTR_SET) and RFC 7606
  * validation warnings.
  *
  * @param {Uint8Array} data - Raw BGP message bytes (with header)

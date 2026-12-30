@@ -861,6 +861,7 @@ Typed parsing for these RFC-defined BGP path attributes:
 - [RFC 10039](https://datatracker.ietf.org/doc/html/rfc10039): BGP Domain Path (D-PATH) Attribute
 - [RFC 10093](https://datatracker.ietf.org/doc/html/rfc10093): BGP Next Hop-Dependent Characteristics (NHC) Attribute
 - [RFC 10005](https://datatracker.ietf.org/doc/html/rfc10005): BGP Link Bandwidth Extended Community
+- [RFC 8205](https://datatracker.ietf.org/doc/html/rfc8205): BGPsec_PATH Attribute
 
 Additional known attribute type codes are raw-retained (`AttributeValue::Raw`) and re-encoded faithfully. Deprecated and unassigned codes are also preserved.
 

@@ -1665,6 +1665,42 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             "bmp_stats_report_empty",
             ValidationAction::None,
         ),
+        (
+            BgpValidationWarning::BgpsecPathMalformed {
+                reason: "bad".into(),
+            },
+            "bgpsec_path_malformed",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::BgpsecPathWithAsPath,
+            "bgpsec_path_with_as_path",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::BgpsecUpdateMultiplePrefixes { prefix_count: 2 },
+            "bgpsec_update_multiple_prefixes",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::BgpsecPrefixNotInMpReach,
+            "bgpsec_prefix_not_in_mp_reach",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::BgpsecSignatureSegmentCountMismatch {
+                algorithm_suite: 1,
+                secure_path_segments: 2,
+                signature_segments: 1,
+            },
+            "bgpsec_signature_segment_count_mismatch",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::BgpsecSecurePathUnassignedFlags { flags: 0x02 },
+            "bgpsec_secure_path_unassigned_flags",
+            ValidationAction::None,
+        ),
     ];
 
     let mut seen_codes = HashSet::new();
@@ -1674,13 +1710,13 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         assert!(!warning.to_string().is_empty());
         seen_codes.insert(warning.code());
     }
-    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012/8669/9252/9793/7311/10093/4271/6793/4724/5492/7313/7854).
-    assert_eq!(seen_codes.len(), 80);
+    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012/8669/9252/9793/7311/10093/4271/6793/4724/5492/7313/7854/8205).
+    assert_eq!(seen_codes.len(), 86);
 
     // Every rule carries unique code and at least one RFC reference; the
     // warning's own code()/action() must agree with its static metadata.
     let rules = validation_rules();
-    assert_eq!(rules.len(), 80);
+    assert_eq!(rules.len(), 86);
     let mut rule_codes = HashSet::new();
     for rule in rules {
         assert!(

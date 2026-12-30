@@ -216,7 +216,8 @@ pub(crate) fn handle_record_parse_error<R>(
             true
         }
         ParserError::MpReachNextHopLengthMismatch { .. }
-        | ParserError::MalformedFlowSpecNlri { .. } => {
+        | ParserError::MalformedFlowSpecNlri { .. }
+        | ParserError::MalformedBgpsecPath { .. } => {
             if parser.options.show_warnings {
                 warn!("parser warn: {}", error);
             }

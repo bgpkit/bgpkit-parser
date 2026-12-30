@@ -448,6 +448,20 @@ fn locate_warning_span(
         | W::BmpRouteMirroringNoTlvs
         | W::BmpRouteMirroringErroredPduWithoutBgpMessage
         | W::BmpStatsReportEmpty => None,
+        W::BgpsecPathMalformed { .. }
+        | W::BgpsecSecurePathUnassignedFlags { .. }
+        | W::BgpsecSignatureSegmentCountMismatch { .. } => {
+            current_attr_span(33).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::BgpsecPathWithAsPath => current_attr_span(33)
+            .or_else(|| current_attr_span(2))
+            .or_else(|| section_span("bgp.update.path_attributes")),
+        W::BgpsecPrefixNotInMpReach => {
+            current_attr_span(33).or_else(|| section_span("bgp.update.nlri"))
+        }
+        W::BgpsecUpdateMultiplePrefixes { .. } => current_attr_span(33)
+            .or_else(|| current_attr_span(14))
+            .or_else(|| section_span("bgp.update.path_attributes")),
     }
 }
 

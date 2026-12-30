@@ -208,13 +208,16 @@ impl Attributes {
         }
 
         // ORIGIN and AS_PATH are universally mandatory for all announcements.
+        // RFC 8205 §5.2: for BGPsec UPDATE messages the RFC 4271 §6.3 checks on
+        // the AS_PATH attribute do not apply, and BGPSEC_PATH takes the place of
+        // AS_PATH, so a BGPSEC_PATH-bearing announcement does not require AS_PATH.
         if !self.has_attr(AttrType::ORIGIN) {
             self.validation_warnings
                 .push(BgpValidationWarning::MissingWellKnownAttribute {
                     attr_type: AttrType::ORIGIN,
                 });
         }
-        if !self.has_attr(AttrType::AS_PATH) {
+        if !self.has_attr(AttrType::AS_PATH) && !self.has_attr(AttrType::BGPSEC_PATH) {
             self.validation_warnings
                 .push(BgpValidationWarning::MissingWellKnownAttribute {
                     attr_type: AttrType::AS_PATH,
@@ -299,6 +302,48 @@ impl Attributes {
     ) {
         if !has_mp_reach && !has_standard_nlri && self.has_attr(AttrType::NEXT_HOP) {
             self.add_validation_warning(BgpValidationWarning::NextHopWithoutLegacyNlri);
+        }
+    }
+
+    /// RFC 8205 §3, §4.1, §5.2: single-message checks on an UPDATE carrying
+    /// BGPSEC_PATH.
+    ///
+    /// A BGPsec UPDATE replaces AS_PATH with BGPSEC_PATH, must not carry both
+    /// attributes, must encode its prefix in MP_REACH_NLRI rather than classic
+    /// NLRI, and must advertise only one prefix. Peer AS, confederation,
+    /// pCount=0 and signature verification need session or RPKI context that
+    /// MRT messages do not carry, so they stay out of the parser.
+    pub(crate) fn check_bgpsec_path_update(
+        &mut self,
+        announced_prefixes: &[NetworkPrefix],
+        has_standard_nlri: bool,
+    ) {
+        if !self.has_attr(AttrType::BGPSEC_PATH) {
+            return;
+        }
+
+        if self.has_attr(AttrType::AS_PATH) {
+            self.add_validation_warning(BgpValidationWarning::BgpsecPathWithAsPath);
+        }
+
+        if has_standard_nlri {
+            self.add_validation_warning(BgpValidationWarning::BgpsecPrefixNotInMpReach);
+        }
+
+        let mut prefix_count = announced_prefixes.len();
+        for attribute in &self.inner {
+            if let AttributeValue::MpReachNlri(nlri) = &attribute.value {
+                prefix_count += nlri.prefixes.len();
+                prefix_count += nlri.labeled_prefixes.as_ref().map_or(0, Vec::len);
+                prefix_count += nlri.link_state_nlris.as_ref().map_or(0, Vec::len);
+                prefix_count += nlri.flowspec_nlris.as_ref().map_or(0, Vec::len);
+                prefix_count += nlri.evpn_nlris.as_ref().map_or(0, Vec::len);
+            }
+        }
+        if prefix_count > 1 {
+            self.add_validation_warning(BgpValidationWarning::BgpsecUpdateMultiplePrefixes {
+                prefix_count,
+            });
         }
     }
 
@@ -888,6 +933,67 @@ pub struct DomainPathDomain {
     pub isf_safi_type: u8,
 }
 
+/// BGPsec_PATH attribute - RFC 8205 §3
+///
+/// Optional non-transitive attribute (type code 33) carrying the secured path
+/// of a BGPsec UPDATE. The Secure_Path is a sequence of 6-octet segments and
+/// is followed by one or two Signature_Blocks. Opaque fields (SKI and
+/// signature bytes) are kept verbatim so the attribute re-encodes
+/// byte-for-byte.
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BgpsecPathAttribute {
+    /// Secure_Path segments in wire order (RFC 8205 §3.1).
+    pub secure_path: Vec<BgpsecSecurePathSegment>,
+    /// Signature_Blocks in wire order (RFC 8205 §3.2); one or two blocks.
+    pub signature_blocks: Vec<BgpsecSignatureBlock>,
+}
+
+/// One 6-octet Secure_Path Segment - RFC 8205 §3.1
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BgpsecSecurePathSegment {
+    /// pCount: number of repetitions of the AS number the signature covers.
+    pub p_count: u8,
+    /// Raw Flags octet: the most significant bit is Confed_Segment, the
+    /// remaining 7 bits are unassigned.
+    pub flags: u8,
+    /// 4-octet AS Number of the speaker that added this segment.
+    pub asn: Asn,
+}
+
+impl BgpsecSecurePathSegment {
+    /// Whether the Confed_Segment flag (most significant Flags bit) is set.
+    pub const fn confed_segment(&self) -> bool {
+        self.flags & 0x80 != 0
+    }
+
+    /// The 7 unassigned Flags bits, preserved exactly as carried.
+    pub const fn unassigned_flags(&self) -> u8 {
+        self.flags & 0x7f
+    }
+}
+
+/// One Signature_Block - RFC 8205 §3.2
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BgpsecSignatureBlock {
+    /// Algorithm Suite Identifier (RFC 8208).
+    pub algorithm_suite: u8,
+    /// Signature Segments in wire order, one per Secure_Path Segment.
+    pub signatures: Vec<BgpsecSignatureSegment>,
+}
+
+/// One Signature Segment - RFC 8205 §3.2
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BgpsecSignatureSegment {
+    /// 20-octet Subject Key Identifier.
+    pub ski: [u8; 20],
+    /// Signature bytes, exactly as carried.
+    pub signature: Bytes,
+}
+
 /// BGP Traffic Engineering Attribute - RFC 5543
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1025,6 +1131,9 @@ pub enum AttributeValue {
     /// BGP Domain Path (D-PATH) attribute - RFC 10039
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>"))]
     DomainPath(DomainPathAttribute),
+    /// BGPsec_PATH attribute - RFC 8205 §3
+    #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>"))]
+    BgpsecPath(BgpsecPathAttribute),
     /// Next Hop-Dependent Characteristics (NHC) attribute - RFC 10093
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>"))]
     Nhc(NhcAttribute),
@@ -1097,6 +1206,7 @@ impl AttributeValue {
             AttributeValue::Bier(_) => AttrType::BIER,
             AttributeValue::Sfp(_) => AttrType::SFP_ATTRIBUTE,
             AttributeValue::DomainPath(_) => AttrType::BGP_DOMAIN_PATH,
+            AttributeValue::BgpsecPath(_) => AttrType::BGPSEC_PATH,
             AttributeValue::Nhc(_) => AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC,
             AttributeValue::Development(_) => AttrType::DEVELOPMENT,
             AttributeValue::Raw(x) | AttributeValue::Deprecated(x) | AttributeValue::Unknown(x) => {
@@ -1146,6 +1256,7 @@ impl AttributeValue {
             AttributeValue::Bier(_) => Some(OptionalTransitive),
             AttributeValue::Sfp(_) => Some(OptionalTransitive),
             AttributeValue::DomainPath(_) => Some(OptionalTransitive),
+            AttributeValue::BgpsecPath(_) => Some(OptionalNonTransitive),
             AttributeValue::Nhc(_) => Some(OptionalTransitive),
             AttributeValue::AttrSet(_) => Some(OptionalTransitive),
             _ => None,

@@ -14,6 +14,7 @@ mod attr_24_traffic_engineering;
 mod attr_26_aigp;
 mod attr_29_linkstate;
 mod attr_32_large_communities;
+mod attr_33_bgpsec_path;
 mod attr_35_otc;
 mod attr_36_domain_path;
 mod attr_37_sfp;
@@ -78,6 +79,7 @@ pub(crate) use crate::parser::bgp::attributes::attr_32_large_communities::parse_
 use crate::parser::bgp::attributes::attr_32_large_communities::{
     encode_large_communities, parse_large_communities,
 };
+use crate::parser::bgp::attributes::attr_33_bgpsec_path::{encode_bgpsec_path, parse_bgpsec_path};
 use crate::parser::bgp::attributes::attr_35_otc::{
     encode_only_to_customer, parse_only_to_customer,
 };
@@ -205,7 +207,6 @@ pub(crate) fn is_raw_retained_attr(attr_type: AttrType) -> bool {
         AttrType::RESERVED
             | AttrType::PMSI_TUNNEL
             | AttrType::PE_DISTINGUISHER_LABELS
-            | AttrType::BGPSEC_PATH
             | AttrType::ATTR_SET
     )
 }
@@ -429,6 +430,12 @@ impl AttributeValidationState {
                     next_hop_length: *next_hop_length,
                 });
             debug!("MP_REACH_NLRI next hop length mismatch: {}", error);
+        } else if let ParserError::MalformedBgpsecPath { reason } = error {
+            self.warnings
+                .push(BgpValidationWarning::BgpsecPathMalformed {
+                    reason: reason.clone(),
+                });
+            debug!("malformed BGPsec_PATH attribute: {}", error);
         } else if partial {
             self.warnings
                 .push(BgpValidationWarning::PartialAttributeError {
@@ -1205,6 +1212,14 @@ where
                 AttrType::TRAFFIC_ENGINEERING => parse_traffic_engineering(attr_data),
                 AttrType::BGP_LS_ATTRIBUTE => parse_link_state_attribute(attr_data),
                 AttrType::BGP_DOMAIN_PATH => parse_domain_path(attr_data),
+                AttrType::BGPSEC_PATH => {
+                    let mut bgpsec_warnings = Vec::new();
+                    let parsed = parse_bgpsec_path(attr_data, &mut bgpsec_warnings);
+                    for warning in bgpsec_warnings {
+                        validation.add_warning(warning);
+                    }
+                    parsed
+                }
                 AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC => {
                     let mut nhc_warnings = Vec::new();
                     let parsed = parse_nhc(attr_data, &mut nhc_warnings);
@@ -1424,6 +1439,7 @@ impl Attribute {
                 }
                 AttributeValue::TrafficEngineering(v) => encode_traffic_engineering(v, b)?,
                 AttributeValue::DomainPath(v) => encode_domain_path(v, b)?,
+                AttributeValue::BgpsecPath(v) => encode_bgpsec_path(v, b)?,
                 AttributeValue::Nhc(v) => encode_nhc(v, b)?,
                 AttributeValue::BfdDiscriminator(v) => encode_bfd_discriminator(v, b)?,
                 AttributeValue::BgpPrefixSid(v) => encode_bgp_prefix_sid(v, b)?,
@@ -1870,7 +1886,7 @@ mod tests {
 
     #[test]
     fn test_all_raw_retained_attribute_codes_parse_and_round_trip() {
-        let raw_codes = [0, 22, 24, 27, 33, 128];
+        let raw_codes = [0, 22, 24, 27, 128];
 
         for code in raw_codes {
             let wire = vec![0xc0, code, 0x02, 0xaa, 0xbb];
@@ -1965,6 +1981,20 @@ mod tests {
                 ],
                 "NHC",
             ),
+            (
+                vec![
+                    0x80, 0x21, 0x25, // BGPsec_PATH, 37-octet value
+                    0x00, 0x08, // Secure_Path Length: 8 (2 + one 6-octet segment)
+                    0x01, 0x00, 0x00, 0x00, 0xfc, 0x00, // pCount 1, Flags 0, AS 64512
+                    0x00, 0x1d, // Signature_Block Length: 29 (2 + 1 + 26)
+                    0x01, // Algorithm Suite 1
+                    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+                    0x11, // SKI (20 octets)
+                    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x00, 0x04, 0xaa,
+                    0xbb, 0xcc, 0xdd, // Signature Length 4 + signature
+                ],
+                "BGPsec_PATH",
+            ),
         ];
 
         for (wire, name) in cases {
@@ -1978,7 +2008,8 @@ mod tests {
                 | ("BIER", AttributeValue::Bier(_))
                 | ("SFP", AttributeValue::Sfp(_))
                 | ("BGP Domain Path", AttributeValue::DomainPath(_))
-                | ("NHC", AttributeValue::Nhc(_)) => {}
+                | ("NHC", AttributeValue::Nhc(_))
+                | ("BGPsec_PATH", AttributeValue::BgpsecPath(_)) => {}
                 (_, value) => panic!("unexpected value for {name}: {value:?}"),
             }
             assert_eq!(
