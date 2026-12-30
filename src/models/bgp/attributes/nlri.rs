@@ -22,18 +22,23 @@ pub struct Nlri {
     /// MPLS-labeled IP prefixes (SAFI 4 announcements only) - RFC 3107/8277
     /// Withdrawals are routed to `prefixes`, not here
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>[] | null"))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub labeled_prefixes: Option<Vec<LabeledNetworkPrefix>>,
     /// Link-State NLRI data - RFC 7752
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>[] | null"))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub link_state_nlris: Option<Vec<crate::models::bgp::linkstate::LinkStateNlri>>,
     /// Flow-Spec NLRI data - RFC 8955/8956
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>[] | null"))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub flowspec_nlris: Option<Vec<crate::models::bgp::flowspec::FlowSpecNlri>>,
     /// EVPN NLRI data - RFC 7432 (AFI 25, SAFI 70)
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>[] | null"))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub evpn_nlris: Option<Vec<crate::models::bgp::evpn::EvpnNlri>>,
     /// Classful Transport NLRI data - RFC 9832 (AFI 1/2, SAFI 76)
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>[] | null"))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub ct_nlris: Option<Vec<ClassfulTransportNlri>>,
 }
 
@@ -53,6 +58,11 @@ pub struct ClassfulTransportNlri {
     pub prefix: ipnet::IpNet,
     /// ADD-PATH path identifier (RFC 7911)
     pub path_id: Option<u32>,
+    /// RFC 8277 §2.4 compatibility field carried by an MP_UNREACH_NLRI
+    /// withdrawal entry (3 octets); `None` for reachable NLRIs, which carry a
+    /// label stack instead.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub withdrawal_compat: Option<[u8; 3]>,
 }
 
 impl Nlri {

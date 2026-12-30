@@ -164,7 +164,8 @@ fn validate_attribute_flags(
 
     // Check if flags match expected (ignoring EXTENDED and PARTIAL flags for this check)
     let relevant_flags = flags & (AttrFlags::OPTIONAL | AttrFlags::TRANSITIVE);
-    if relevant_flags != expected_flags {
+    let flags_mismatch = relevant_flags != expected_flags;
+    if flags_mismatch {
         warnings.push(BgpValidationWarning::AttributeFlagsError {
             attr_type,
             expected_flags: expected_flags.bits(),
@@ -172,8 +173,9 @@ fn validate_attribute_flags(
         });
     }
 
-    // Check partial flag constraint
-    if flags.contains(AttrFlags::PARTIAL) {
+    // Check partial flag constraint (skip when the Optional/Transitive check
+    // already reported this attribute: one finding per flag problem).
+    if flags.contains(AttrFlags::PARTIAL) && !flags_mismatch {
         match attr_type {
             // Partial bit MUST be 0 for well-known attributes and optional non-transitive
             AttrType::ORIGIN
@@ -327,7 +329,9 @@ impl AttributeValidationState {
             self.warnings
                 .push(BgpValidationWarning::AsPathContainsAsSet { attr_type });
         }
-        if has_confed_set {
+        // RFC 6793 §6: confederation segments in AS4_PATH are removed before the
+        // merge, not treated as a malformed AS_PATH.
+        if has_confed_set && attr_type != AttrType::AS4_PATH {
             self.warnings
                 .push(BgpValidationWarning::AsPathContainsConfedSet { attr_type });
         }
@@ -339,6 +343,12 @@ impl AttributeValidationState {
     }
 
     pub(crate) fn observe_mp_reach_next_hop(&mut self, nlri: &Nlri) {
+        // RFC 8955 §4: Flow-Spec next-hop bytes are ignored (the length MUST be
+        // 0; a non-zero length is reported during decoding), so no next-hop
+        // syntax finding is emitted for them.
+        if matches!(nlri.safi, Safi::FlowSpec | Safi::FlowSpecL3Vpn) {
+            return;
+        }
         if let Some(next_hop) = nlri.next_hop {
             self.warnings
                 .extend(validate_mp_next_hop(nlri.afi, nlri.safi, next_hop));
@@ -396,6 +406,11 @@ impl AttributeValidationState {
     /// Record a finding produced by an attribute decoder.
     pub(crate) fn add_warning(&mut self, warning: BgpValidationWarning) {
         self.warnings.push(warning);
+    }
+
+    /// Number of validation findings recorded so far.
+    pub(crate) fn warning_count(&self) -> usize {
+        self.warnings.len()
     }
 
     pub(crate) fn observe_parse_error(
@@ -747,11 +762,20 @@ fn mp_next_hop_global(next_hop: &NextHopAddress) -> RouteNextHopGlobal {
     RouteNextHopGlobal { afi, address }
 }
 
-/// The global address bytes of an NHC header next hop for the IP families.
+/// The AFI and global address bytes of an NHC header next hop, decoded by
+/// length exactly like the MP_REACH_NLRI next hop encoding the header mirrors
+/// (RFC 10093 §2.2): 4 = IPv4; 12 = VPN-IPv4 (8-octet RD + IPv4); 16/32 =
+/// IPv6 (global, optionally plus link-local); 24/48 = VPN-IPv6 (RD + global,
+/// optionally plus RD + link-local).
 fn nhc_next_hop_global(nhc: &NhcAttribute) -> Option<(u16, &[u8])> {
-    match (nhc.afi, nhc.next_hop.len()) {
-        (1, 4) => nhc.next_hop.get(..4).map(|bytes| (1, bytes)),
-        (2, 16) | (2, 32) => nhc.next_hop.get(..16).map(|bytes| (2, bytes)),
+    let bytes = nhc.next_hop.as_slice();
+    match bytes.len() {
+        4 => Some((1, &bytes[..4])),
+        12 => Some((1, &bytes[8..12])),
+        16 => Some((2, &bytes[..16])),
+        24 => Some((2, &bytes[8..24])),
+        32 => Some((2, &bytes[..16])),
+        48 => Some((2, &bytes[8..24])),
         _ => None,
     }
 }
@@ -765,6 +789,7 @@ fn extended_community_attribute_warnings(attributes: &[Attribute]) -> Vec<BgpVal
     use BgpValidationWarning as W;
     let mut warnings = Vec::new();
     let mut redirect_to_ipv4 = false;
+    let mut redirect_to_ipv6 = false;
     for attribute in attributes {
         if let AttributeValue::ExtendedCommunities(communities) = &attribute.value {
             for community in communities {
@@ -783,9 +808,18 @@ fn extended_community_attribute_warnings(attributes: &[Attribute]) -> Vec<BgpVal
                     _ => {}
                 }
             }
+        } else if let AttributeValue::Ipv6AddressSpecificExtendedCommunities(communities) =
+            &attribute.value
+        {
+            if communities
+                .iter()
+                .any(|community| community.flowspec_redirect_to_ipv6().is_some())
+            {
+                redirect_to_ipv6 = true;
+            }
         }
     }
-    if redirect_to_ipv4 {
+    if redirect_to_ipv4 || redirect_to_ipv6 {
         let has_as_set = attributes.iter().any(|attribute| match &attribute.value {
             AttributeValue::AsPath(path) | AttributeValue::As4Path(path) => {
                 path.segments.iter().any(|segment| {
@@ -798,7 +832,12 @@ fn extended_community_attribute_warnings(attributes: &[Attribute]) -> Vec<BgpVal
             _ => false,
         });
         if has_as_set {
-            warnings.push(W::FlowSpecRedirectToIpv4Ignored);
+            if redirect_to_ipv4 {
+                warnings.push(W::FlowSpecRedirectToIpv4Ignored);
+            }
+            if redirect_to_ipv6 {
+                warnings.push(W::FlowSpecRedirectToIpv6Ignored);
+            }
         }
     }
     warnings
@@ -865,19 +904,18 @@ fn nhc_attribute_warnings(
         // A link-local-only NHC next hop is judged during decoding (§2.2.1,
         // §3.3.1); when a BGPID is present, matching needs the peer's OPEN
         // identity, which the offline parser does not see.
-        if nhc.afi == 2 && has_no_global_ipv6(&nhc.next_hop) {
-            continue;
-        }
-        if nhc.afi != 1 && nhc.afi != 2 {
+        if has_no_global_ipv6(&nhc.next_hop) {
             continue;
         }
         let Some(route_next_hop) = &route_next_hop else {
             continue;
         };
+        let Some((nhc_afi, nhc_global)) = nhc_next_hop_global(nhc) else {
+            continue;
+        };
         // RFC 10093 §2.3: compare the header next hop to the route's next hop.
-        let matched = nhc_next_hop_global(nhc).is_some_and(|(afi, global)| {
-            afi == route_next_hop.afi && global == route_next_hop.address.as_slice()
-        });
+        let matched =
+            nhc_afi == route_next_hop.afi && nhc_global == route_next_hop.address.as_slice();
         if !matched {
             warnings.push(BgpValidationWarning::NhcNextHopMismatch {
                 update_next_hop: route_next_hop.address.clone(),
@@ -894,7 +932,12 @@ fn nhc_attribute_warnings(
 ///
 /// Bit mask over the attribute type code (AS_PATH 2, MP_REACH_NLRI 14, MP_UNREACH_NLRI 15,
 /// AS4_PATH 17), one bit per code across four 64-bit words like the validation masks.
-const ROUTE_ATTRIBUTE_MASK: [u64; 4] = [(1 << 2) | (1 << 14) | (1 << 15) | (1 << 17), 0, 0, 0];
+const ROUTE_ATTRIBUTE_MASK: [u64; 4] = [
+    (1 << 2) | (1 << 7) | (1 << 14) | (1 << 15) | (1 << 17),
+    0,
+    0,
+    0,
+];
 
 /// The attribute values a route projection keeps: the first decodable AS_PATH, AS4_PATH,
 /// MP_REACH_NLRI and MP_UNREACH_NLRI.
@@ -902,6 +945,7 @@ const ROUTE_ATTRIBUTE_MASK: [u64; 4] = [(1 << 2) | (1 << 14) | (1 << 15) | (1 <<
 pub(crate) struct RouteAttributeParts {
     as_path: Option<AsPath>,
     as4_path: Option<AsPath>,
+    aggregator_asn: Option<Asn>,
     announced: Vec<NetworkPrefix>,
     withdrawn: Vec<NetworkPrefix>,
 }
@@ -911,11 +955,11 @@ impl RouteAttributeParts {
     pub(crate) fn into_route_parts(
         self,
     ) -> (Option<AsPath>, Vec<NetworkPrefix>, Vec<NetworkPrefix>) {
-        let as_path = match (self.as_path, self.as4_path) {
-            (None, None) => None,
-            (Some(path), None) | (None, Some(path)) => Some(path),
-            (Some(path), Some(as4_path)) => Some(AsPath::merge_aspath_as4path(&path, &as4_path)),
-        };
+        let as_path = AsPath::resolve_effective_path(
+            self.as_path.as_ref(),
+            self.as4_path.as_ref(),
+            self.aggregator_asn,
+        );
         (as_path, self.announced, self.withdrawn)
     }
 }
@@ -1028,6 +1072,9 @@ pub(crate) fn parse_route_attributes(
             AttributeValue::As4Path(path) if parts.as4_path.is_none() => {
                 parts.as4_path = Some(path)
             }
+            AttributeValue::Aggregator { asn, .. } if parts.aggregator_asn.is_none() => {
+                parts.aggregator_asn = Some(asn);
+            }
             AttributeValue::MpReachNlri(nlri) if !seen_announced => {
                 seen_announced = true;
                 parts.announced = nlri.prefixes;
@@ -1133,6 +1180,7 @@ where
         // The attributes that make up nearly every record decode from a borrowed slice, which
         // skips the per-attribute `Bytes` split and its refcount traffic. Each stays in its own
         // branch: routing them through one dispatcher costs more than the split it saves.
+        let warnings_before = validation.warning_count();
         let attr = if matches!(attr_type, AttrType::AS_PATH | AttrType::AS4_PATH) {
             let value = &section[value_start..value_start + attr_length];
             let path_len = match attr_type {
@@ -1334,6 +1382,27 @@ where
                         }
                         AttributeValue::As4Path(path) => {
                             validation.observe_as_path(AttrType::AS4_PATH, path);
+                            // RFC 6793 §6: confederation segments are discarded
+                            // from AS4_PATH at merge time; keep the attribute
+                            // lossless and report the count instead.
+                            let removed = path
+                                .segments
+                                .iter()
+                                .filter(|segment| {
+                                    matches!(
+                                        segment,
+                                        AsPathSegment::ConfedSequence(_)
+                                            | AsPathSegment::ConfedSet(_)
+                                    )
+                                })
+                                .count();
+                            if removed > 0 {
+                                validation.add_warning(
+                                    BgpValidationWarning::As4PathConfedSegmentsDiscarded {
+                                        removed,
+                                    },
+                                );
+                            }
                         }
                         AttributeValue::NextHop(next_hop) => {
                             validation.observe_next_hop(*next_hop);
@@ -1350,52 +1419,16 @@ where
                         _ => {}
                     }
                 }
-                // RFC 6793 §6: AS_CONFED_SEQUENCE and AS_CONFED_SET segments MUST
-                // NOT be carried in AS4_PATH; a receiver discards those segments
-                // and continues with the remaining path.
-                let value = match value {
-                    AttributeValue::As4Path(path) => {
-                        let removed = path
-                            .segments
-                            .iter()
-                            .filter(|segment| {
-                                matches!(
-                                    segment,
-                                    AsPathSegment::ConfedSequence(_) | AsPathSegment::ConfedSet(_)
-                                )
-                            })
-                            .count();
-                        if removed == 0 {
-                            AttributeValue::As4Path(path)
-                        } else {
-                            if keep_mask.is_none() {
-                                validation.add_warning(
-                                    BgpValidationWarning::As4PathConfedSegmentsDiscarded {
-                                        removed,
-                                    },
-                                );
-                            }
-                            let retained: Vec<AsPathSegment> = path
-                                .segments
-                                .iter()
-                                .filter(|segment| {
-                                    !matches!(
-                                        segment,
-                                        AsPathSegment::ConfedSequence(_)
-                                            | AsPathSegment::ConfedSet(_)
-                                    )
-                                })
-                                .cloned()
-                                .collect();
-                            AttributeValue::As4Path(AsPath::from_segments(retained))
-                        }
-                    }
-                    other => other,
-                };
                 emit(value, flag);
             }
             Err(e) => {
-                validation.observe_parse_error(attr_type, partial, &e);
+                // A decoder that already recorded a specific finding for this
+                // failure (for example a TruncatedMsg paired with a treat-as-
+                // withdraw warning) does not also get the generic attribute
+                // error with a different action.
+                if validation.warning_count() == warnings_before {
+                    validation.observe_parse_error(attr_type, partial, &e);
+                }
                 emit(
                     AttributeValue::Raw(AttrRaw {
                         code: raw_code,
@@ -1419,6 +1452,29 @@ where
     Ok((validation_warnings, attr_mask))
 }
 
+/// Re-run the family-dependent Prefix-SID rules for an UPDATE that carries
+/// classic IPv4 unicast NLRI without MP_REACH_NLRI: the attribute section was
+/// decoded before the NLRI family was known, so the family is (1, 1) here.
+pub(crate) fn validate_prefix_sid_classic_nlri(attributes: &mut crate::models::Attributes) {
+    if !attributes
+        .inner
+        .iter()
+        .any(|attribute| matches!(attribute.value, AttributeValue::BgpPrefixSid(_)))
+    {
+        return;
+    }
+    let context = PrefixSidRouteContext::from_attributes(&attributes.inner, Some((1, 1)));
+    let mut warnings = Vec::new();
+    for attribute in &attributes.inner {
+        if let AttributeValue::BgpPrefixSid(prefix_sid) = &attribute.value {
+            validate_bgp_prefix_sid_route(prefix_sid, &context, &mut warnings);
+        }
+    }
+    for warning in warnings {
+        attributes.add_validation_warning(warning);
+    }
+}
+
 /// Whether any route in this NLRI carries an ADD-PATH identifier (RFC 7911).
 ///
 /// The wire format has no flag for it: the encoder has to infer the state from
@@ -1431,6 +1487,10 @@ fn has_path_id(nlri: &Nlri) -> bool {
             .is_some_and(|prefixes| prefixes.iter().any(|p| p.path_id.is_some()))
         || nlri
             .evpn_nlris
+            .as_ref()
+            .is_some_and(|routes| routes.iter().any(|r| r.path_id.is_some()))
+        || nlri
+            .ct_nlris
             .as_ref()
             .is_some_and(|routes| routes.iter().any(|r| r.path_id.is_some()))
 }
@@ -1518,7 +1578,7 @@ impl Attribute {
                 AttributeValue::Raw(v) => b.put_slice(&v.bytes),
                 AttributeValue::Deprecated(v) => b.put_slice(&v.bytes),
                 AttributeValue::Unknown(v) => b.put_slice(&v.bytes),
-                AttributeValue::Aigp(v) => b.put_slice(&encode_aigp(v)),
+                AttributeValue::Aigp(v) => b.put_slice(&encode_aigp(v)?),
                 AttributeValue::AttrSet(_v) => {
                     return Err(EncodingError::unencodable(
                         "ATTR_SET attribute",

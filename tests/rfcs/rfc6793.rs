@@ -66,18 +66,32 @@ fn rfc6793_3_1_confed_sequence_in_as4_path_is_discarded() {
         warning,
         &BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 1 }
     );
-    assert_eq!(warning.action(), ValidationAction::AttributeDiscard);
+    assert_eq!(warning.action(), ValidationAction::None);
+    // The attribute is kept lossless with its confederation segment; the
+    // RFC 6793 §6 removal happens in the merge (effective AS path).
     let as4_path = update.attributes.as4_path().expect("AS4_PATH decoded");
-    assert_eq!(as4_path.segments.len(), 1);
+    assert_eq!(as4_path.segments.len(), 2);
     assert!(matches!(
         &as4_path.segments[0],
+        AsPathSegment::ConfedSequence(_)
+    ));
+    assert!(matches!(
+        &as4_path.segments[1],
         AsPathSegment::AsSequence(asns) if asns.len() == 1 && asns[0].to_u32() == 126976
     ));
-    // The adjusted AS4_PATH re-encodes without the confederation segment.
+    assert_eq!(
+        update.attributes.effective_as_path(),
+        Some(AsPath::from_segments(vec![AsPathSegment::sequence([
+            126976
+        ])]))
+    );
+    // The original bytes are preserved on re-encode.
     let encoded = update.attributes.encode(AsnLength::Bits16).unwrap();
-    assert!(encoded
-        .windows(9)
-        .any(|w| w == [0xc0, 0x11, 0x06, 0x02, 0x01, 0x00, 0x01, 0xf0, 0x00]));
+    assert!(encoded.windows(15).any(|w| w
+        == [
+            0xc0, 0x11, 0x0c, 0x03, 0x01, 0x00, 0x00, 0xfd, 0xf2, 0x02, 0x01, 0x00, 0x01, 0xf0,
+            0x00
+        ]));
 
     // Control: AS4_PATH with only an AS_SEQUENCE is clean and unchanged.
     let clean_value = [0x02, 0x01, 0x00, 0x01, 0xf0, 0x00];
@@ -96,13 +110,21 @@ fn rfc6793_6_28_confed_set_in_as4_path_is_reported_and_discarded() {
     let update = update_with_as4_path(&value);
     let warnings = update.attributes.validation_warnings();
     assert!(
-        warnings.contains(&BgpValidationWarning::AsPathContainsConfedSet {
+        !warnings.contains(&BgpValidationWarning::AsPathContainsConfedSet {
             attr_type: AttrType::AS4_PATH
         })
     );
     assert!(warnings.contains(&BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 1 }));
     let as4_path = update.attributes.as4_path().expect("AS4_PATH decoded");
-    assert!(as4_path.segments.is_empty());
+    assert_eq!(as4_path.segments.len(), 1);
+    assert!(matches!(&as4_path.segments[0], AsPathSegment::ConfedSet(_)));
+    // The merge removes the confed segment: only the leading AS_PATH remains.
+    assert_eq!(
+        update.attributes.effective_as_path(),
+        Some(AsPath::from_segments(vec![AsPathSegment::sequence([
+            23456
+        ])]))
+    );
 }
 
 #[test]
@@ -119,10 +141,12 @@ fn rfc6793_6_29_confed_segments_are_removed_from_as4_path() {
         .validation_warnings()
         .contains(&BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 2 }));
     let as4_path = update.attributes.as4_path().expect("AS4_PATH decoded");
-    assert_eq!(as4_path.segments.len(), 1);
+    assert_eq!(as4_path.segments.len(), 3);
     assert_eq!(
-        as4_path,
-        &AsPath::from_segments(vec![AsPathSegment::sequence([126976])])
+        update.attributes.effective_as_path(),
+        Some(AsPath::from_segments(vec![AsPathSegment::sequence([
+            126976
+        ])]))
     );
 }
 

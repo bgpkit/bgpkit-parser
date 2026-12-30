@@ -114,6 +114,9 @@ impl BgpRouteRefreshMessage {
     /// decoded; other ORF types keep their entry bytes in
     /// [`RouteRefreshOrfBlock::raw_entries`].
     pub fn orfs(&self) -> Result<Option<RouteRefreshOrf>, crate::ParserError> {
+        if self.subtype != 0 {
+            return Ok(None);
+        }
         crate::models::bgp::orf::parse_route_refresh_orfs(&self.data, self.afi)
     }
 
@@ -145,30 +148,38 @@ impl BgpRouteRefreshMessage {
         // RFC 5292 §2: the Address Prefix ORF Maxlen must not exceed the host
         // address length of the address family.
         if self.subtype == 0 {
-            if let Ok(Some(orfs)) = self.orfs() {
-                let max_bits: Option<usize> = match self.afi {
-                    1 => Some(32),
-                    2 => Some(128),
-                    _ => None,
-                };
-                if let Some(max_bits) = max_bits {
-                    for block in &orfs.orf_blocks {
-                        for entry in &block.entries {
-                            if let RouteRefreshOrfValue::AddressPrefix { max_len, .. } =
-                                &entry.value
-                            {
-                                if *max_len != 0 && usize::from(*max_len) > max_bits {
-                                    warnings.push(
-                                        BgpValidationWarning::RouteRefreshOrfInvalidMaxLen {
-                                            orf_type: block.orf_type,
-                                            max_len: *max_len,
-                                            max_afi_len: max_bits as u8,
-                                        },
-                                    );
+            match self.orfs() {
+                Ok(Some(orfs)) => {
+                    let max_bits: Option<usize> = match self.afi {
+                        1 => Some(32),
+                        2 => Some(128),
+                        _ => None,
+                    };
+                    if let Some(max_bits) = max_bits {
+                        for block in &orfs.orf_blocks {
+                            for entry in &block.entries {
+                                if let RouteRefreshOrfValue::AddressPrefix { max_len, .. } =
+                                    &entry.value
+                                {
+                                    if *max_len != 0 && usize::from(*max_len) > max_bits {
+                                        warnings.push(
+                                            BgpValidationWarning::RouteRefreshOrfInvalidMaxLen {
+                                                orf_type: block.orf_type,
+                                                max_len: *max_len,
+                                                max_afi_len: max_bits as u8,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warnings.push(BgpValidationWarning::RouteRefreshOrfMalformed {
+                        reason: error.to_string(),
+                    });
                 }
             }
         }
@@ -363,13 +374,17 @@ impl BgpOpenMessage {
 
         // RFC 4271 §6.2 / RFC 4271bis §8.3: a recognized capability whose value
         // failed typed decoding is retained raw and reported as malformed.
+        // Values the model does not support (for example an unmodeled AFI/SAFI)
+        // are not malformed and are not reported.
         for (code, capability) in &capability_instances {
-            if matches!(capability.value, CapabilityValue::Raw(_))
-                && matches!(*code, 1 | 2 | 5 | 6 | 7 | 64 | 65 | 69 | 70 | 71)
-            {
-                warnings.push(BgpValidationWarning::MalformedCapabilityValue {
-                    capability_code: *code,
-                });
+            if let CapabilityValue::Raw(data) = &capability.value {
+                if matches!(*code, 1 | 2 | 5 | 6 | 7 | 9 | 64 | 65 | 69 | 70 | 71)
+                    && capabilities::capability_raw_is_malformed(*code, data)
+                {
+                    warnings.push(BgpValidationWarning::MalformedCapabilityValue {
+                        capability_code: *code,
+                    });
+                }
             }
         }
 
@@ -682,6 +697,10 @@ impl BgpNotificationMessage {
     /// Communication framing/encoding and RFC 6608 unexpected message Data
     /// length.
     pub fn validation_warnings(&self) -> Vec<crate::error::BgpValidationWarning> {
+        self.validation_warnings_nested(0)
+    }
+
+    fn validation_warnings_nested(&self, depth: u8) -> Vec<crate::error::BgpValidationWarning> {
         use crate::error::BgpValidationWarning;
         let mut warnings = Vec::new();
         let (code, subcode) = self.error.get_codes();
@@ -715,9 +734,18 @@ impl BgpNotificationMessage {
                     }
                 }
             }
-            // Subcode 1 carries the RFC 4486 prefix-limit data, subcode 9
-            // carries the RFC 8538 encapsulated NOTIFICATION.
-            1 | 9 => {}
+            // Subcode 1 carries the RFC 4486 prefix-limit data.
+            1 => {}
+            // Subcode 9 carries the RFC 8538 encapsulated NOTIFICATION; validate
+            // it with the same rules, bounded so nested headers cannot recurse
+            // without limit.
+            9 => {
+                if depth < 3 {
+                    if let Some(inner) = self.encapsulated_notification() {
+                        warnings.extend(inner.validation_warnings_nested(depth + 1));
+                    }
+                }
+            }
             _ if !self.data.is_empty() => {
                 warnings
                     .push(BgpValidationWarning::InvalidShutdownCommunicationSubcode { subcode });
@@ -767,11 +795,15 @@ mod tests {
 
     #[test]
     fn test_route_refresh_validation_warnings() {
-        // Normal refreshes carry no findings, with or without ORF data
+        // Normal refreshes without ORF data carry no findings
         assert!(route_refresh(0, vec![]).validation_warnings().is_empty());
-        assert!(route_refresh(0, vec![0x01])
-            .validation_warnings()
-            .is_empty());
+        // ORF data with only a When-to-refresh octet and no ORF block is malformed
+        assert!(matches!(
+            route_refresh(0, vec![0x01])
+                .validation_warnings()
+                .as_slice(),
+            [BgpValidationWarning::RouteRefreshOrfMalformed { .. }]
+        ));
 
         // BoRR/EoRR with an exactly 4-byte body are clean
         assert!(route_refresh(1, vec![]).validation_warnings().is_empty());

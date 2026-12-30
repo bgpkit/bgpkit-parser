@@ -4,6 +4,47 @@ use crate::models::network::{Afi, Safi};
 use crate::parser::ReadUtils;
 #[cfg(feature = "parser")]
 use bytes::{BufMut, Bytes, BytesMut};
+
+/// Map an unknown AFI/Synchronization value inside a capability to
+/// `ParserError::Unsupported` so the capability stays raw without being
+/// reported as malformed (unknown values may be valid on the wire).
+fn cap_afi(data: &mut Bytes) -> Result<Afi, ParserError> {
+    let value = data.read_u16()?;
+    Afi::try_from(value)
+        .map_err(|_| ParserError::Unsupported(format!("unsupported AFI {value} in capability")))
+}
+
+fn cap_safi(value: u8) -> Result<Safi, ParserError> {
+    Safi::try_from(value)
+        .map_err(|_| ParserError::Unsupported(format!("unsupported SAFI {value} in capability")))
+}
+
+/// Whether a recognized capability kept raw because typed decoding failed is
+/// actually malformed. Unknown AFI/SAFI (or role) values re-parse with
+/// `ParserError::Unsupported` and are not malformed.
+pub(crate) fn capability_raw_is_malformed(code: u8, data: &[u8]) -> bool {
+    let bytes = || Bytes::copy_from_slice(data);
+    let result: Result<(), ParserError> = match code {
+        1 => MultiprotocolExtensionsCapability::parse(bytes()).map(|_| ()),
+        2 => RouteRefreshCapability::parse(bytes()).map(|_| ()),
+        5 => ExtendedNextHopCapability::parse(bytes()).map(|_| ()),
+        6 => BgpExtendedMessageCapability::parse(bytes()).map(|_| ()),
+        7 => BgpsecCapability::parse(bytes()).map(|_| ()),
+        9 => BgpRoleCapability::parse(bytes()).map(|_| ()),
+        64 => GracefulRestartCapability::parse(bytes()).map(|_| ()),
+        65 => FourOctetAsCapability::parse(bytes()).map(|_| ()),
+        69 => AddPathCapability::parse(bytes()).map(|_| ()),
+        70 => EnhancedRouteRefreshCapability::parse(bytes()).map(|_| ()),
+        71 => LongLivedGracefulRestartCapability::parse(bytes()).map(|_| ()),
+        _ => return false,
+    };
+    match result {
+        Ok(()) => false,
+        Err(ParserError::Unsupported(_)) => false,
+        Err(_) => true,
+    }
+}
+
 use num_enum::{FromPrimitive, IntoPrimitive};
 #[cfg(feature = "parser")]
 use zerocopy::big_endian::{U16, U32};
@@ -138,13 +179,18 @@ impl ExtendedNextHopCapability {
         }
 
         while data.len() >= 6 {
-            let nlri_afi = data.read_afi()?;
-            // SAFI is encoded as 2 bytes in capability, but SAFI enum is u8
+            let nlri_afi = cap_afi(&mut data)?;
+            // SAFI is encoded as 2 bytes in capability (RFC 8950 §3); the
+            // modeled SAFI values fit the low octet, the high octet must be 0.
             let nlri_safi_u16 = data.read_u16()?;
-            let nlri_safi = Safi::try_from(nlri_safi_u16 as u8).map_err(|_| {
-                ParserError::ParseError(format!("Unknown SAFI type: {}", nlri_safi_u16))
-            })?;
-            let nexthop_afi = data.read_afi()?;
+            if nlri_safi_u16 > u8::MAX as u16 {
+                return Err(ParserError::ParseError(format!(
+                    "Extended Next Hop capability NLRI SAFI {} exceeds 255",
+                    nlri_safi_u16
+                )));
+            }
+            let nlri_safi = cap_safi(nlri_safi_u16 as u8)?;
+            let nexthop_afi = cap_afi(&mut data)?;
 
             entries.push(ExtendedNextHopEntry {
                 nlri_afi,
@@ -203,9 +249,13 @@ impl MultiprotocolExtensionsCapability {
             ))
         })?;
 
-        let afi = Afi::try_from(raw.afi.get())?;
-        let safi = Safi::try_from(raw.safi)
-            .map_err(|_| ParserError::ParseError(format!("Unknown SAFI type: {}", raw.safi)))?;
+        let afi = Afi::try_from(raw.afi.get()).map_err(|_| {
+            ParserError::Unsupported(format!(
+                "unsupported AFI {} in Multiprotocol Extensions capability",
+                raw.afi.get()
+            ))
+        })?;
+        let safi = cap_safi(raw.safi)?;
 
         Ok(MultiprotocolExtensionsCapability::new(afi, safi))
     }
@@ -230,6 +280,7 @@ pub struct GracefulRestartCapability {
     pub restart_state: bool,
     /// Notification flag (N bit) - RFC 8538 §4.2: the speaker is willing to
     /// receive and send NOTIFICATION messages with the Hard Reset subcode.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub n_bit: bool,
     /// Restart time in seconds
     pub restart_time: u16,
@@ -303,10 +354,9 @@ impl GracefulRestartCapability {
         }
 
         while data.len() >= 4 {
-            let afi = data.read_afi()?;
+            let afi = cap_afi(&mut data)?;
             let safi_u8 = data.read_u8()?;
-            let safi = Safi::try_from(safi_u8)
-                .map_err(|_| ParserError::ParseError(format!("Unknown SAFI type: {}", safi_u8)))?;
+            let safi = cap_safi(safi_u8)?;
             let flags = data.read_u8()?;
             let forwarding_state = (flags & 0x80) != 0; // Most significant bit
 
@@ -397,10 +447,9 @@ impl LongLivedGracefulRestartCapability {
         }
         let mut address_families = Vec::with_capacity(data.len() / 7);
         while data.len() >= 7 {
-            let afi = data.read_afi()?;
+            let afi = cap_afi(&mut data)?;
             let safi_u8 = data.read_u8()?;
-            let safi = Safi::try_from(safi_u8)
-                .map_err(|_| ParserError::ParseError(format!("Unknown SAFI type: {}", safi_u8)))?;
+            let safi = cap_safi(safi_u8)?;
             let flags = data.read_u8()?;
             let llst = data.read_u24()?;
             address_families.push(LongLivedGracefulRestartAddressFamily {
@@ -505,10 +554,9 @@ impl AddPathCapability {
         }
 
         while data.len() >= 4 {
-            let afi = data.read_afi()?;
+            let afi = cap_afi(&mut data)?;
             let safi_u8 = data.read_u8()?;
-            let safi = Safi::try_from(safi_u8)
-                .map_err(|_| ParserError::ParseError(format!("Unknown SAFI type: {}", safi_u8)))?;
+            let safi = cap_safi(safi_u8)?;
             let send_receive_u8 = data.read_u8()?;
             let send_receive = AddPathSendReceive::try_from(send_receive_u8)?;
 
@@ -746,7 +794,9 @@ impl BgpsecCapability {
         let version = first >> 4;
         let send = (first & 0x08) != 0;
         let unassigned = first & 0x07;
-        let afi = Afi::try_from(data.read_u16()?)?;
+        let afi = Afi::try_from(data.read_u16()?).map_err(|_| {
+            ParserError::Unsupported("unsupported AFI in BGPsec capability".to_string())
+        })?;
 
         Ok(Self {
             version,
@@ -833,7 +883,8 @@ impl BgpRoleCapability {
         }
 
         let role_u8 = data.read_u8()?;
-        let role = BgpRole::try_from(role_u8)?;
+        let role = BgpRole::try_from(role_u8)
+            .map_err(|_| ParserError::Unsupported(format!("unsupported BGP Role {role_u8}")))?;
         Ok(BgpRoleCapability::new(role))
     }
 

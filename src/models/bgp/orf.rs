@@ -98,7 +98,17 @@ pub(crate) fn parse_route_refresh_orfs(
         ParserError::ParseError(format!("Unknown AFI {afi} in ROUTE-REFRESH ORF data"))
     })?;
     let when_to_refresh = data[0];
+    if !matches!(when_to_refresh, 0x01 | 0x02) {
+        return Err(ParserError::ParseError(format!(
+            "invalid ROUTE-REFRESH When-to-refresh value 0x{when_to_refresh:02x}"
+        )));
+    }
     let mut rest = &data[1..];
+    if rest.is_empty() {
+        return Err(ParserError::ParseError(
+            "ROUTE-REFRESH ORF data carries no ORF blocks".to_string(),
+        ));
+    }
     let mut orf_blocks = Vec::new();
     while !rest.is_empty() {
         if rest.len() < 3 {
@@ -108,6 +118,11 @@ pub(crate) fn parse_route_refresh_orfs(
         }
         let orf_type = rest[0];
         let entries_len = usize::from(u16::from_be_bytes([rest[1], rest[2]]));
+        if entries_len == 0 {
+            return Err(ParserError::ParseError(
+                "ROUTE-REFRESH ORF block has no entries".to_string(),
+            ));
+        }
         if rest.len() < 3 + entries_len {
             return Err(ParserError::TruncatedMsg(
                 "truncated ROUTE-REFRESH ORF entries".to_string(),
@@ -191,6 +206,24 @@ fn parse_address_prefix_orfs(
         let length = rest[6];
         if usize::from(length) > max_bits {
             return Err(ParserError::InvalidPrefix);
+        }
+        // RFC 5292 §2: 0 <= Length < Minlen <= Maxlen, omitting a test when the
+        // corresponding field is unspecified (0). A Maxlen above the AFI host
+        // length is reported by validation as a warning, not rejected here.
+        if min_len != 0 && length >= min_len {
+            return Err(ParserError::ParseError(format!(
+                "Address Prefix ORF Length {length} is not below Minlen {min_len} (RFC 5292 §2)"
+            )));
+        }
+        if max_len != 0 && length >= max_len {
+            return Err(ParserError::ParseError(format!(
+                "Address Prefix ORF Length {length} is not below Maxlen {max_len} (RFC 5292 §2)"
+            )));
+        }
+        if min_len != 0 && max_len != 0 && min_len > max_len {
+            return Err(ParserError::ParseError(format!(
+                "Address Prefix ORF Minlen {min_len} exceeds Maxlen {max_len} (RFC 5292 §2)"
+            )));
         }
         let prefix_bytes = usize::from(length).div_ceil(8);
         if rest.len() < 7 + prefix_bytes {

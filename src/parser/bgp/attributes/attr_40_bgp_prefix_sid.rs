@@ -36,9 +36,23 @@ pub(crate) fn parse_bgp_prefix_sid_with_warnings(
 
     while input.remaining() > 0 {
         if input.remaining() < 3 {
-            return Err(ParserError::TruncatedMsg(
-                "truncated BGP Prefix-SID TLV header".to_string(),
-            ));
+            let reason = "truncated BGP Prefix-SID TLV header".to_string();
+            if let Some(&tlv_type) = input.first() {
+                match tlv_type {
+                    5 | 6 => {
+                        warnings.push(BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv {
+                            tlv_type,
+                            reason: reason.clone(),
+                        })
+                    }
+                    1 | 3 => warnings.push(BgpValidationWarning::PrefixSidMalformedTlv {
+                        tlv_type,
+                        reason: reason.clone(),
+                    }),
+                    _ => {}
+                }
+            }
+            return Err(ParserError::TruncatedMsg(reason));
         }
         let tlv_type = input.read_u8()?;
         let length = input.read_u16()? as usize;
@@ -233,6 +247,8 @@ pub(crate) enum EvpnRouteKind {
     InclusiveMulticast,
     /// IP Prefix route (Route Type 5)
     IpPrefix,
+    /// Ethernet Segment route (no NLRI label field)
+    EthernetSegment,
     /// Any other route type
     Other,
 }
@@ -288,9 +304,11 @@ fn evpn_route_kind(route: &EvpnNlri) -> EvpnRouteKind {
             // Route type 1 payload keeps the octets after the RD:
             // ESI (10) | Ethernet Tag ID (4) | MPLS Label (3).
             EvpnRoutePayload::Raw(bytes) if bytes.len() >= 14 => {
-                let esi = &bytes[..10];
+                // RFC 7432 §7.1: the Ethernet Tag ID is MAX-ET (0xFFFFFFFF) for
+                // a per-ES route and any other value for a per-EVI route; the
+                // ESI value does not select the route kind.
                 let tag = u32::from_be_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]);
-                if esi.iter().any(|byte| *byte != 0) {
+                if tag == u32::MAX {
                     EvpnRouteKind::AutoDiscoveryPerEs
                 } else if tag != 0 {
                     EvpnRouteKind::AutoDiscoveryPerEvi
@@ -303,6 +321,7 @@ fn evpn_route_kind(route: &EvpnNlri) -> EvpnRouteKind {
         EvpnRouteType::MacIpAdvertisement => EvpnRouteKind::MacIp,
         EvpnRouteType::InclusiveMulticastEthernetTag => EvpnRouteKind::InclusiveMulticast,
         EvpnRouteType::IpPrefix => EvpnRouteKind::IpPrefix,
+        EvpnRouteType::EthernetSegment => EvpnRouteKind::EthernetSegment,
         _ => EvpnRouteKind::Other,
     }
 }
@@ -399,6 +418,29 @@ fn validate_evpn_prefix_sid(
     routes: &[EvpnRouteKind],
     warnings: &mut Vec<BgpValidationWarning>,
 ) {
+    // RFC 9252 §7: the Transposition Scheme needs a label field. Route Type 4
+    // carries none, so any non-zero Transposition Offset/Length is invalid.
+    if routes.contains(&EvpnRouteKind::EthernetSegment) {
+        for service in [attr.srv6_l3_service(), attr.srv6_l2_service()]
+            .into_iter()
+            .flatten()
+        {
+            for info in service.sid_informations() {
+                let Some(structure) = info.sid_structure() else {
+                    continue;
+                };
+                if structure.transposition_offset != 0 || structure.transposition_length != 0 {
+                    warnings.push(BgpValidationWarning::PrefixSidInvalidSidStructure {
+                        reason: format!(
+                            "Transposition Offset {} / Length {} must be 0 for EVPN Route Type 4 (RFC 9252 §7)",
+                            structure.transposition_offset, structure.transposition_length
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     // L2 Service TLV (type 6): 24-bit label fields; the FL/AL bound depends
     // on the EVPN route kind.
     if let Some(service) = attr.srv6_l2_service() {

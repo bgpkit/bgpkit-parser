@@ -223,3 +223,48 @@ fn rfc9972_5_16_discrepancy_is_a_warning_without_disrupting() {
     );
     assert!(message.validation_warnings().is_empty());
 }
+
+#[test]
+fn rfc9972_5_duplicate_afi_safi_does_not_double_count_discrepancy() {
+    // Global 20 = 5 with two identical per-AFI/SAFI 21 entries of 5: the
+    // duplicate is flagged once and the sum stays 5 (no spurious discrepancy).
+    let message = parse_stats_report(
+        BmpPeerType::Global,
+        &[
+            gauge_tlv(20, 5),
+            afi_safi_tlv(21, 1, 1, 5),
+            afi_safi_tlv(21, 1, 1, 5),
+        ],
+    );
+    let warnings = message.validation_warnings();
+    assert!(
+        warnings.contains(&BgpValidationWarning::BmpStatsDuplicateAfiSafi {
+            stat_type: 21,
+            afi: 1,
+            safi: 1,
+        })
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| matches!(w, BgpValidationWarning::BmpStatsCountDiscrepancy { .. })),
+        "unexpected discrepancy warning: {warnings:?}"
+    );
+}
+
+#[test]
+fn rfc9972_5_loc_rib_allows_types_8_and_10() {
+    // RFC 9069 §5.6 Loc-RIB statistics: types 8 and 10 are relevant.
+    let message = parse_stats_report(
+        BmpPeerType::LocalRib,
+        &[gauge_tlv(8, 5), afi_safi_tlv(10, 1, 1, 5)],
+    );
+    assert!(
+        !message
+            .validation_warnings()
+            .iter()
+            .any(|w| matches!(w, BgpValidationWarning::BmpStatsPeerTypeMismatch { .. })),
+        "unexpected warnings: {:?}",
+        message.validation_warnings()
+    );
+}

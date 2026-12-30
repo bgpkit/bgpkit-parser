@@ -224,7 +224,9 @@ mod rfc_examples {
             0x00, 0x01, 0x23, 0x45, // Flow Label value (20-bit in 4-byte field)
         ];
 
-        let nlri = parse_flowspec_nlri(&data).unwrap();
+        let nlri = parse_flowspec_nlri_for_family(&data, Afi::Ipv6, Safi::FlowSpec)
+            .unwrap()
+            .nlri;
         assert_eq!(nlri.components.len(), 1);
 
         match &nlri.components[0] {
@@ -863,7 +865,7 @@ mod nlri_parsing_tests {
             (8, "ICMP Code"),
             (10, "Packet Length"),
             (11, "DSCP"),
-            (13, "Flow Label"),
+            // Type 13 (Flow Label) is IPv6-only; see test_ipv6_flow_label.
         ];
 
         for (component_type, description) in test_cases {

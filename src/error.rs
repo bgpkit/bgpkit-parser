@@ -795,6 +795,10 @@ pub enum BgpValidationWarning {
     /// (RFC 10085) while its AS_PATH contains an AS_SET or AS_CONFED_SET
     /// segment; the community is invalid and ignored (RFC 10085 §2.1).
     FlowSpecRedirectToIpv4Ignored,
+    /// A Flow-Spec route carries an IPv6 redirect-to-IPv6 extended community
+    /// (RFC 10085) while its AS_PATH contains an AS_SET or AS_CONFED_SET
+    /// segment; the community is invalid and ignored (RFC 10085 §2.1).
+    FlowSpecRedirectToIpv6Ignored,
     /// A BGP CT route (SAFI 76) carries a BGP Prefix-SID SRv6 Service TLV with
     /// a non-zero SRv6 Transposition Offset or Length (RFC 9832 §11.3.2.1:
     /// the transposition scheme MUST NOT be used with BGP CT towards MPLS-only
@@ -853,6 +857,9 @@ pub enum BgpValidationWarning {
         max_len: u8,
         max_afi_len: u8,
     },
+    /// The trailing ORF data of a ROUTE-REFRESH message cannot be decoded
+    /// (RFC 5291 §4, RFC 5292 §2).
+    RouteRefreshOrfMalformed { reason: String },
     /// A GEO_PEER_TABLE collector or peer coordinate pair mixes WGS84
     /// coordinates with NAN values (RFC 6397 §4.1). `peer_index` is `None`
     /// for the Collector coordinates and `Some(index)` for a Peer entry.
@@ -1024,6 +1031,7 @@ enum RuleId {
     UnexpectedMessageTypeDataLength,
     TransportClassInvalidExtendedCommunity,
     FlowSpecRedirectToIpv4Ignored,
+    FlowSpecRedirectToIpv6Ignored,
     ClassfulTransportPrefixSidTransposition,
     BmpStatsInvalidLength,
     BmpStatsDuplicateGlobal,
@@ -1037,6 +1045,7 @@ enum RuleId {
     BmpLocalRibPeerDownInvalidReason,
     BmpLocallySourcedRouteNotLocalRib,
     RouteRefreshOrfInvalidMaxLen,
+    RouteRefreshOrfMalformed,
     GeoPeerTableMixedNanCoordinates,
 }
 
@@ -1044,7 +1053,7 @@ use RequirementLevel::{Must, MustNot, Should, ShouldNot};
 use RuleSide::{Both, Receiver, Sender};
 use ValidationAction::{AfiSafiDisable, AttributeDiscard, SessionReset, TreatAsWithdraw};
 
-static VALIDATION_RULES: [ValidationRule; 107] = [
+static VALIDATION_RULES: [ValidationRule; 109] = [
     ValidationRule {
         code: "attribute_flags_error",
         rfc_refs: &[
@@ -1226,7 +1235,8 @@ static VALIDATION_RULES: [ValidationRule; 107] = [
         code: "mp_attribute_not_first",
         rfc_refs: &[
             rfc_ref("RFC 7606", "5.1", Must, Sender),
-            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "7.4.3.1", Must, Sender),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "7.1.1", Must, Sender),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "7.1.2", Must, Sender),
         ],
         action: RuleAction::Fixed(ValidationAction::None),
     },
@@ -1452,7 +1462,7 @@ static VALIDATION_RULES: [ValidationRule; 107] = [
     ValidationRule {
         code: "bier_duplicate_sub_domain",
         rfc_refs: &[rfc_ref("RFC 9793", "3", Must, Receiver)],
-        action: RuleAction::Fixed(ValidationAction::None),
+        action: RuleAction::Fixed(ValidationAction::AttributeDiscard),
     },
     ValidationRule {
         code: "bier_encap_sub_tlv_ignored",
@@ -1611,7 +1621,7 @@ static VALIDATION_RULES: [ValidationRule; 107] = [
             ),
             rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "13.2.2.1", Must, Receiver),
         ],
-        action: RuleAction::Fixed(AttributeDiscard),
+        action: RuleAction::Fixed(ValidationAction::None),
     },
     ValidationRule {
         code: "next_hop_with_mp_reach",
@@ -1753,6 +1763,11 @@ static VALIDATION_RULES: [ValidationRule; 107] = [
         action: RuleAction::Fixed(ValidationAction::None),
     },
     ValidationRule {
+        code: "flowspec_redirect_to_ipv6_ignored",
+        rfc_refs: &[rfc_ref("RFC 10085", "2.1", Must, Receiver)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
         code: "classful_transport_prefix_sid_transposition",
         rfc_refs: &[rfc_ref("RFC 9832", "11.3.2.1", MustNot, Sender)],
         action: RuleAction::Fixed(ValidationAction::None),
@@ -1824,6 +1839,14 @@ static VALIDATION_RULES: [ValidationRule; 107] = [
     ValidationRule {
         code: "route_refresh_orf_invalid_max_len",
         rfc_refs: &[rfc_ref("RFC 5292", "2", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "route_refresh_orf_malformed",
+        rfc_refs: &[
+            rfc_ref("RFC 5291", "4", Must, Both),
+            rfc_ref("RFC 5292", "2", Must, Both),
+        ],
         action: RuleAction::Fixed(ValidationAction::None),
     },
     ValidationRule {
@@ -1935,7 +1958,7 @@ impl BgpValidationWarning {
                 attr_type: AttrType::AIGP,
                 actual_flags,
                 ..
-            } if (*actual_flags & 0xC0) == 0xC0 => ValidationAction::AttributeDiscard,
+            } if (*actual_flags & 0x40) != 0 => ValidationAction::AttributeDiscard,
             // RFC 7606 §3(c) (attribute flags error), §3(e) & §4 (malformed attribute
             // list / length overrun / trailing header fragment), plus well-known
             // attribute and AS_PATH errors: treat-as-withdraw.
@@ -1959,7 +1982,6 @@ impl BgpValidationWarning {
                 _ => ValidationAction::AttributeDiscard,
             },
             BgpValidationWarning::As4PathContainsAs0
-            | BgpValidationWarning::As4PathConfedSegmentsDiscarded { .. }
             | BgpValidationWarning::AggregatorContainsAs0 { .. } => {
                 ValidationAction::AttributeDiscard
             }
@@ -2016,8 +2038,7 @@ impl BgpValidationWarning {
             BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv { .. } => {
                 ValidationAction::TreatAsWithdraw
             }
-            BgpValidationWarning::BierDuplicateSubDomain { .. }
-            | BgpValidationWarning::BierEncapSubTlvIgnored { .. }
+            BgpValidationWarning::BierEncapSubTlvIgnored { .. }
             | BgpValidationWarning::BierEncapSubTlvsIgnored { .. }
             | BgpValidationWarning::BierTlvIgnored { .. }
             | BgpValidationWarning::BierDuplicateNexthopSubTlv { .. }
@@ -2039,6 +2060,7 @@ impl BgpValidationWarning {
             | BgpValidationWarning::ShutdownCommunicationInvalidUtf8 { .. }
             | BgpValidationWarning::UnexpectedMessageTypeDataLength { .. }
             | BgpValidationWarning::FlowSpecRedirectToIpv4Ignored
+            | BgpValidationWarning::FlowSpecRedirectToIpv6Ignored
             | BgpValidationWarning::ClassfulTransportPrefixSidTransposition
             | BgpValidationWarning::BmpStatsInvalidLength { .. }
             | BgpValidationWarning::BmpStatsDuplicateGlobal { .. }
@@ -2052,11 +2074,16 @@ impl BgpValidationWarning {
             | BgpValidationWarning::BmpLocalRibPeerDownInvalidReason { .. }
             | BgpValidationWarning::BmpLocallySourcedRouteNotLocalRib
             | BgpValidationWarning::RouteRefreshOrfInvalidMaxLen { .. }
+            | BgpValidationWarning::RouteRefreshOrfMalformed { .. }
+            | BgpValidationWarning::As4PathConfedSegmentsDiscarded { .. }
             | BgpValidationWarning::GeoPeerTableMixedNanCoordinates { .. } => {
                 ValidationAction::None
             }
             BgpValidationWarning::TransportClassInvalidExtendedCommunity { .. } => {
                 ValidationAction::TreatAsWithdraw
+            }
+            BgpValidationWarning::BierDuplicateSubDomain { .. } => {
+                ValidationAction::AttributeDiscard
             }
             // RFC 7606 §7.11: a malformed MP_REACH_NLRI next hop whose length
             // still decodes (an encoding the family does not allow) requires
@@ -2277,6 +2304,9 @@ impl BgpValidationWarning {
             BgpValidationWarning::FlowSpecRedirectToIpv4Ignored => {
                 RuleId::FlowSpecRedirectToIpv4Ignored
             }
+            BgpValidationWarning::FlowSpecRedirectToIpv6Ignored => {
+                RuleId::FlowSpecRedirectToIpv6Ignored
+            }
             BgpValidationWarning::ClassfulTransportPrefixSidTransposition => {
                 RuleId::ClassfulTransportPrefixSidTransposition
             }
@@ -2311,6 +2341,9 @@ impl BgpValidationWarning {
             }
             BgpValidationWarning::RouteRefreshOrfInvalidMaxLen { .. } => {
                 RuleId::RouteRefreshOrfInvalidMaxLen
+            }
+            BgpValidationWarning::RouteRefreshOrfMalformed { .. } => {
+                RuleId::RouteRefreshOrfMalformed
             }
             BgpValidationWarning::GeoPeerTableMixedNanCoordinates { .. } => {
                 RuleId::GeoPeerTableMixedNanCoordinates
@@ -2814,6 +2847,10 @@ impl Display for BgpValidationWarning {
                 f,
                 "Flow-Spec redirect-to-IPv4 extended community is invalid and ignored because AS_PATH contains an AS_SET or AS_CONFED_SET segment (RFC 10085 §2.1)"
             ),
+            BgpValidationWarning::FlowSpecRedirectToIpv6Ignored => write!(
+                f,
+                "Flow-Spec redirect-to-IPv6 extended community is invalid and ignored because AS_PATH contains an AS_SET or AS_CONFED_SET segment (RFC 10085 §2.1)"
+            ),
             BgpValidationWarning::ClassfulTransportPrefixSidTransposition => write!(
                 f,
                 "BGP CT route carries a Prefix-SID with the SRv6 Transposition Scheme enabled (RFC 9832 §11.3.2.1)"
@@ -2881,6 +2918,10 @@ impl Display for BgpValidationWarning {
             } => write!(
                 f,
                 "ROUTE-REFRESH ORF-Type {orf_type} entry Maxlen {max_len} exceeds the AFI maximum {max_afi_len} (RFC 5292 §2)"
+            ),
+            BgpValidationWarning::RouteRefreshOrfMalformed { reason } => write!(
+                f,
+                "ROUTE-REFRESH ORF data is malformed: {reason} (RFC 5291 §4, RFC 5292 §2)"
             ),
             BgpValidationWarning::GeoPeerTableMixedNanCoordinates { peer_index } => match peer_index
             {

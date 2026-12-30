@@ -511,3 +511,27 @@ fn rfc10093_2_3_23_diagnostic_iterator_reports_nhc_mismatch() {
     }
     assert!(iter.next().is_none());
 }
+
+#[test]
+fn rfc10093_2_3_vpnv4_nhc_next_hop_match_is_clean() {
+    // VPNv4 route next hop: 8-octet zero RD + IPv4; the NHC header repeats the
+    // same 12-octet next hop. The global address matches.
+    let mut nh = vec![0u8; 8];
+    nh.extend_from_slice(&[192, 0, 2, 1]);
+    let mut wire = nhc_attr(&nhc_value(
+        1,
+        128,
+        &nh,
+        &[bgp_id_tlv([192, 0, 2, 1], 65000)],
+    ));
+    wire.extend_from_slice(&mp_reach_attr(1, 128, &nh, &[]));
+    let attributes = parse_attrs(&wire, Some(Afi::Ipv4), Some(Safi::MplsVpn));
+    assert!(
+        !attributes
+            .validation_warnings()
+            .iter()
+            .any(|w| matches!(w, BgpValidationWarning::NhcNextHopMismatch { .. })),
+        "unexpected warnings: {:?}",
+        attributes.validation_warnings()
+    );
+}

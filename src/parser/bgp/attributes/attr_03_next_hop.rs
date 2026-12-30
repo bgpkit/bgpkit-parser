@@ -108,6 +108,45 @@ pub(crate) fn validate_mp_next_hop(
     safi: Safi,
     next_hop: NextHopAddress,
 ) -> Vec<BgpValidationWarning> {
+    if safi == Safi::ClassfulTransport {
+        // RFC 9832 §6.2: the next hop is 4, 12, 16, 24, 32 or 48 octets; the
+        // 12/24/48-octet forms carry 8-octet RDs, which must be zero.
+        let mut warnings = Vec::new();
+        match next_hop {
+            NextHopAddress::VpnIpv4(rd, _) if rd.0 != [0u8; 8] => {
+                warnings.push(BgpValidationWarning::VpnNextHopNonZeroRd {
+                    afi,
+                    safi,
+                    link_local: false,
+                });
+            }
+            NextHopAddress::VpnIpv6(rd, _) if rd.0 != [0u8; 8] => {
+                warnings.push(BgpValidationWarning::VpnNextHopNonZeroRd {
+                    afi,
+                    safi,
+                    link_local: false,
+                });
+            }
+            NextHopAddress::VpnIpv6LinkLocal(rd1, _, rd2, _) => {
+                if rd1.0 != [0u8; 8] {
+                    warnings.push(BgpValidationWarning::VpnNextHopNonZeroRd {
+                        afi,
+                        safi,
+                        link_local: false,
+                    });
+                }
+                if rd2.0 != [0u8; 8] {
+                    warnings.push(BgpValidationWarning::VpnNextHopNonZeroRd {
+                        afi,
+                        safi,
+                        link_local: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+        return warnings;
+    }
     if afi == Afi::Ipv6 {
         // RFC 2545 §3: for IPv6 NLRI the Length of Next Hop Network Address
         // field is 16 (global address only) or 32 (global plus link-local).

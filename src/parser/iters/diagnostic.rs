@@ -122,7 +122,33 @@ impl<R: Read> Iterator for DiagnosticIterator<R> {
             self.parser.warn_zebra_compat_once();
         }
 
-        let warnings = record_validation_warnings(&record);
+        let mut warnings = record_validation_warnings(&record);
+        // Header findings for OPEN, NOTIFICATION, KEEPALIVE and ROUTE-REFRESH
+        // records are dropped by parse_bgp_message; recover them from the raw
+        // record so Record events report them ahead of the body findings.
+        // UPDATE attributes already carry the header findings first.
+        let is_update = match &record.message {
+            MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(message)) => {
+                matches!(message.bgp_message, BgpMessage::Update(_))
+            }
+            MrtMessage::LegacyBgp(LegacyBgp::Message(message)) => {
+                matches!(message.bgp_message, BgpMessage::Update(_))
+            }
+            _ => false,
+        };
+        if !is_update {
+            if let Some(mut bgp_bytes) = raw_bgp_message_bytes(&raw_record) {
+                if let Ok((_, _, header_warnings)) =
+                    crate::parser::bgp::messages::read_bgp_message_header_with_warnings(
+                        &mut bgp_bytes,
+                    )
+                {
+                    let mut all = header_warnings;
+                    all.append(&mut warnings);
+                    warnings = all;
+                }
+            }
+        }
         Some(DiagnosticEvent::Record {
             record,
             raw: raw_record,
@@ -240,6 +266,29 @@ fn update_warnings(message: &BgpMessage) -> Vec<BgpValidationWarning> {
         BgpMessage::Notification(notification) => notification.validation_warnings(),
         _ => Vec::new(),
     }
+}
+
+/// The raw BGP message bytes inside a BGP4MP or legacy BGP MRT record body.
+fn raw_bgp_message_bytes(raw: &crate::parser::mrt::RawMrtRecord) -> Option<bytes::Bytes> {
+    use crate::parser::mrt::frame::bgp4mp_asn_len;
+    use crate::parser::ReadUtils;
+    let entry_type = raw.common_header.entry_type as u16;
+    let subtype = raw.common_header.entry_subtype;
+    let asn_len = match entry_type {
+        // BGP4MP; BGP4MP_ET carries a microsecond timestamp prefix that the
+        // body slicing below does not strip, so skip it here.
+        16 => bgp4mp_asn_len(subtype)?,
+        9 => AsnLength::Bits16,
+        _ => return None,
+    };
+    let mut data = raw.message_bytes.clone();
+    data.read_asn(asn_len).ok()?;
+    data.read_asn(asn_len).ok()?;
+    data.read_u16().ok()?; // interface index
+    let afi = data.read_afi().ok()?;
+    data.read_address(&afi).ok()?;
+    data.read_address(&afi).ok()?;
+    Some(data)
 }
 
 /// Anchor validation warnings to the byte ranges they concern.
@@ -411,8 +460,10 @@ fn locate_warning_span(
         | W::TunnelEncapMalformedEgressEndpoint { .. }
         | W::TunnelEncapMalformedSubTlv { .. }
         | W::TunnelEncapDuplicateSubTlv { .. }
-        | W::TunnelEncapDisregardedSubTlv { .. }
-        | W::PrefixSidMissingLabelIndex
+        | W::TunnelEncapDisregardedSubTlv { .. } => {
+            current_attr_span(23).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::PrefixSidMissingLabelIndex
         | W::PrefixSidMalformedTlv { .. }
         | W::PrefixSidTlvIgnoredForFamily { .. }
         | W::PrefixSidDuplicateTlv { .. }
@@ -460,7 +511,9 @@ fn locate_warning_span(
         | W::UnexpectedMessageTypeDataLength { .. } => {
             section_span("bgp.notification.data").or_else(|| section_span("bgp.notification"))
         }
-        W::TransportClassInvalidExtendedCommunity { .. } | W::FlowSpecRedirectToIpv4Ignored => {
+        W::TransportClassInvalidExtendedCommunity { .. }
+        | W::FlowSpecRedirectToIpv4Ignored
+        | W::FlowSpecRedirectToIpv6Ignored => {
             current_attr_span(16).or_else(|| section_span("bgp.update.path_attributes"))
         }
         W::ClassfulTransportPrefixSidTransposition => {
@@ -481,7 +534,9 @@ fn locate_warning_span(
         | W::BmpLocalRibPeerUpMissingAddressFamily
         | W::BmpLocalRibPeerDownInvalidReason { .. }
         | W::BmpLocallySourcedRouteNotLocalRib => None,
-        W::RouteRefreshOrfInvalidMaxLen { .. } => section_span("bgp.route_refresh"),
+        W::RouteRefreshOrfInvalidMaxLen { .. } | W::RouteRefreshOrfMalformed { .. } => {
+            section_span("bgp.route_refresh")
+        }
         W::GeoPeerTableMixedNanCoordinates { .. } => None,
         W::BgpsecPathMalformed { .. }
         | W::BgpsecSecurePathUnassignedFlags { .. }
@@ -645,7 +700,7 @@ mod tests {
     #[test]
     fn diagnostic_iterator_passes_normal_route_refresh_with_orf_data_clean() {
         // A normal (subtype 0) refresh may carry ORF data (RFC 5291)
-        let wire = bgp4mp_route_refresh_wire(0, &[0x01, 0x80, 0x00, 0x00]);
+        let wire = bgp4mp_route_refresh_wire(0, &[0x01, 0x80, 0x00, 0x01, 0xaa]);
         let mut iter = BgpkitParser::from_reader(Cursor::new(wire)).into_diagnostic_iter();
         match iter.next().unwrap() {
             DiagnosticEvent::Record {

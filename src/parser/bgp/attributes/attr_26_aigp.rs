@@ -68,19 +68,25 @@ pub fn parse_aigp(
     Ok(AttributeValue::Aigp(Aigp { tlvs }))
 }
 
-pub fn encode_aigp(aigp: &Aigp) -> Bytes {
+pub fn encode_aigp(aigp: &Aigp) -> Result<Bytes, crate::error::EncodingError> {
     let mut buf = BytesMut::new();
     for tlv in &aigp.tlvs {
         let length = if tlv.length as usize == tlv.value.len() + 3 {
             tlv.length
         } else {
-            (tlv.value.len() + 3) as u16
+            let computed = tlv.value.len() + 3;
+            u16::try_from(computed).map_err(|_| {
+                crate::error::EncodingError::unencodable(
+                    "AIGP TLV length",
+                    format!("{computed} octets do not fit the 2-octet length field"),
+                )
+            })?
         };
         buf.put_u8(tlv.tlv_type);
         buf.put_u16(length);
         buf.extend_from_slice(&tlv.value);
     }
-    buf.freeze()
+    Ok(buf.freeze())
 }
 
 #[cfg(test)]
@@ -117,7 +123,7 @@ mod tests {
                 assert_eq!(aigp.tlvs.len(), 1);
                 assert_eq!(aigp.tlvs[0].tlv_type, 0x7f);
                 assert_eq!(aigp.tlvs[0].value, Bytes::from_static(&[0xaa, 0xbb]));
-                assert_eq!(encode_aigp(&aigp), input);
+                assert_eq!(encode_aigp(&aigp).unwrap(), input);
             }
             value => panic!("expected AIGP, got {value:?}"),
         }
@@ -186,7 +192,7 @@ mod tests {
                 value: Bytes::new(),
             }],
         };
-        let encoded = encode_aigp(&aigp);
+        let encoded = encode_aigp(&aigp).unwrap();
         // corrected length: 0 value bytes + 3 header = 3
         assert_eq!(encoded, Bytes::from_static(&[0x01, 0x00, 0x03]));
     }

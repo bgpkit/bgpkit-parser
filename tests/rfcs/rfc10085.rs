@@ -12,14 +12,10 @@ const EXAMPLE_1_NLRI: &[u8] = &[
 ];
 
 fn flowspec_update(as_path: &[u8]) -> BgpUpdateMessage {
-    let mut attrs = vec![0x40, 0x01, 0x01, 0x00]; // ORIGIN = IGP
+    // MP_REACH_NLRI first (RFC 4271bis §7.1.1 ordering), then ORIGIN/AS_PATH.
+    let mut attrs = mp_reach_attr(1, u8::from(Safi::FlowSpec), &[], EXAMPLE_1_NLRI);
+    attrs.extend_from_slice(&[0x40, 0x01, 0x01, 0x00]); // ORIGIN = IGP
     attrs.extend_from_slice(as_path);
-    attrs.extend_from_slice(&mp_reach_attr(
-        1,
-        u8::from(Safi::FlowSpec),
-        &[],
-        EXAMPLE_1_NLRI,
-    ));
     // Redirect-to-IPv4 target 192.0.2.1 with the C (copy) bit set.
     attrs.extend_from_slice(&attr(0xc0, 16, &[0x01, 0x0c, 192, 0, 2, 1, 0x00, 0x01]));
     parse_bgp_update_message(
@@ -62,8 +58,9 @@ fn rfc10085_2_1_4_redirect_to_ipv4_ignored_with_as_set() {
     // Control: an AS_SEQUENCE AS_PATH keeps the community valid.
     let as_sequence = attr(0x40, 2, &[0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0]);
     let update = flowspec_update(&as_sequence);
-    assert!(!update
-        .attributes
-        .validation_warnings()
-        .contains(&BgpValidationWarning::FlowSpecRedirectToIpv4Ignored));
+    assert!(
+        update.attributes.validation_warnings().is_empty(),
+        "unexpected warnings: {:?}",
+        update.attributes.validation_warnings()
+    );
 }

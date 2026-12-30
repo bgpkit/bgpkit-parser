@@ -123,6 +123,7 @@ pub struct RibGenericEntries {
     pub nlri: NetworkPrefix,
     /// ADD-PATH path identifier carried by the RIB_GENERIC_ADDPATH NLRI
     /// (RFC 8050 §4.2); the RIB entries themselves carry no path identifier.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub path_id: Option<u32>,
     pub rib_entries: Vec<RibEntry>,
 }

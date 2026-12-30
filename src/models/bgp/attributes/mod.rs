@@ -326,7 +326,10 @@ impl Attributes {
             self.add_validation_warning(BgpValidationWarning::BgpsecPathWithAsPath);
         }
 
-        if has_standard_nlri {
+        if has_standard_nlri || !self.has_attr(AttrType::MP_REACHABLE_NLRI) {
+            // RFC 8205 §4.1: the advertised prefix must be carried in
+            // MP_REACH_NLRI; classic NLRI, or no MP_REACH_NLRI at all, is
+            // outside the BGPsec encoding.
             self.add_validation_warning(BgpValidationWarning::BgpsecPrefixNotInMpReach);
         }
 
@@ -338,6 +341,7 @@ impl Attributes {
                 prefix_count += nlri.link_state_nlris.as_ref().map_or(0, Vec::len);
                 prefix_count += nlri.flowspec_nlris.as_ref().map_or(0, Vec::len);
                 prefix_count += nlri.evpn_nlris.as_ref().map_or(0, Vec::len);
+                prefix_count += nlri.ct_nlris.as_ref().map_or(0, Vec::len);
             }
         }
         if prefix_count > 1 {
@@ -498,25 +502,14 @@ impl Attributes {
     /// ignored and AS_PATH taken as the AS path information.
     /// Otherwise whichever attribute is present is returned as-is.
     pub fn effective_as_path(&self) -> Option<AsPath> {
-        const AS_TRANS: u32 = 23456;
-        let aggregator_is_as_trans =
-            self.inner
-                .iter()
-                .find_map(|attribute| match &attribute.value {
-                    AttributeValue::Aggregator { asn, .. } => Some(asn.to_u32() == AS_TRANS),
-                    _ => None,
-                });
-        match (self.as_path(), self.as4_path()) {
-            (None, None) => None,
-            (Some(path), None) | (None, Some(path)) => Some(path.clone()),
-            (Some(path), Some(as4_path)) => {
-                if aggregator_is_as_trans == Some(false) {
-                    Some(path.clone())
-                } else {
-                    Some(AsPath::merge_aspath_as4path(path, as4_path))
-                }
-            }
-        }
+        let aggregator_asn = self
+            .inner
+            .iter()
+            .find_map(|attribute| match &attribute.value {
+                AttributeValue::Aggregator { asn, .. } => Some(*asn),
+                _ => None,
+            });
+        AsPath::resolve_effective_path(self.as_path(), self.as4_path(), aggregator_asn)
     }
 
     pub fn get_reachable_nlri(&self) -> Option<&Nlri> {
@@ -1299,6 +1292,7 @@ impl AttributeValue {
             AttributeValue::Bier(_) => Some(OptionalTransitive),
             AttributeValue::Sfp(_) => Some(OptionalTransitive),
             AttributeValue::DomainPath(_) => Some(OptionalTransitive),
+            AttributeValue::TunnelEncapsulation(_) => Some(OptionalTransitive),
             AttributeValue::BgpsecPath(_) => Some(OptionalNonTransitive),
             AttributeValue::Nhc(_) => Some(OptionalTransitive),
             AttributeValue::AttrSet(_) => Some(OptionalTransitive),

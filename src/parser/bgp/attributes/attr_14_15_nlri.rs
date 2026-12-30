@@ -207,7 +207,8 @@ pub fn parse_nlri_with_warnings(
             if reachable && input.read_u8()? != 0 {
                 warn!("NLRI reserved byte not 0 (parsing Classful Transport NLRI)");
             }
-            let nlris = parse_classful_transport_nlri(&mut input, afi, additional_paths)?;
+            let nlris =
+                parse_classful_transport_nlri(&mut input, afi, additional_paths, reachable)?;
             (Vec::new(), None, None, None, None, Some(nlris))
         } else if safi == Safi::MplsLabel {
             // Parse MPLS-labeled NLRI (RFC 3107/8277)
@@ -306,6 +307,7 @@ fn parse_classful_transport_nlri(
     input: &mut Bytes,
     afi: Afi,
     additional_paths: bool,
+    reachable: bool,
 ) -> Result<Vec<ClassfulTransportNlri>, ParserError> {
     const MAX_LABELS: usize = 16;
     let max_prefix_bits = match afi {
@@ -326,6 +328,49 @@ fn parse_classful_transport_nlri(
         let nlri_bytes = total_bits.div_ceil(8);
         input.has_n_remaining(nlri_bytes)?;
         let mut nlri_input = input.copy_to_bytes(nlri_bytes);
+
+        if !reachable {
+            // RFC 8277 §2.4 / RFC 9832 §6.1: a withdrawal entry carries the
+            // 3-octet compatibility field (ignored on receipt), the 8-octet
+            // Route Distinguisher and the prefix; no label stack.
+            let remainder_bits = total_bits
+                .checked_sub(24)
+                .ok_or(ParserError::InvalidLabeledNlriLength)?;
+            let prefix_bits = remainder_bits
+                .checked_sub(64)
+                .ok_or(ParserError::InvalidLabeledNlriLength)?;
+            if prefix_bits > max_prefix_bits {
+                return Err(ParserError::InvalidLabeledNlriLength);
+            }
+            if nlri_input.remaining() < 3 + 8 {
+                return Err(ParserError::TruncatedPrefix);
+            }
+            let compat = [
+                nlri_input.get_u8(),
+                nlri_input.get_u8(),
+                nlri_input.get_u8(),
+            ];
+            let mut rd = [0u8; 8];
+            nlri_input.copy_to_slice(&mut rd);
+            let prefix_bytes = prefix_bits.div_ceil(8);
+            if nlri_input.remaining() < prefix_bytes {
+                return Err(ParserError::TruncatedPrefix);
+            }
+            let prefix_data = nlri_input.copy_to_bytes(prefix_bytes);
+            let prefix =
+                crate::models::parse_prefix_with_masking(afi, &prefix_data, prefix_bits as u8)?;
+            if nlri_input.has_remaining() {
+                return Err(ParserError::InvalidLabeledNlriLength);
+            }
+            result.push(ClassfulTransportNlri {
+                route_distinguisher: RouteDistinguisher(rd),
+                labels: smallvec::SmallVec::new(),
+                prefix,
+                path_id,
+                withdrawal_compat: Some(compat),
+            });
+            continue;
+        }
 
         let mut labels: smallvec::SmallVec<[MplsLabel; 2]> = smallvec::SmallVec::new();
         loop {
@@ -381,6 +426,7 @@ fn parse_classful_transport_nlri(
             labels,
             prefix,
             path_id,
+            withdrawal_compat: None,
         });
     }
     Ok(result)
@@ -915,12 +961,6 @@ pub fn encode_nlri(
                 }
                 (false, None) => {}
             }
-            if ct.labels.is_empty() {
-                return Err(EncodingError::unencodable(
-                    "Classful Transport NLRI labels",
-                    "an RFC 8277 NLRI carries at least one label",
-                ));
-            }
             let prefix_bits = ct.prefix.prefix_len() as usize;
             if prefix_bits > max_prefix_bits {
                 return Err(EncodingError::unencodable(
@@ -928,19 +968,56 @@ pub fn encode_nlri(
                     format!("{prefix_bits} bits exceeds AFI {:?} maximum", nlri.afi),
                 ));
             }
-            let total_bits = ct.labels.len() * 24 + 64 + prefix_bits;
-            if total_bits > u8::MAX as usize {
-                return Err(EncodingError::unencodable(
-                    "Classful Transport NLRI length",
-                    format!("{total_bits} bits do not fit the 1-octet length field"),
-                ));
+            if reachable {
+                if ct.withdrawal_compat.is_some() {
+                    return Err(EncodingError::unencodable(
+                        "Classful Transport NLRI",
+                        "a reachable NLRI cannot carry a withdrawal compatibility field",
+                    ));
+                }
+                if ct.labels.is_empty() {
+                    return Err(EncodingError::unencodable(
+                        "Classful Transport NLRI labels",
+                        "an RFC 8277 NLRI carries at least one label",
+                    ));
+                }
+                let total_bits = ct.labels.len() * 24 + 64 + prefix_bits;
+                if total_bits > u8::MAX as usize {
+                    return Err(EncodingError::unencodable(
+                        "Classful Transport NLRI length",
+                        format!("{total_bits} bits do not fit the 1-octet length field"),
+                    ));
+                }
+                bytes.put_u8(total_bits as u8);
+                for (index, label) in ct.labels.iter().enumerate() {
+                    let is_bottom = index + 1 == ct.labels.len();
+                    bytes.extend_from_slice(&label.encode(is_bottom));
+                }
+                bytes.extend_from_slice(&ct.route_distinguisher.0);
+            } else {
+                if !ct.labels.is_empty() {
+                    return Err(EncodingError::unencodable(
+                        "Classful Transport NLRI withdrawal",
+                        "a withdrawal entry carries no label stack",
+                    ));
+                }
+                let Some(compat) = ct.withdrawal_compat else {
+                    return Err(EncodingError::unencodable(
+                        "Classful Transport NLRI withdrawal",
+                        "a withdrawal entry requires its 3-octet compatibility field",
+                    ));
+                };
+                let total_bits = 24 + 64 + prefix_bits;
+                if total_bits > u8::MAX as usize {
+                    return Err(EncodingError::unencodable(
+                        "Classful Transport NLRI length",
+                        format!("{total_bits} bits do not fit the 1-octet length field"),
+                    ));
+                }
+                bytes.put_u8(total_bits as u8);
+                bytes.extend_from_slice(&compat);
+                bytes.extend_from_slice(&ct.route_distinguisher.0);
             }
-            bytes.put_u8(total_bits as u8);
-            for (index, label) in ct.labels.iter().enumerate() {
-                let is_bottom = index + 1 == ct.labels.len();
-                bytes.extend_from_slice(&label.encode(is_bottom));
-            }
-            bytes.extend_from_slice(&ct.route_distinguisher.0);
             let prefix_bytes = prefix_bits.div_ceil(8);
             match ct.prefix {
                 ipnet::IpNet::V4(net) => {
@@ -1028,7 +1105,9 @@ pub fn encode_nlri(
         // FlowSpec NLRI entries (RFC 8955); previously silently dropped on encode
         if let Some(flowspec_nlris) = &nlri.flowspec_nlris {
             for flowspec in flowspec_nlris {
-                bytes.put_slice(&encode_flowspec_nlri(flowspec)?);
+                bytes.put_slice(&encode_flowspec_nlri_for_family(
+                    flowspec, nlri.afi, nlri.safi,
+                )?);
             }
         }
     }

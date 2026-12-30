@@ -60,14 +60,14 @@ fn single_entry(message: &BgpRouteRefreshMessage) -> RouteRefreshOrfEntry {
 #[test]
 fn rfc5292_2_1_maxlen_must_not_exceed_afi_maximum() {
     // Sequence=1, Minlen=8, Maxlen=33, Length=24, Prefix 203.0.113/24.
-    let entry = address_prefix_entry(0x00, 1, 8, 33, 24, &[203, 0, 113]);
+    let entry = address_prefix_entry(0x00, 1, 25, 33, 24, &[203, 0, 113]);
     let message = orf_message(&entry);
     let parsed = single_entry(&message);
     assert!(matches!(
         parsed.value,
         RouteRefreshOrfValue::AddressPrefix {
             sequence: 1,
-            min_len: 8,
+            min_len: 25,
             max_len: 33,
             length: 24,
             ..
@@ -87,7 +87,7 @@ fn rfc5292_2_1_maxlen_must_not_exceed_afi_maximum() {
     // Control: Maxlen 32 is within the IPv4 address length, and Maxlen 0
     // (unspecified) is always accepted.
     for max_len in [32u8, 0] {
-        let entry = address_prefix_entry(0x00, 1, 8, max_len, 24, &[203, 0, 113]);
+        let entry = address_prefix_entry(0x00, 1, 25, max_len, 24, &[203, 0, 113]);
         let message = orf_message(&entry);
         assert!(message.validation_warnings().is_empty());
     }
@@ -95,7 +95,7 @@ fn rfc5292_2_1_maxlen_must_not_exceed_afi_maximum() {
 
 #[test]
 fn rfc5292_3_2_address_prefix_orf_type_64_is_decoded() {
-    let entry = address_prefix_entry(0x00, 7, 8, 24, 24, &[203, 0, 113]);
+    let entry = address_prefix_entry(0x00, 7, 25, 32, 24, &[203, 0, 113]);
     let message = orf_message(&entry);
     let parsed = single_entry(&message);
     match parsed.value {
@@ -107,8 +107,8 @@ fn rfc5292_3_2_address_prefix_orf_type_64_is_decoded() {
             prefix,
         } => {
             assert_eq!(sequence, 7);
-            assert_eq!(min_len, 8);
-            assert_eq!(max_len, 24);
+            assert_eq!(min_len, 25);
+            assert_eq!(max_len, 32);
             assert_eq!(length, 24);
             assert_eq!(prefix.prefix.prefix_len(), 24);
         }
@@ -122,7 +122,7 @@ fn rfc5292_3_2_address_prefix_orf_type_64_is_decoded() {
 #[test]
 fn rfc5292_3_3_length_20_three_octet_prefix() {
     // Length 20 with a 3-octet Prefix field (4 trailing bits).
-    let entry = address_prefix_entry(0x00, 1, 8, 32, 20, &[203, 0, 112]);
+    let entry = address_prefix_entry(0x00, 1, 21, 32, 20, &[203, 0, 112]);
     let message = orf_message(&entry);
     let parsed = single_entry(&message);
     let RouteRefreshOrfValue::AddressPrefix { prefix, .. } = parsed.value else {
@@ -137,8 +137,8 @@ fn rfc5292_3_3_length_20_three_octet_prefix() {
 #[test]
 fn rfc5292_3_4_trailing_bits_are_irrelevant() {
     // Same Length=20 entry with trailing bits 0000 and 1111.
-    let zero_padding = orf_message(&address_prefix_entry(0x00, 1, 8, 32, 20, &[203, 0, 112]));
-    let one_padding = orf_message(&address_prefix_entry(0x00, 1, 8, 32, 20, &[203, 0, 127]));
+    let zero_padding = orf_message(&address_prefix_entry(0x00, 1, 21, 32, 20, &[203, 0, 112]));
+    let one_padding = orf_message(&address_prefix_entry(0x00, 1, 21, 32, 20, &[203, 0, 127]));
     let RouteRefreshOrfValue::AddressPrefix { prefix: p0, .. } = single_entry(&zero_padding).value
     else {
         panic!("expected AddressPrefix");

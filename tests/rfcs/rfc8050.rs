@@ -208,3 +208,38 @@ fn rfc8050_5_2_12_rib_generic_addpath_subtype_is_registered() {
     // Control: an unassigned subtype is still rejected.
     assert!(parse_table_dump_v2_message(13, Bytes::from(rib_generic_body(None))).is_err());
 }
+
+#[test]
+fn rfc8050_4_2_unsupported_rib_generic_family_is_rejected() {
+    // AFI 1 / SAFI 133 (Flow-Spec) has no IP-prefix NLRI: the record must be
+    // rejected rather than decoded as a bogus IPv4 prefix.
+    let mut body = Vec::new();
+    body.extend_from_slice(&7u32.to_be_bytes());
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.push(133);
+    body.extend_from_slice(&[0x03, 0x03, 0x81, 0x06]); // Flow-Spec NLRI bytes
+    body.extend_from_slice(&0u16.to_be_bytes());
+    assert!(parse_table_dump_v2_message(6, Bytes::from(body)).is_err());
+}
+
+#[test]
+fn rfc8050_4_2_rib_generic_encode_rejects_subtype_mismatch() {
+    let entries_with_id = parse_generic(12, rib_generic_body(Some(42)));
+    let entries_without_id = parse_generic(6, rib_generic_body(None));
+    for (subtype, entries) in [(6u16, entries_with_id), (12u16, entries_without_id)] {
+        let record = MrtRecord {
+            common_header: CommonHeader {
+                timestamp: 1_700_000_000,
+                microsecond_timestamp: None,
+                entry_type: EntryType::TABLE_DUMP_V2,
+                entry_subtype: subtype,
+                length: 0,
+            },
+            message: MrtMessage::TableDumpV2Message(TableDumpV2Message::RibGeneric(entries)),
+        };
+        assert!(
+            record.encode().is_err(),
+            "subtype {subtype} must not encode a mismatched RIB_GENERIC body"
+        );
+    }
+}

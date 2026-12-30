@@ -661,6 +661,21 @@ impl AsPath {
             // Per RFC6793, if 2-byte AS path is shorter than 4-byte AS path, ignore 4-byte AS path
             return aspath.clone();
         }
+        // RFC 6793 §6: remove AS_CONFED_SEQUENCE and AS_CONFED_SET segments from
+        // AS4_PATH before the merge.
+        let as4_path = AsPath::from_segments(
+            as4path
+                .segments
+                .iter()
+                .filter(|segment| {
+                    !matches!(
+                        segment,
+                        AsPathSegment::ConfedSequence(_) | AsPathSegment::ConfedSet(_)
+                    )
+                })
+                .cloned()
+                .collect::<Vec<AsPathSegment>>(),
+        );
 
         // Keep route_len(AS_PATH) - route_len(AS4_PATH) AS numbers from the
         // leading part of the AS_PATH and prepend them to the AS4_PATH. The
@@ -694,13 +709,39 @@ impl AsPath {
                 }
             }
         }
-        new_segs.extend(as4path.segments.iter().cloned());
+        new_segs.extend(as4_path.segments.iter().cloned());
 
         let mut merged = AsPath {
             segments: new_segs.into(),
         };
         merged.coalesce();
         merged
+    }
+
+    /// Effective AS path for an UPDATE or RIB record (RFC 6793 §4.2.3).
+    ///
+    /// When a non-AS_TRANS AGGREGATOR is present, AS4_PATH is ignored and the
+    /// AS_PATH is taken as-is; when both paths are present they are merged
+    /// (with AS4_PATH confederation segments removed per §6). One implementation
+    /// for the owned attributes, the element projection and the route iterator.
+    pub fn resolve_effective_path(
+        as_path: Option<&AsPath>,
+        as4_path: Option<&AsPath>,
+        aggregator_asn: Option<Asn>,
+    ) -> Option<AsPath> {
+        const AS_TRANS: u32 = 23456;
+        let aggregator_non_trans = aggregator_asn.is_some_and(|asn| asn.to_u32() != AS_TRANS);
+        match (as_path, as4_path) {
+            (None, None) => None,
+            (Some(path), None) | (None, Some(path)) => Some(path.clone()),
+            (Some(path), Some(as4_path)) => {
+                if aggregator_non_trans {
+                    Some(path.clone())
+                } else {
+                    Some(AsPath::merge_aspath_as4path(path, as4_path))
+                }
+            }
+        }
     }
 
     /// Iterate through the originating ASNs of this path. This functionality is provided for

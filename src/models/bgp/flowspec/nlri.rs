@@ -63,6 +63,10 @@ pub fn parse_flowspec_nlri_for_family(
         (None, value)
     };
 
+    if components_value.is_empty() {
+        return Err(FlowSpecError::EmptyComponents);
+    }
+
     let mut warnings = Vec::new();
     let mut components = Vec::new();
     let mut value_offset = 0usize;
@@ -124,6 +128,11 @@ pub fn parse_flowspec_nlri_for_family(
             11 => parse_dscp(components_value, &mut value_offset)?,
             12 => parse_fragment(components_value, &mut value_offset, afi)?,
             13 => {
+                // RFC 8955 §4.2/§11: type 13 (Flow Label) is assigned for IPv6
+                // (RFC 8956) only and unassigned in IPv4 Flow-Spec.
+                if afi != Afi::Ipv6 {
+                    return Err(FlowSpecError::InvalidComponentType(13));
+                }
                 let operators = parse_numeric_operators(components_value, &mut value_offset)?;
                 record_non_recommended_length(13, afi, safi, &operators, &mut warnings);
                 FlowSpecComponent::FlowLabel(operators)
@@ -149,7 +158,66 @@ pub fn parse_flowspec_nlri_for_family(
 pub(crate) const FLOWSPEC_NLRI_MAX_LEN: usize = 0x0FFF;
 
 /// Encode Flow-Spec NLRI to byte data
+///
+/// Infers the address family from the components (IPv6 components select
+/// IPv6) and the SAFI from the Route Distinguisher. Use
+/// [`encode_flowspec_nlri_for_family`] when the family is known so family
+/// mismatches are rejected instead of guessed.
 pub fn encode_flowspec_nlri(nlri: &FlowSpecNlri) -> Result<Vec<u8>, EncodingError> {
+    let afi = if nlri.is_ipv6() { Afi::Ipv6 } else { Afi::Ipv4 };
+    let safi = if nlri.route_distinguisher.is_some() {
+        Safi::FlowSpecL3Vpn
+    } else {
+        Safi::FlowSpec
+    };
+    encode_flowspec_nlri_for_family(nlri, afi, safi)
+}
+
+/// Encode one Flow-Spec NLRI for a known AFI and SAFI (RFC 8955 §4,
+/// RFC 8956 §3).
+///
+/// SAFI 134 requires a Route Distinguisher and SAFI 133 forbids one; IPv4
+/// components are rejected for AFI 2 and IPv6 components (including the
+/// Flow Label) for AFI 1; operator value lengths must be 1, 2, 4 or 8.
+pub fn encode_flowspec_nlri_for_family(
+    nlri: &FlowSpecNlri,
+    afi: Afi,
+    safi: Safi,
+) -> Result<Vec<u8>, EncodingError> {
+    match (safi, &nlri.route_distinguisher) {
+        (Safi::FlowSpec, None) | (Safi::FlowSpecL3Vpn, Some(_)) => {}
+        (Safi::FlowSpec, Some(_)) => {
+            return Err(EncodingError::unencodable(
+                "FlowSpec NLRI Route Distinguisher",
+                "a Route Distinguisher is only defined for SAFI 134",
+            ))
+        }
+        (Safi::FlowSpecL3Vpn, None) => {
+            return Err(EncodingError::unencodable(
+                "FlowSpec NLRI Route Distinguisher",
+                "SAFI 134 requires a Route Distinguisher",
+            ))
+        }
+        _ => {
+            return Err(EncodingError::unencodable(
+                "FlowSpec NLRI",
+                format!("{safi:?} is not a Flow-Spec subsequent address family"),
+            ))
+        }
+    }
+    if !matches!(afi, Afi::Ipv4 | Afi::Ipv6) {
+        return Err(EncodingError::unencodable(
+            "FlowSpec NLRI",
+            format!("{afi:?} is not a Flow-Spec address family"),
+        ));
+    }
+    if nlri.components.is_empty() {
+        return Err(EncodingError::unencodable(
+            "FlowSpec NLRI",
+            "a Flow-Spec NLRI carries at least one component",
+        ));
+    }
+
     let mut data = Vec::new();
     if let Some(route_distinguisher) = &nlri.route_distinguisher {
         data.extend_from_slice(&route_distinguisher.0);
@@ -162,11 +230,32 @@ pub fn encode_flowspec_nlri(nlri: &FlowSpecNlri) -> Result<Vec<u8>, EncodingErro
         match component {
             FlowSpecComponent::DestinationPrefix(prefix)
             | FlowSpecComponent::SourcePrefix(prefix) => {
+                if afi != Afi::Ipv4 || !matches!(prefix.prefix, ipnet::IpNet::V4(_)) {
+                    return Err(EncodingError::unencodable(
+                        "FlowSpec prefix component",
+                        "IPv4 prefix components are only valid for AFI 1",
+                    ));
+                }
                 encode_prefix(prefix, &mut data);
             }
             FlowSpecComponent::DestinationIpv6Prefix { offset, prefix }
             | FlowSpecComponent::SourceIpv6Prefix { offset, prefix } => {
+                if afi != Afi::Ipv6 {
+                    return Err(EncodingError::unencodable(
+                        "FlowSpec IPv6 prefix component",
+                        "IPv6 prefix components are only valid for AFI 2",
+                    ));
+                }
                 encode_ipv6_prefix(*offset, prefix, &mut data)?;
+            }
+            FlowSpecComponent::FlowLabel(ops) => {
+                if afi != Afi::Ipv6 {
+                    return Err(EncodingError::unencodable(
+                        "FlowSpec Flow Label component",
+                        "the Flow Label component is only defined for AFI 2",
+                    ));
+                }
+                encode_numeric_operators(ops, &mut data)?;
             }
             FlowSpecComponent::IpProtocol(ops)
             | FlowSpecComponent::Port(ops)
@@ -175,12 +264,11 @@ pub fn encode_flowspec_nlri(nlri: &FlowSpecNlri) -> Result<Vec<u8>, EncodingErro
             | FlowSpecComponent::IcmpType(ops)
             | FlowSpecComponent::IcmpCode(ops)
             | FlowSpecComponent::PacketLength(ops)
-            | FlowSpecComponent::Dscp(ops)
-            | FlowSpecComponent::FlowLabel(ops) => {
-                encode_numeric_operators(ops, &mut data);
+            | FlowSpecComponent::Dscp(ops) => {
+                encode_numeric_operators(ops, &mut data)?;
             }
             FlowSpecComponent::TcpFlags(ops) | FlowSpecComponent::Fragment(ops) => {
-                encode_bitmask_operators(ops, &mut data);
+                encode_bitmask_operators(ops, &mut data)?;
             }
         }
     }
@@ -597,18 +685,53 @@ fn encode_ipv6_prefix(
     Ok(())
 }
 
-fn encode_numeric_operators(operators: &[NumericOperator], data: &mut Vec<u8>) {
-    for operator in operators {
-        data.push(operator.to_byte());
-        write_value(operator.value, operator.value_length as usize, data);
+fn encode_operator_value(
+    value: u64,
+    value_length: u8,
+    data: &mut Vec<u8>,
+) -> Result<(), EncodingError> {
+    if !matches!(value_length, 1 | 2 | 4 | 8) {
+        return Err(EncodingError::unencodable(
+            "FlowSpec operator value length",
+            format!("{value_length} is not 1, 2, 4 or 8 octets"),
+        ));
     }
+    if value_length < 8 && value >= (1u64 << (8 * value_length)) {
+        return Err(EncodingError::unencodable(
+            "FlowSpec operator value",
+            format!("value {value} does not fit {value_length} octets"),
+        ));
+    }
+    write_value(value, usize::from(value_length), data);
+    Ok(())
 }
 
-fn encode_bitmask_operators(operators: &[BitmaskOperator], data: &mut Vec<u8>) {
+fn encode_numeric_operators(
+    operators: &[NumericOperator],
+    data: &mut Vec<u8>,
+) -> Result<(), EncodingError> {
     for operator in operators {
-        data.push(operator.to_byte());
-        write_value(operator.bitmask, operator.value_length as usize, data);
+        let byte = operator.to_byte();
+        let mut value = Vec::with_capacity(8);
+        encode_operator_value(operator.value, operator.value_length, &mut value)?;
+        data.push(byte);
+        data.extend_from_slice(&value);
     }
+    Ok(())
+}
+
+fn encode_bitmask_operators(
+    operators: &[BitmaskOperator],
+    data: &mut Vec<u8>,
+) -> Result<(), EncodingError> {
+    for operator in operators {
+        let byte = operator.to_byte();
+        let mut value = Vec::with_capacity(8);
+        encode_operator_value(operator.bitmask, operator.value_length, &mut value)?;
+        data.push(byte);
+        data.extend_from_slice(&value);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

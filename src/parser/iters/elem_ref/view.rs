@@ -364,19 +364,33 @@ impl<'a> Iterator for AsPathSegments<'a> {
             return Some(segment);
         }
 
-        if self.tail.len() >= 2 {
+        // RFC 6793 §6 removes confederation segments from AS4_PATH before the
+        // merge, so skip them while walking the tail.
+        loop {
+            if self.tail.len() < 2 {
+                return None;
+            }
             let code = self.tail[0];
             let count = self.tail[1] as usize;
             let end = 2 + count * 4;
+            if end > self.tail.len() {
+                self.tail = &[];
+                return None;
+            }
             let asn_bytes = &self.tail[2..end];
             self.tail = &self.tail[end..];
+            let seg_type = AsPathSegmentType::from_wire(code);
+            if matches!(
+                seg_type,
+                AsPathSegmentType::ConfedSequence | AsPathSegmentType::ConfedSet
+            ) {
+                continue;
+            }
             return Some(AsPathSegmentRef {
-                seg_type: AsPathSegmentType::from_wire(code),
+                seg_type,
                 asn_bytes,
             });
         }
-
-        None
     }
 }
 

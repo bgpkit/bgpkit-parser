@@ -187,7 +187,7 @@ fn rfc8955_4_1_flowspec_mp_reach_next_hop_length_must_be_zero() {
 }
 
 #[test]
-fn rfc8955_4_2_flowspec_nlri_dispatched_for_safi_133() {
+fn rfc8955_4_3_1_flowspec_nlri_dispatched_for_safi_133() {
     // MP_REACH_NLRI AFI=1/SAFI=133, zero next hop, RFC 8955 §4.3.1 example 1.
     let update = reach_update(EXAMPLE_1_NLRI);
     assert!(update.attributes.validation_warnings().is_empty());
@@ -780,4 +780,94 @@ fn rfc8955_10_41_malformed_flowspec_nlri_action_is_afi_safi_disable() {
         DiagnosticEvent::Record { warnings, .. } => assert!(warnings.is_empty()),
         event => panic!("expected record event, got {event:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Review regressions: Flow-Spec family rules, operator encode validation.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rfc8955_4_2_11_ipv4_flow_label_component_is_malformed() {
+    // Type 13 (Flow Label) is IPv6-only; in IPv4 Flow-Spec it is unassigned.
+    let update = reach_update(&[0x03, 0x0d, 0x81, 0x06]);
+    let warnings = update.attributes.validation_warnings();
+    assert!(
+        warnings.iter().any(|w| matches!(
+            w,
+            BgpValidationWarning::MalformedFlowSpecNlri { afi: Afi::Ipv4, .. }
+        )),
+        "unexpected warnings: {warnings:?}"
+    );
+}
+
+#[test]
+fn rfc8955_4_2_12_zero_component_flowspec_is_malformed() {
+    // Length 0: no component at all (RFC 8955 §4.2 grammar requires one).
+    let update = reach_update(&[0x00]);
+    let warnings = update.attributes.validation_warnings();
+    assert!(
+        warnings.iter().any(|w| matches!(
+            w,
+            BgpValidationWarning::MalformedFlowSpecNlri { afi: Afi::Ipv4, .. }
+        )),
+        "unexpected warnings: {warnings:?}"
+    );
+}
+
+#[test]
+fn rfc8955_4_2_13_nonzero_flowspec_next_hop_is_ignored_without_nh_warnings() {
+    // Non-zero Flow-Spec next-hop bytes: the length finding is reported, but
+    // the bytes are not validated as an IP next hop (RFC 8955 §4).
+    let update = reach_update_with_nh(EXAMPLE_1_NLRI, &[192, 0, 2, 1]);
+    let warnings = update.attributes.validation_warnings();
+    assert!(
+        warnings.contains(&BgpValidationWarning::FlowSpecNextHopLengthNonZero {
+            afi: Afi::Ipv4,
+            safi: Safi::FlowSpec,
+            next_hop_length: 4,
+        })
+    );
+    assert!(
+        !warnings.iter().any(|w| matches!(
+            w,
+            BgpValidationWarning::InvalidMpReachNextHop { .. }
+                | BgpValidationWarning::VpnNextHopNonZeroRd { .. }
+        )),
+        "unexpected next-hop warnings: {warnings:?}"
+    );
+}
+
+#[test]
+fn rfc8955_4_2_14_flowspec_encode_rejects_bad_operator_lengths_and_families() {
+    use bgpkit_parser::models::flowspec::{encode_flowspec_nlri_for_family, FlowSpecNlri};
+    let mut op = NumericOperator::equal_to(6);
+    op.value_length = 9;
+    let nlri = FlowSpecNlri::new(vec![FlowSpecComponent::Port(vec![op])]);
+    assert!(
+        encode_flowspec_nlri(&nlri).is_err(),
+        "value_length 9 must not panic or encode"
+    );
+    let mut op = NumericOperator::equal_to(6);
+    op.value_length = 3;
+    let nlri = FlowSpecNlri::new(vec![FlowSpecComponent::Port(vec![op])]);
+    assert!(encode_flowspec_nlri(&nlri).is_err());
+
+    // Operator value wider than its declared length is rejected.
+    let mut op = NumericOperator::equal_to(300);
+    op.value_length = 1;
+    let nlri = FlowSpecNlri::new(vec![FlowSpecComponent::Port(vec![op])]);
+    assert!(encode_flowspec_nlri(&nlri).is_err());
+
+    // Empty component list and family mismatches.
+    let empty = FlowSpecNlri::new(vec![]);
+    assert!(encode_flowspec_nlri(&empty).is_err());
+    let port = FlowSpecNlri::new(vec![FlowSpecComponent::Port(vec![
+        NumericOperator::equal_to(6),
+    ])]);
+    assert!(encode_flowspec_nlri_for_family(&port, Afi::Ipv4, Safi::FlowSpecL3Vpn).is_err());
+    let flow_label = FlowSpecNlri::new(vec![FlowSpecComponent::FlowLabel(vec![
+        NumericOperator::equal_to(1),
+    ])]);
+    assert!(encode_flowspec_nlri_for_family(&flow_label, Afi::Ipv4, Safi::FlowSpec).is_err());
+    assert!(encode_flowspec_nlri_for_family(&flow_label, Afi::Ipv6, Safi::FlowSpec).is_ok());
 }

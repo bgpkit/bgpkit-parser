@@ -76,7 +76,8 @@ fn peer_up(message: &BmpMessage) -> &PeerUpNotification {
 
 #[test]
 fn rfc9069_4_2_2_locally_sourced_routes_need_local_rib_peer_type() {
-    // UPDATE with an empty AS_PATH (a locally originated route).
+    // UPDATE with an empty AS_PATH and the RFC 7854 L flag (0x40) marking a
+    // locally sourced route.
     let mut attrs = vec![0x40, 0x01, 0x01, 0x00]; // ORIGIN = IGP
     attrs.extend_from_slice(&[0x40, 0x02, 0x00]); // AS_PATH (empty)
     attrs.extend_from_slice(&[0x40, 0x03, 0x04, 192, 0, 2, 254]); // NEXT_HOP
@@ -85,9 +86,10 @@ fn rfc9069_4_2_2_locally_sourced_routes_need_local_rib_peer_type() {
         &update_body(&[], &attrs, &[24, 203, 0, 113]),
     );
 
-    let mut bytes = bmp_v3_message(
+    let mut bytes = bmp_v3_message_with_flags(
         u8::from(BmpMsgType::RouteMonitoring),
         u8::from(BmpPeerType::Global),
+        0x40,
         &update,
     );
     let message = parse_bmp_msg(&mut bytes).expect("Route Monitoring parses");
@@ -101,28 +103,23 @@ fn rfc9069_4_2_2_locally_sourced_routes_need_local_rib_peer_type() {
     );
 
     // Control: the same route with the Loc-RIB Instance Peer Type is clean.
-    let mut bytes = bmp_v3_message(
+    let mut bytes = bmp_v3_message_with_flags(
         u8::from(BmpMsgType::RouteMonitoring),
         u8::from(BmpPeerType::LocalRib),
+        0x00,
         &update,
     );
     let message = parse_bmp_msg(&mut bytes).expect("Loc-RIB Route Monitoring parses");
     assert!(message.validation_warnings().is_empty());
 
-    // Control: a non-empty AS_PATH with Peer Type 0 is clean.
-    let mut attrs = vec![0x40, 0x01, 0x01, 0x00];
-    attrs.extend_from_slice(&[0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0]);
-    attrs.extend_from_slice(&[0x40, 0x03, 0x04, 192, 0, 2, 254]);
-    let update = bgp_message_wire(
-        BgpMessageType::UPDATE,
-        &update_body(&[], &attrs, &[24, 203, 0, 113]),
-    );
+    // Control: an iBGP route with an empty AS_PATH but no L flag is legitimate
+    // and must not be reported as a locally sourced route.
     let mut bytes = bmp_v3_message(
         u8::from(BmpMsgType::RouteMonitoring),
         u8::from(BmpPeerType::Global),
         &update,
     );
-    let message = parse_bmp_msg(&mut bytes).expect("Route Monitoring parses");
+    let message = parse_bmp_msg(&mut bytes).expect("iBGP Route Monitoring parses");
     assert!(message.validation_warnings().is_empty());
 }
 
@@ -145,8 +142,9 @@ fn rfc9069_5_2_7_local_rib_peer_up_requires_four_octet_asn_capability() {
 
     // Received OPEN must repeat the Sent OPEN; a missing 4-octet ASN
     // capability there is flagged as well.
+    let sent = open_with_caps(&[mp_cap(2, 1), as4_cap()]);
     let received = open_with_caps(&[mp_cap(2, 1)]);
-    let message = peer_up_message(BmpPeerType::LocalRib, &open, &received, &[]);
+    let message = peer_up_message(BmpPeerType::LocalRib, &sent, &received, &[]);
     assert!(
         message
             .validation_warnings()

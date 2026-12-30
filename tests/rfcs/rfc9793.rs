@@ -141,7 +141,7 @@ fn rfc9793_3_6_duplicate_sub_domain_ignored() {
                 w,
                 BgpValidationWarning::BierDuplicateSubDomain { sub_domain: 0 }
             ));
-            assert_eq!(w.action(), ValidationAction::None);
+            assert_eq!(w.action(), ValidationAction::AttributeDiscard);
         } else {
             assert!(
                 attributes.validation_warnings().is_empty(),

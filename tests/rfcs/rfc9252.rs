@@ -166,7 +166,7 @@ fn evpn_update(nlri: &[u8], extra_attrs: &[u8]) -> BgpUpdateMessage {
 /// EVPN Route Type 1 per-ES body after the RD: non-zero ESI.
 fn evpn_rt1_per_es_body() -> Vec<u8> {
     let mut body = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 1]; // ESI
-    body.extend_from_slice(&[0, 0, 0, 0]); // Ethernet Tag ID = 0
+    body.extend_from_slice(&[0xff, 0xff, 0xff, 0xff]); // Ethernet Tag ID = MAX-ET (per-ES)
     body.extend_from_slice(&[0, 0, 0x30]); // MPLS Label
     body
 }
@@ -176,6 +176,24 @@ fn evpn_rt1_per_evi_body() -> Vec<u8> {
     let mut body = vec![0u8; 10]; // ESI = 0
     body.extend_from_slice(&[0, 0, 0, 1]); // Ethernet Tag ID = 1
     body.extend_from_slice(&[0, 0, 0]); // MPLS Label
+    body
+}
+
+/// EVPN Route Type 1 per-EVI body with a multihomed non-zero ESI and a
+/// non-MAX-ET tag (per-EVI per RFC 7432 §7.1).
+fn evpn_rt1_per_evi_multihomed_body() -> Vec<u8> {
+    let mut body = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]; // non-zero ESI
+    body.extend_from_slice(&[0, 0, 0, 100]); // Ethernet Tag ID = 100 (not MAX-ET)
+    body.extend_from_slice(&[0, 0, 0x30]); // MPLS Label
+    body
+}
+
+/// EVPN Route Type 4 (Ethernet Segment) body after the RD:
+/// ESI (10) | IP Address Length (1) | Originating Router's IP (4).
+fn evpn_rt4_body() -> Vec<u8> {
+    let mut body = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]; // ESI
+    body.push(32); // IP Address Length
+    body.extend_from_slice(&[192, 0, 2, 1]);
     body
 }
 
@@ -286,7 +304,7 @@ fn rfc9252_3_1_13_first_sid_information_used() {
 }
 
 #[test]
-fn rfc9252_3_unknown_sub_tlv_preserved() {
+fn rfc9252_3_2_unknown_sub_tlv_preserved() {
     let unknown_sub = sub_tlv(0x42, &[1, 2, 3]);
     let unknown_sub_sub = sub_sub_tlv(0x43, &[9, 9]);
     let sid = "2001:db8::2".parse::<Ipv6Addr>().unwrap();
@@ -1162,7 +1180,7 @@ fn rfc9252_7_62_diagnostic_iterator_reports_malformed_srv6_tlv() {
 }
 
 #[test]
-fn rfc9252_3_1_9_diagnostic_iterator_clean_prefix_sid_has_no_warnings() {
+fn rfc9252_3_1_9_diagnostic_iterator_classic_ipv4_prefix_sid_is_family_gated() {
     let attrs = vec![
         0x40, 0x01, 0x01, 0x00, 0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xFB, 0xF0, 0x40, 0x03,
         0x04, 192, 0, 2, 254,
@@ -1183,9 +1201,71 @@ fn rfc9252_3_1_9_diagnostic_iterator_clean_prefix_sid_has_no_warnings() {
     let mut iter = BgpkitParser::from_reader(Cursor::new(wire)).into_diagnostic_iter();
     match iter.next().unwrap() {
         DiagnosticEvent::Record { warnings, .. } => {
-            assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+            // Classic IPv4 unicast NLRI is family (1, 1): Label-Index is
+            // ignored for that family (RFC 8669 §3.1/§3.2).
+            assert!(
+                warnings.iter().any(|w| matches!(
+                    w,
+                    BgpValidationWarning::PrefixSidTlvIgnoredForFamily {
+                        tlv_type: 1,
+                        afi: 1,
+                        safi: 1
+                    }
+                )),
+                "unexpected warnings: {warnings:?}"
+            );
         }
         event => panic!("expected record event, got {event:?}"),
     }
     assert!(iter.next().is_none());
+}
+
+#[test]
+fn rfc9252_7_evpn_rt1_per_evi_multihomed_is_not_per_es() {
+    // Multihomed non-zero ESI with a non-MAX-ET tag is a per-EVI route:
+    // the per-ES `TL <= AL` rule does not apply (AL=0, TL=16 <= FL=16).
+    let structure = sid_structure_tlv(32, 16, 16, 0, 16, 0);
+    let attr40 = prefix_sid_attr(&[service_tlv(
+        6,
+        &[sid_information_sub_tlv(
+            Ipv6Addr::UNSPECIFIED,
+            10,
+            Some(structure),
+        )],
+    )]);
+    let update = evpn_update(&evpn_nlri(1, &evpn_rt1_per_evi_multihomed_body()), &attr40);
+    assert!(prefix_sid_warnings(&update.attributes).is_empty());
+}
+
+#[test]
+fn rfc9252_7_evpn_rt4_rejects_transposition() {
+    // Route Type 4 has no label field: TO/TL must be 0 (RFC 9252 §7).
+    let structure = sid_structure_tlv(32, 16, 16, 0, 16, 0);
+    let attr40 = prefix_sid_attr(&[service_tlv(
+        6,
+        &[sid_information_sub_tlv(
+            Ipv6Addr::UNSPECIFIED,
+            0,
+            Some(structure),
+        )],
+    )]);
+    let update = evpn_update(&evpn_nlri(4, &evpn_rt4_body()), &attr40);
+    assert_warning(
+        &update.attributes,
+        "prefix_sid_invalid_sid_structure",
+        ValidationAction::None,
+    );
+
+    // Control: TO/TL = 0 is accepted.
+    let structure = sid_structure_tlv(32, 16, 16, 0, 0, 0);
+    let attr40 = prefix_sid_attr(&[service_tlv(
+        6,
+        &[sid_information_sub_tlv(
+            Ipv6Addr::UNSPECIFIED,
+            0,
+            Some(structure),
+        )],
+    )]);
+    let update = evpn_update(&evpn_nlri(4, &evpn_rt4_body()), &attr40);
+    assert!(prefix_sid_warnings(&update.attributes).is_empty());
 }

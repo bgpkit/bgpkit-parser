@@ -999,3 +999,108 @@ fn a_malformed_peer_table_keeps_the_previous_one() {
         assert_eq!(elem.timestamp, view.timestamp, "elem #{index}: time");
     }
 }
+
+/// AS_PATH/AS4_PATH merge rules (RFC 6793 §4.2.3 and §6) must agree across the
+/// owned element iterator, the borrowed `next_record_elems` view and the route
+/// iterator: confederation segments in AS4_PATH are removed before the merge,
+/// and a non-AS_TRANS AGGREGATOR makes the receiver ignore AS4_PATH.
+#[test]
+fn as4_path_confederation_and_aggregator_rules_match_on_all_paths() {
+    fn rib_record(attrs: &[u8], timestamp: u32) -> Vec<u8> {
+        let mut body = BytesMut::new();
+        body.put_u32(1);
+        body.put_slice(&[24, 203, 0, 113]);
+        body.put_u16(1);
+        body.put_u16(0);
+        body.put_u32(timestamp);
+        body.put_u16(attrs.len() as u16);
+        body.put_slice(attrs);
+        let header = CommonHeader {
+            timestamp,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::RibIpv4Unicast as u16,
+            length: body.len() as u32,
+        };
+        let mut out = header.encode().to_vec();
+        out.extend_from_slice(&body);
+        out
+    }
+
+    // AS_PATH [23456]; AS4_PATH [CONFED_SEQUENCE 65010, AS_SEQUENCE 126976].
+    let mut confed_attrs = vec![
+        0x40, 1, 1, 0, // ORIGIN IGP
+        0x40, 2, 6, 0x02, 0x01, 0x00, 0x00, 0x5b, 0xa0, // AS_PATH [23456]
+        0x40, 3, 4, 192, 0, 2, 254, // NEXT_HOP
+    ];
+    confed_attrs.extend_from_slice(&[
+        0xc0, 17, 12, // AS4_PATH
+        0x03, 0x01, 0x00, 0x00, 0xfd, 0xf2, // CONFED_SEQUENCE 65010
+        0x02, 0x01, 0x00, 0x01, 0xf0, 0x00, // AS_SEQUENCE 126976
+    ]);
+
+    // Same paths plus AGGREGATOR 65000 (not AS_TRANS): AS4_PATH is ignored.
+    let mut aggregator_attrs = confed_attrs.clone();
+    aggregator_attrs.extend_from_slice(&[
+        0xc0, 7, 8, 0x00, 0x00, 0xfd, 0xe8, 192, 0, 2, 1, // AGGREGATOR 65000
+    ]);
+
+    let mut peer_table = PeerIndexTable::default();
+    let _peer = peer_table
+        .add_peer(Peer::new(
+            Ipv4Addr::new(192, 0, 2, 1),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            Asn::new_32bit(64501),
+        ))
+        .unwrap();
+    let mut wire = MrtRecord {
+        common_header: CommonHeader {
+            timestamp: 1_700_000_000,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::PeerIndexTable as u16,
+            length: 0,
+        },
+        message: MrtMessage::TableDumpV2Message(TableDumpV2Message::PeerIndexTable(peer_table)),
+    }
+    .encode()
+    .unwrap()
+    .to_vec();
+    wire.extend_from_slice(&rib_record(&confed_attrs, 1_700_000_001));
+    wire.extend_from_slice(&rib_record(&aggregator_attrs, 1_700_000_002));
+
+    let owned: Vec<BgpElem> = BgpkitParser::from_reader(Cursor::new(wire.clone()))
+        .into_elem_iter()
+        .collect();
+    let mut view_parser = BgpkitParser::from_reader(Cursor::new(wire.clone()));
+    let mut view_elems = Vec::new();
+    while let Some(record) = view_parser.next_record_elems() {
+        for elem_ref in record.iter() {
+            view_elems.push(elem_ref.to_bgp_elem());
+        }
+    }
+    let route_paths: Vec<Option<AsPath>> = BgpkitParser::from_reader(Cursor::new(wire))
+        .into_route_iter()
+        .map(|route| route.as_path.as_deref().cloned())
+        .collect();
+
+    assert_eq!(owned.len(), 2);
+    assert_eq!(view_elems.len(), 2);
+    assert_eq!(route_paths.len(), 2);
+    for (index, (elem, view)) in owned.iter().zip(view_elems.iter()).enumerate() {
+        assert_eq!(
+            elem.as_path, view.as_path,
+            "elem #{index}: owned and borrowed effective AS_PATH differ"
+        );
+    }
+    // Confederation segment removed: the merged path is just [126976].
+    let expected_confed = AsPath::from_segments(vec![AsPathSegment::sequence([126976])]);
+    assert_eq!(owned[0].as_path.as_ref(), Some(&expected_confed));
+    assert_eq!(view_elems[0].as_path.as_ref(), Some(&expected_confed));
+    assert_eq!(route_paths[0].as_ref(), Some(&expected_confed));
+    // Non-AS_TRANS AGGREGATOR: AS4_PATH ignored, AS_PATH [23456] taken as-is.
+    let expected_aggregator = AsPath::from_segments(vec![AsPathSegment::sequence([23456])]);
+    assert_eq!(owned[1].as_path.as_ref(), Some(&expected_aggregator));
+    assert_eq!(view_elems[1].as_path.as_ref(), Some(&expected_aggregator));
+    assert_eq!(route_paths[1].as_ref(), Some(&expected_aggregator));
+}

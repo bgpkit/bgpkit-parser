@@ -177,10 +177,11 @@ pub fn parse_bgp_message_with_warnings(
         }
     };
     if let BgpMessage::Update(update) = &mut message {
-        update
-            .attributes
-            .validation_warnings
-            .extend(warnings.iter().cloned());
+        // Header findings come first so attributes.validation_warnings() keeps
+        // record traversal order (header, then attributes).
+        let mut all = warnings.clone();
+        all.append(&mut update.attributes.validation_warnings);
+        update.attributes.validation_warnings = all;
     }
     Ok(BgpValidationResult::with_warnings(message, warnings))
 }
@@ -196,7 +197,7 @@ pub(crate) fn read_bgp_message_header(
     Ok((msg_type, msg_data))
 }
 
-fn read_bgp_message_header_with_warnings(
+pub(crate) fn read_bgp_message_header_with_warnings(
     data: &mut Bytes,
 ) -> Result<(BgpMessageType, Bytes, Vec<BgpValidationWarning>), ParserError> {
     data.has_n_remaining(19)?;
@@ -715,6 +716,11 @@ pub fn parse_bgp_update_message(
         announced_bytes_present,
     } = split_bgp_update_sections(input, add_path)?;
     let mut attributes = parse_attributes(attribute_bytes, asn_len, add_path, None, None, None)?;
+    if announced_bytes_present && !attributes.has_attr(AttrType::MP_REACHABLE_NLRI) {
+        // Classic IPv4 unicast NLRI fixes the route family as (1, 1), which
+        // the attribute walker could not know while decoding the attributes.
+        crate::parser::bgp::attributes::validate_prefix_sid_classic_nlri(&mut attributes);
+    }
 
     // validate mandatory attributes.
     // Use `announced_bytes_present` (wire-level) rather than
@@ -997,11 +1003,21 @@ impl BgpUpdateMessage {
         ) {
             return action;
         }
-        let has_other_attributes = self
-            .attributes
-            .inner
-            .iter()
-            .any(|attribute| !matches!(attribute.value, AttributeValue::MpUnreachNlri(_)));
+        let has_other_attributes =
+            self.attributes
+                .inner
+                .iter()
+                .any(|attribute| match &attribute.value {
+                    AttributeValue::MpUnreachNlri(_) => false,
+                    // A malformed MP_UNREACH_NLRI stays raw; it is still the only path
+                    // attribute, not evidence of a lost reachable NLRI section.
+                    AttributeValue::Raw(raw)
+                        if raw.code == u8::from(AttrType::MP_UNREACHABLE_NLRI) =>
+                    {
+                        false
+                    }
+                    _ => true,
+                });
         let has_reachable_nlri = !self.announced_prefixes.is_empty()
             || self.attributes.has_attr(AttrType::MP_REACHABLE_NLRI);
         if has_other_attributes && !has_reachable_nlri {

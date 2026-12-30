@@ -108,17 +108,22 @@ impl BmpMessage {
                     });
                 }
             }
-            BmpMessageBody::RouteMonitoring(message) => {
-                // RFC 9069 §4.2: locally sourced routes (empty AS_PATH) MUST
-                // be conveyed using the Loc-RIB Instance Peer Type.
+            BmpMessageBody::RouteMonitoring(_) => {
+                // RFC 9069 §4.2: locally sourced routes MUST be conveyed using
+                // the Loc-RIB Instance Peer Type. RFC 7854 §4.2 marks a locally
+                // sourced route with the L flag (the same bit the model exposes
+                // as IS_POST_POLICY); an empty AS_PATH alone is also normal for
+                // iBGP routes and is not evidence of a locally sourced route.
                 if peer_type != Some(BmpPeerType::LocalRib) {
-                    if let BgpMessage::Update(update) = &message.bgp_message {
-                        if update
-                            .attributes
-                            .as_path()
-                            .is_some_and(|path| path.segments.is_empty())
+                    if let Some(header) = &self.per_peer_header {
+                        if let crate::parser::bmp::messages::PerPeerFlags::PeerFlags(flags) =
+                            header.peer_flags
                         {
-                            warnings.push(W::BmpLocallySourcedRouteNotLocalRib);
+                            if flags
+                                .contains(crate::parser::bmp::messages::PeerFlags::IS_POST_POLICY)
+                            {
+                                warnings.push(W::BmpLocallySourcedRouteNotLocalRib);
+                            }
                         }
                     }
                 }

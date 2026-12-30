@@ -19,7 +19,22 @@ impl MrtMessage {
             MrtMessage::TableDumpV2Message(m) => match m {
                 TableDumpV2Message::PeerIndexTable(p) => p.encode()?,
                 TableDumpV2Message::RibAfi(r) => r.encode()?,
-                TableDumpV2Message::RibGeneric(rib) => rib.encode()?,
+                TableDumpV2Message::RibGeneric(rib) => {
+                    let expected = if rib.path_id.is_some() {
+                        crate::models::TableDumpV2Type::RibGenericAddPath as u16
+                    } else {
+                        crate::models::TableDumpV2Type::RibGeneric as u16
+                    };
+                    if sub_type != expected {
+                        return Err(EncodingError::unencodable(
+                            "TABLE_DUMP_V2 subtype",
+                            format!(
+                                "subtype {sub_type} does not match the RIB_GENERIC record type {expected}"
+                            ),
+                        ));
+                    }
+                    rib.encode()?
+                }
                 TableDumpV2Message::GeoPeerTable(g) => g.encode()?,
             },
             MrtMessage::Bgp4Mp(m) => {

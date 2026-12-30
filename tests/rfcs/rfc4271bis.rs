@@ -104,14 +104,23 @@ fn rfc4271bis_5_1_5_message_length_above_4096_is_flagged() {
         .iter()
         .any(|w| matches!(w, BgpValidationWarning::MessageHeaderLengthMismatch { .. })));
 
-    // Control: a 4096-octet message is within the base limit.
-    let wire = update_message_wire(&[], &[], &[]);
+    // Control: a 4096-octet message is within the base limit. Build a real
+    // 4096-octet UPDATE: header (19) + withdrawn length (2) + attribute length
+    // (2) + one 4-octet-header unknown attribute carrying 4069 octets.
+    let mut attrs = vec![0xd0, 250]; // optional transitive, extended length
+    attrs.extend_from_slice(&4069u16.to_be_bytes());
+    attrs.extend(std::iter::repeat_n(0u8, 4069));
+    let body = update_body(&[], &attrs, &[]);
+    assert_eq!(body.len() + 19, 4096);
+    let wire = message_wire([0xFF; 16], 4096, BgpMessageType::UPDATE as u8, &body);
     let mut bytes = Bytes::from(wire);
     let result = parse_bgp_message_with_warnings(&mut bytes, false, &AsnLength::Bits32).unwrap();
-    assert!(!result
-        .warnings
-        .iter()
-        .any(|w| matches!(w, BgpValidationWarning::MessageHeaderLengthTooLarge { .. })));
+    assert!(matches!(result.value, BgpMessage::Update(_)));
+    assert!(
+        result.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        result.warnings
+    );
 }
 
 #[test]
@@ -136,23 +145,6 @@ fn rfc4271bis_5_1_6_length_mismatch_is_flagged() {
     let result = parse_bgp_message_with_warnings(&mut bytes, false, &AsnLength::Bits32).unwrap();
     assert!(result.warnings.is_empty());
 }
-
-#[test]
-fn rfc4271bis_8_2_71_bad_marker_reports_connection_not_synchronized() {
-    let wire = message_wire([0x00; 16], 19, BgpMessageType::KEEPALIVE as u8, &[]);
-    let mut bytes = Bytes::from(wire);
-    let result = parse_bgp_message_with_warnings(&mut bytes, false, &AsnLength::Bits32).unwrap();
-    assert_eq!(result.value, BgpMessage::KeepAlive);
-    assert_eq!(
-        result.warnings,
-        vec![BgpValidationWarning::MessageHeaderConnectionNotSynchronized]
-    );
-    assert_eq!(result.warnings[0].action(), ValidationAction::SessionReset);
-}
-
-// ---------------------------------------------------------------------------
-// RFC 4271bis §5.2.2 capabilities
-// ---------------------------------------------------------------------------
 
 #[test]
 fn rfc4271bis_5_2_2_1_16_duplicate_capability_is_flagged() {
@@ -386,11 +378,29 @@ fn rfc4271bis_13_2_2_1_168_confed_segment_in_as4_path_is_flagged() {
     let update = update_with_as4_path(&[0x04, 0x01, 0x00, 0x00, 0xfb, 0xf1]);
     let warnings = update.attributes.validation_warnings();
     assert!(
-        warnings.contains(&BgpValidationWarning::AsPathContainsConfedSet {
+        !warnings.contains(&BgpValidationWarning::AsPathContainsConfedSet {
             attr_type: AttrType::AS4_PATH
         })
     );
-    assert!(warnings.contains(&BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 1 }));
+    let warning = warnings
+        .iter()
+        .find(|w| {
+            matches!(
+                w,
+                BgpValidationWarning::As4PathConfedSegmentsDiscarded { .. }
+            )
+        })
+        .expect("As4PathConfedSegmentsDiscarded");
+    assert_eq!(
+        warning,
+        &BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 1 }
+    );
+    assert_eq!(warning.action(), ValidationAction::None);
+    assert_eq!(
+        update.attributes.as4_path().unwrap().segments.len(),
+        1,
+        "AS4_PATH is kept lossless; confederation removal happens at merge time"
+    );
 }
 
 #[test]
@@ -406,8 +416,13 @@ fn rfc4271bis_13_2_2_1_169_confed_segments_are_removed_from_as4_path() {
         .validation_warnings()
         .contains(&BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 1 }));
     assert_eq!(
-        update.attributes.as4_path(),
-        Some(&AsPath::from_segments(vec![AsPathSegment::sequence([
+        update.attributes.as4_path().unwrap().segments.len(),
+        2,
+        "AS4_PATH attribute bytes preserved"
+    );
+    assert_eq!(
+        update.attributes.effective_as_path(),
+        Some(AsPath::from_segments(vec![AsPathSegment::sequence([
             126976
         ])]))
     );
@@ -485,4 +500,86 @@ fn rfc4271bis_13_3_3_1_179_invalid_next_hop_host_address() {
     attrs.extend_from_slice(&next_hop_attr([192, 0, 2, 254]));
     let update = update_with_attrs(&attrs, &[24, 203, 0, 113]);
     assert!(update.attributes.validation_warnings().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Review regressions: OPEN capability values outside the modeled enums, and
+// header findings through the diagnostic iterator.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rfc4271bis_8_3_unknown_safi_capability_is_not_malformed() {
+    // Multiprotocol Extensions capability for <1/132> (RTC): a valid, widely
+    // deployed family the Safi enum does not model. It stays Raw and is NOT
+    // reported as a malformed capability (no SessionReset).
+    let cap = [1u8, 4, 0, 1, 0, 132];
+    let params = capabilities_param(&[&cap]);
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert!(
+        !open
+            .validation_warnings()
+            .iter()
+            .any(|w| matches!(w, BgpValidationWarning::MalformedCapabilityValue { .. })),
+        "unexpected warnings: {:?}",
+        open.validation_warnings()
+    );
+
+    // Extended Next Hop with a non-zero high octet of the 2-octet NLRI SAFI
+    // (0x0101) is structurally malformed, not an unknown SAFI.
+    let bad_ext = [5u8, 6, 0, 1, 0x01, 0x01, 0, 2];
+    let params = capabilities_param(&[&bad_ext]);
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert_eq!(
+        open.validation_warnings(),
+        vec![BgpValidationWarning::MalformedCapabilityValue { capability_code: 5 }]
+    );
+
+    // BGP Role capability (code 9) with a non-1 length is malformed.
+    let bad_role = [9u8, 0];
+    let params = capabilities_param(&[&bad_role]);
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert_eq!(
+        open.validation_warnings(),
+        vec![BgpValidationWarning::MalformedCapabilityValue { capability_code: 9 }]
+    );
+}
+
+#[test]
+fn rfc4271bis_5_1_3_header_warnings_reach_the_diagnostic_iterator() {
+    use bgpkit_parser::{BgpkitParser, DiagnosticEvent};
+    use std::io::Cursor;
+
+    // KEEPALIVE with a non-0xFF Marker: parse_bgp_message drops the header
+    // finding, but the diagnostic iterator must report it on the record.
+    let keepalive = message_wire([0x00; 16], 19, BgpMessageType::KEEPALIVE as u8, &[]);
+    let wire = bgp4mp_message_wire(&keepalive);
+    let mut iter = BgpkitParser::from_reader(Cursor::new(wire)).into_diagnostic_iter();
+    match iter.next().unwrap() {
+        DiagnosticEvent::Record { warnings, .. } => assert!(
+            warnings.contains(&BgpValidationWarning::MessageHeaderConnectionNotSynchronized),
+            "unexpected warnings: {warnings:?}"
+        ),
+        other => panic!("expected record, got {other:?}"),
+    }
+
+    // UPDATE: the header finding comes first in record traversal order.
+    let body = update_body(&[], &[], &[24, 203, 0, 113]);
+    let update = message_wire(
+        [0x00; 16],
+        (19 + body.len()) as u16,
+        BgpMessageType::UPDATE as u8,
+        &body,
+    );
+    let wire = bgp4mp_message_wire(&update);
+    let mut iter = BgpkitParser::from_reader(Cursor::new(wire)).into_diagnostic_iter();
+    match iter.next().unwrap() {
+        DiagnosticEvent::Record { warnings, .. } => {
+            assert_eq!(
+                warnings.first(),
+                Some(&BgpValidationWarning::MessageHeaderConnectionNotSynchronized),
+                "header warning must precede body warnings: {warnings:?}"
+            );
+        }
+        other => panic!("expected record, got {other:?}"),
+    }
 }

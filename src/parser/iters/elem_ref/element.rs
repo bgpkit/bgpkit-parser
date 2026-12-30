@@ -10,6 +10,18 @@ use super::*;
 /// community accessors do not allocate; `next_hop()` allocates for a dump entry whose next hop comes
 /// from `MP_REACH_NLRI`, and materialising an element (`to_bgp_elem`) allocates, since the result
 /// owns its AS path and communities.
+/// Whether an AGGREGATOR value carries AS_TRANS (23456): `Some(true)` for
+/// AS_TRANS, `Some(false)` for another 4-octet AS, `None` when the value is not
+/// a recognized 6- or 8-octet AGGREGATOR.
+fn aggregator_wire_is_as_trans(value: &[u8]) -> Option<bool> {
+    let asn = match value.len() {
+        6 => u32::from(u16::from_be_bytes([value[0], value[1]])),
+        8 => u32::from_be_bytes([value[0], value[1], value[2], value[3]]),
+        _ => return None,
+    };
+    Some(asn == 23456)
+}
+
 #[derive(Clone)]
 pub struct ElemRef<'a> {
     attr_bytes: &'a [u8],
@@ -233,6 +245,7 @@ impl<'a> ElemRef<'a> {
         let mut pos = 0usize;
         let mut as_path_span: Option<(u16, u16)> = None;
         let mut as4_path_span: Option<(u16, u16)> = None;
+        let mut aggregator_non_trans = false;
 
         loop {
             match step_attr(bytes, pos) {
@@ -265,6 +278,13 @@ impl<'a> ElemRef<'a> {
                         && validate_as_path_wire(&bytes[val_start..val_end])
                     {
                         as4_path_span = Some((val_start as u16, (val_end - val_start) as u16));
+                    } else if code == u8::from(AttrType::AGGREGATOR) && !aggregator_non_trans {
+                        // RFC 6793 §4.2.3: a non-AS_TRANS AGGREGATOR makes the
+                        // receiver ignore AS4_PATH.
+                        if let Some(false) = aggregator_wire_is_as_trans(&bytes[val_start..val_end])
+                        {
+                            aggregator_non_trans = true;
+                        }
                     }
                     pos = val_end;
                 }
@@ -284,8 +304,9 @@ impl<'a> ElemRef<'a> {
             (Some((s1, l1)), Some((s2, l2))) => {
                 let p1 = &bytes[s1 as usize..s1 as usize + l1 as usize];
                 let p2 = &bytes[s2 as usize..s2 as usize + l2 as usize];
-                // Per RFC 6793 §4.2.3, when AS_PATH is shorter than AS4_PATH, AS4_PATH is ignored.
-                if wire_route_len(p1) < wire_route_len(p2) {
+                // Per RFC 6793 §4.2.3, when AS_PATH is shorter than AS4_PATH, or a
+                // non-AS_TRANS AGGREGATOR is present, AS4_PATH is ignored.
+                if wire_route_len(p1) < wire_route_len(p2) || aggregator_non_trans {
                     let packed = (s1 as u64) | ((l1 as u64) << 16);
                     self.as_path_slot.set(packed);
                     AsPathSource::Single(p1)
@@ -477,6 +498,7 @@ impl<'a> ElemRef<'a> {
         let mut seen_mp_reach = false;
         let mut as_path_wire: Option<&[u8]> = None;
         let mut as4_path_wire: Option<&[u8]> = None;
+        let mut aggregator_non_trans = false;
         let mut communities: Vec<MetaCommunity> = Vec::new();
         let mut unknown: Vec<AttrRaw> = Vec::new();
         let mut deprecated: Vec<AttrRaw> = Vec::new();
@@ -605,6 +627,9 @@ impl<'a> ElemRef<'a> {
                         // entries and BGP4MP AS4 updates. In both, AGGREGATOR carries a 4-octet
                         // ASN, so decoding it at 2 octets would warn on every ordinary attribute.
                         AttrType::AGGREGATOR => {
+                            if aggregator_wire_is_as_trans(val) == Some(false) {
+                                aggregator_non_trans = true;
+                            }
                             match crate::parser::bgp::attributes::parse_aggregator_slice(
                                 bytes::Bytes::copy_from_slice(val),
                                 &AsnLength::Bits32,
@@ -795,7 +820,7 @@ impl<'a> ElemRef<'a> {
             (Some(path), None) => AsPathSource::Single(path),
             (None, Some(path)) => AsPathSource::Single(path),
             (Some(path), Some(as4_path)) => {
-                if wire_route_len(path) < wire_route_len(as4_path) {
+                if wire_route_len(path) < wire_route_len(as4_path) || aggregator_non_trans {
                     AsPathSource::Single(path)
                 } else {
                     AsPathSource::Merged {

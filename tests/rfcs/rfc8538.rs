@@ -1,6 +1,7 @@
 //! Wire-level tests for RFC 8538 BGP NOTIFICATION Support for Graceful Restart.
 
 use super::common::*;
+use bgpkit_parser::error::BgpValidationWarning;
 use bgpkit_parser::models::capabilities::GracefulRestartCapability;
 use bgpkit_parser::models::*;
 use bgpkit_parser::parser::bgp::messages::parse_bgp_message;
@@ -99,4 +100,26 @@ fn rfc8538_5_2_15_encapsulated_shutdown_communication_is_surfaced() {
 
     // Control: valid UTF-8 outer shutdown text is not interpreted on Hard Reset.
     assert!(message.shutdown_communication().is_none());
+}
+
+#[test]
+fn rfc8538_5_2_nested_shutdown_communication_is_validated() {
+    // Cease / Hard Reset (6/9) encapsulating a Cease / Administrative Shutdown
+    // (6/2) whose Shutdown Communication length octet is wrong (10 vs 1 byte).
+    let outer = notification(6, 9, &[6, 2, 10, b'a']);
+    let warnings = outer.validation_warnings();
+    assert!(
+        warnings.iter().any(|w| matches!(
+            w,
+            BgpValidationWarning::ShutdownCommunicationMalformedLength {
+                declared: 10,
+                actual: 1
+            }
+        )),
+        "unexpected warnings: {warnings:?}"
+    );
+
+    // Control: a well-formed nested Shutdown Communication is clean.
+    let outer = notification(6, 9, &[6, 2, 1, b'a']);
+    assert!(outer.validation_warnings().is_empty());
 }

@@ -67,20 +67,36 @@ impl StatsReport {
                         });
                     } else {
                         seen_afi_safi.push((stat_type, afi, safi));
-                    }
-                    if let Some(value) = value {
-                        match per_afi_sums.iter_mut().find(|(ty, _)| *ty == stat_type) {
-                            Some((_, sum)) => *sum = sum.saturating_add(value),
-                            None => per_afi_sums.push((stat_type, value)),
+                        if let Some(value) = value {
+                            match per_afi_sums.iter_mut().find(|(ty, _)| *ty == stat_type) {
+                                Some((_, sum)) => *sum = sum.saturating_add(value),
+                                None => per_afi_sums.push((stat_type, value)),
+                            }
                         }
                     }
                 }
             } else if stat_type.is_global() {
-                if counter.stat_len != 8 {
+                // RFC 7854 counter types 0-7 and 11-13 carry a 4-octet value;
+                // the gauge statistics and RFC 9972 globals carry 8 octets.
+                let expected_len = match stat_type {
+                    StatType::PrefixesRejectedByInboundPolicy
+                    | StatType::DuplicatePrefixAdvertisements
+                    | StatType::DuplicateWithdrawnPrefixes
+                    | StatType::UpdatesInvalidatedDueToClusterListLoop
+                    | StatType::UpdatesInvalidatedDueToASPathLoop
+                    | StatType::UpdatesInvalidatedDueToOriginatorId
+                    | StatType::UpdatesInvalidatedDueToASConfedLoop
+                    | StatType::RoutesInAdjRibsIn
+                    | StatType::UpdatesSubjectedToTreatAsWithdraw
+                    | StatType::PrefixesSubjectedToTreatAsWithdraw
+                    | StatType::DuplicateUpdateMessagesReceived => 4u16,
+                    _ => 8u16,
+                };
+                if counter.stat_len != expected_len {
                     warnings.push(W::BmpStatsInvalidLength {
                         stat_type: code,
                         stat_len: counter.stat_len,
-                        expected: 8,
+                        expected: expected_len,
                     });
                 }
                 if seen_global.contains(&stat_type) {
@@ -134,7 +150,12 @@ impl StatType {
     pub const fn is_per_afi_safi(&self) -> bool {
         matches!(
             self,
-            StatType::RoutesInPerAfiSafiPrePolicyAdjRibIn
+            // RFC 7854 / RFC 8671 per-AFI/SAFI types.
+            StatType::RoutesInPerAfiSafiAdjRibIn
+                | StatType::RoutesInPerAfiSafiLocRib
+                | StatType::RoutesInPerAfiSafiPrePolicyAdjRibOut
+                | StatType::RoutesInPerAfiSafiPostPolicyAdjRibOut
+                | StatType::RoutesInPerAfiSafiPrePolicyAdjRibIn
                 | StatType::RoutesInPerAfiSafiPostPolicyAdjRibIn
                 | StatType::RoutesInPerAfiSafiPrePolicyAdjRibInRejectedByPolicy
                 | StatType::RoutesInPerAfiSafiPostPolicyAdjRibInAcceptedByPolicy
@@ -160,7 +181,22 @@ impl StatType {
     pub const fn is_global(&self) -> bool {
         matches!(
             self,
-            StatType::RoutesInPrePolicyAdjRibIn
+            // RFC 7854 / RFC 8671 global types.
+            StatType::PrefixesRejectedByInboundPolicy
+                | StatType::DuplicatePrefixAdvertisements
+                | StatType::DuplicateWithdrawnPrefixes
+                | StatType::UpdatesInvalidatedDueToClusterListLoop
+                | StatType::UpdatesInvalidatedDueToASPathLoop
+                | StatType::UpdatesInvalidatedDueToOriginatorId
+                | StatType::UpdatesInvalidatedDueToASConfedLoop
+                | StatType::RoutesInAdjRibsIn
+                | StatType::RoutesInLocRib
+                | StatType::UpdatesSubjectedToTreatAsWithdraw
+                | StatType::PrefixesSubjectedToTreatAsWithdraw
+                | StatType::DuplicateUpdateMessagesReceived
+                | StatType::RoutesInPrePolicyAdjRibOut
+                | StatType::RoutesInPostPolicyAdjRibOut
+                | StatType::RoutesInPrePolicyAdjRibIn
                 | StatType::RoutesInPostPolicyAdjRibIn
                 | StatType::RoutesInPostPolicyAdjRibInLeftBeforeThreshold
                 | StatType::RoutesInPostPolicyAdjRibInOrLocRibLeftBeforeLicenseThreshold
@@ -174,7 +210,10 @@ impl StatType {
     pub const fn is_loc_rib_capable(&self) -> bool {
         matches!(
             self,
-            StatType::RoutesInPerAfiSafiPostPolicyAdjRibInOrLocRibSuppressed
+            // RFC 9069 §5.6 Loc-RIB statistics.
+            StatType::RoutesInLocRib
+                | StatType::RoutesInPerAfiSafiLocRib
+                | StatType::RoutesInPerAfiSafiPostPolicyAdjRibInOrLocRibSuppressed
                 | StatType::RoutesInPerAfiSafiPostPolicyAdjRibInOrLocRibStaleByGracefulRestart
                 | StatType::RoutesInPerAfiSafiPostPolicyAdjRibInOrLocRibStaleByLongLivedGracefulRestart
                 | StatType::RoutesInPostPolicyAdjRibInOrLocRibLeftBeforeLicenseThreshold

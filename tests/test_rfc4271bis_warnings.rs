@@ -254,16 +254,21 @@ fn wire_as_path_contains_as_set_and_confed_set() {
             BgpValidationWarning::AsPathContainsAsSet {
                 attr_type: AttrType::AS4_PATH
             },
-            BgpValidationWarning::AsPathContainsConfedSet {
-                attr_type: AttrType::AS4_PATH
-            },
             BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 1 },
         ]
     );
-    // RFC 6793 §6: the AS_CONFED_SET segment is removed from the stored path.
+    // RFC 6793 §6: the AS_CONFED_SET segment is removed at merge time, while
+    // the stored AS4_PATH attribute stays lossless.
     let as4_path = update_as4.attributes.as4_path().expect("AS4_PATH decoded");
-    assert_eq!(as4_path.segments.len(), 1);
+    assert_eq!(as4_path.segments.len(), 2);
     assert!(matches!(as4_path.segments[0], AsPathSegment::AsSet(_)));
+    assert!(matches!(as4_path.segments[1], AsPathSegment::ConfedSet(_)));
+    assert_eq!(
+        update_as4.attributes.effective_as_path(),
+        Some(AsPath::from_segments(vec![AsPathSegment::AsSet(
+            smallvec::smallvec![Asn::new_32bit(64496)]
+        )]))
+    );
 }
 
 #[test]
@@ -1503,7 +1508,7 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         (
             BgpValidationWarning::BierDuplicateSubDomain { sub_domain: 0 },
             "bier_duplicate_sub_domain",
-            ValidationAction::None,
+            ValidationAction::AttributeDiscard,
         ),
         (
             BgpValidationWarning::BierEncapSubTlvIgnored {
@@ -1630,7 +1635,7 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         (
             BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 1 },
             "as4_path_confed_segments_discarded",
-            ValidationAction::AttributeDiscard,
+            ValidationAction::None,
         ),
         (
             BgpValidationWarning::NextHopWithMpReach,
@@ -1748,6 +1753,11 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             ValidationAction::None,
         ),
         (
+            BgpValidationWarning::FlowSpecRedirectToIpv6Ignored,
+            "flowspec_redirect_to_ipv6_ignored",
+            ValidationAction::None,
+        ),
+        (
             BgpValidationWarning::ClassfulTransportPrefixSidTransposition,
             "classful_transport_prefix_sid_transposition",
             ValidationAction::None,
@@ -1829,6 +1839,13 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             ValidationAction::None,
         ),
         (
+            BgpValidationWarning::RouteRefreshOrfMalformed {
+                reason: "bad".to_string(),
+            },
+            "route_refresh_orf_malformed",
+            ValidationAction::None,
+        ),
+        (
             BgpValidationWarning::GeoPeerTableMixedNanCoordinates {
                 peer_index: Some(0),
             },
@@ -1845,12 +1862,12 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         seen_codes.insert(warning.code());
     }
     // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012/8669/9252/9793/7311/10093/8205/9832/9494/9003/9972/9069/8050).
-    assert_eq!(seen_codes.len(), 107);
+    assert_eq!(seen_codes.len(), 109);
 
     // Every rule carries unique code and at least one RFC reference; the
     // warning's own code()/action() must agree with its static metadata.
     let rules = validation_rules();
-    assert_eq!(rules.len(), 107);
+    assert_eq!(rules.len(), 109);
     let mut rule_codes = HashSet::new();
     for rule in rules {
         assert!(

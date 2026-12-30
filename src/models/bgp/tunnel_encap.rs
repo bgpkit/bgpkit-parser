@@ -392,13 +392,16 @@ impl PrefixSid {
     /// Decode a Prefix-SID sub-TLV value: a sequence of RFC 8669 TLVs.
     ///
     /// Returns `None` when the value is empty or a TLV does not fit its
-    /// declared length. Unknown TLV types are ignored.
+    /// declared length. Unknown TLV types are ignored. Duplicate TLVs of the
+    /// same type after the first are ignored (RFC 8669 §6).
     pub fn decode(value: &[u8]) -> Option<Self> {
         if value.is_empty() {
             return None;
         }
         let mut rest = value;
         let mut out = PrefixSid::default();
+        let mut have_label_index = false;
+        let mut have_srgb = false;
         while !rest.is_empty() {
             if rest.len() < 3 {
                 return None;
@@ -410,28 +413,18 @@ impl PrefixSid {
             }
             let body = &rest[3..3 + length];
             match tlv_type {
-                // Label-Index TLV: Reserved(1) + Flags(2) + Label Index(4).
                 1 => {
-                    if body.len() != 7 {
-                        return None;
-                    }
-                    if out.label_index.is_none() {
-                        out.label_index =
-                            Some(u32::from_be_bytes([body[3], body[4], body[5], body[6]]));
+                    let tlv = crate::models::bgp::prefix_sid::LabelIndexTlv::decode(body)?;
+                    if !have_label_index {
+                        out.label_index = Some(tlv.label_index);
+                        have_label_index = true;
                     }
                 }
-                // Originator SRGB TLV: Flags(2) + n * (6-octet SRGB).
                 3 => {
-                    if body.len() < 2 || !(body.len() - 2).is_multiple_of(6) {
-                        return None;
-                    }
-                    for chunk in body[2..].as_chunks::<6>().0 {
-                        let first_label = u32::from_be_bytes([0, chunk[0], chunk[1], chunk[2]]);
-                        let label_count = u32::from_be_bytes([0, chunk[3], chunk[4], chunk[5]]);
-                        out.srgb.push(SrgbRange {
-                            first_label,
-                            label_count,
-                        });
+                    let tlv = crate::models::bgp::prefix_sid::OriginatorSrgbTlv::decode(body)?;
+                    if !have_srgb {
+                        out.srgb = tlv.ranges;
+                        have_srgb = true;
                     }
                 }
                 _ => {}

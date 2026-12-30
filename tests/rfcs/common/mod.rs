@@ -189,9 +189,20 @@ pub fn parse_update_attrs(attrs: &[u8]) -> BgpUpdateMessage {
 /// 3 Loc-RIB); the peer flags octet is zero (IPv4, 4-octet ASN). Loc-RIB
 /// messages carry the zero-filled Peer Address RFC 9069 requires.
 pub fn bmp_v3_message(msg_type: u8, peer_type: u8, body: &[u8]) -> Bytes {
+    bmp_v3_message_with_flags(msg_type, peer_type, 0, body)
+}
+
+/// Like [`bmp_v3_message`] with an explicit one-octet Peer Flags field
+/// (RFC 7854 §4.2: 0x40 is the L flag / post-policy and locally sourced bit).
+pub fn bmp_v3_message_with_flags(
+    msg_type: u8,
+    peer_type: u8,
+    peer_flags: u8,
+    body: &[u8],
+) -> Bytes {
     let mut content = Vec::new();
     content.push(peer_type);
-    content.push(0); // Peer Flags (or Loc-RIB Instance Peer Flags)
+    content.push(peer_flags); // Peer Flags (or Loc-RIB Instance Peer Flags)
     content.extend_from_slice(&0u64.to_be_bytes()); // Peer Distinguisher
     let mut peer_addr = [0u8; 16];
     if peer_type != 3 {

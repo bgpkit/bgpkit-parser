@@ -134,11 +134,23 @@ fn rfc4271_6_2_40_malformed_recognized_capability_is_flagged() {
 
 #[test]
 fn rfc4271_6_3_41_finding_maps_to_update_error_notification() {
-    let flags_error = BgpValidationWarning::AttributeFlagsError {
-        attr_type: AttrType::ORIGIN,
-        expected_flags: 0x40,
-        actual_flags: 0x80,
-    };
+    // Wrong ORIGIN flags (optional instead of transitive) on the wire ->
+    // AttributeFlagsError -> UPDATE Message Error subcode 4.
+    let mut attrs = vec![0x80, 0x01, 0x01, 0x00];
+    attrs.extend_from_slice(&[0x40, 0x02, 0x00]); // empty AS_PATH
+    attrs.extend_from_slice(&[0x40, 0x03, 0x04, 192, 0, 2, 254]);
+    let update = parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[24, 203, 0, 113])),
+        false,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    let flags_error = update
+        .attributes
+        .validation_warnings()
+        .iter()
+        .find(|w| matches!(w, BgpValidationWarning::AttributeFlagsError { attr_type, .. } if *attr_type == AttrType::ORIGIN))
+        .expect("AttributeFlagsError from parsing");
     assert_eq!(
         flags_error.update_error(),
         Some(UpdateError::ATTRIBUTE_FLAGS_ERROR)
@@ -149,9 +161,22 @@ fn rfc4271_6_3_41_finding_maps_to_update_error_notification() {
     assert_eq!(notification.error.get_codes(), (3, 4));
     assert_eq!(notification.encode(), Bytes::from_static(&[3, 4]));
 
-    let malformed = BgpValidationWarning::MalformedAsPath {
-        reason: "bad".to_string(),
-    };
+    // Zero-count AS_PATH segment on the wire -> MalformedAsPath -> subcode 11.
+    let mut attrs = vec![0x40, 0x01, 0x01, 0x00];
+    attrs.extend_from_slice(&[0x40, 0x02, 0x02, 0x02, 0x00]); // AS_SEQUENCE count 0
+    attrs.extend_from_slice(&[0x40, 0x03, 0x04, 192, 0, 2, 254]);
+    let update = parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[24, 203, 0, 113])),
+        false,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    let malformed = update
+        .attributes
+        .validation_warnings()
+        .iter()
+        .find(|w| matches!(w, BgpValidationWarning::MalformedAsPath { .. }))
+        .expect("MalformedAsPath from parsing");
     assert_eq!(
         malformed.update_error(),
         Some(UpdateError::MALFORMED_AS_PATH)
@@ -161,14 +186,25 @@ fn rfc4271_6_3_41_finding_maps_to_update_error_notification() {
         (3, 11)
     );
 
-    // A sender-side finding outside RFC 4271 §6.3 has no UPDATE error subcode.
-    assert_eq!(
-        BgpValidationWarning::NextHopWithMpReach.update_error(),
-        None
-    );
-    assert!(BgpValidationWarning::NextHopWithMpReach
-        .update_notification()
-        .is_none());
+    // NEXT_HOP next to MP_REACH_NLRI on the wire: a sender-side finding
+    // outside RFC 4271 §6.3 has no UPDATE error subcode.
+    let mut attrs = mp_reach_attr(1, 1, &[192, 0, 2, 254], &[24, 203, 0, 113]);
+    attrs.extend_from_slice(&origin_as_path_attrs());
+    attrs.extend_from_slice(&[0x40, 0x03, 0x04, 192, 0, 2, 254]);
+    let update = parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[24, 203, 0, 113])),
+        false,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    let next_hop = update
+        .attributes
+        .validation_warnings()
+        .iter()
+        .find(|w| matches!(w, BgpValidationWarning::NextHopWithMpReach))
+        .expect("NextHopWithMpReach from parsing");
+    assert_eq!(next_hop.update_error(), None);
+    assert!(next_hop.update_notification().is_none());
 }
 
 #[test]

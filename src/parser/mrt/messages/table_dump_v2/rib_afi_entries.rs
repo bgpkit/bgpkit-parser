@@ -142,18 +142,27 @@ pub fn parse_rib_generic_entries(
     let safi = Safi::try_from(safi_number).map_err(|_| {
         ParserError::ParseError(format!("Unknown SAFI {safi_number} in RIB_GENERIC"))
     })?;
+    if !matches!(afi, Afi::Ipv4 | Afi::Ipv6) || !matches!(safi, Safi::Unicast | Safi::Multicast) {
+        // Only the plain IP prefix families share the modeled NetworkPrefix
+        // NLRI; Flow-Spec, labeled, VPN and CT NLRIs would be misread as bare
+        // prefixes and desynchronize the entry list.
+        return Err(ParserError::Unsupported(format!(
+            "RIB_GENERIC family {afi:?}/{safi:?} is not supported by the IP prefix decoder"
+        )));
+    }
     let is_add_path = matches!(rib_type, TableDumpV2Type::RibGenericAddPath);
     let nlri = data.read_nlri_prefix(&afi, is_add_path)?;
     let path_id = nlri.path_id;
     let entry_count = data.read_u16()?;
 
     // RIB entries follow the common RIB entry layout with no path identifier
-    // (RFC 8050 §4.2).
+    // (RFC 8050 §4.2); their raw attributes are additional-path enabled when
+    // the record uses the ADDPATH subtype.
     validate_rib_afi_entry_frames(data.as_ref(), false, entry_count)?;
     let max_possible = data.remaining() / rib_entry_min_len(false);
     let mut rib_entries = Vec::with_capacity((entry_count as usize).min(max_possible));
     for _ in 0..entry_count {
-        let entry = parse_rib_entry(data, false, &afi, &safi, nlri)?;
+        let entry = parse_rib_entry_with(data, false, is_add_path, &afi, &safi, nlri)?;
         rib_entries.push(entry);
     }
 
@@ -219,6 +228,21 @@ pub fn parse_rib_entry(
     safi: &Safi,
     prefix: NetworkPrefix,
 ) -> Result<RibEntry, ParserError> {
+    parse_rib_entry_with(input, is_add_path, is_add_path, afi, safi, prefix)
+}
+
+/// Parse one RIB entry; `entry_add_path` controls the 4-octet Path Identifier
+/// field in the common entry header while `attr_add_path` controls whether the
+/// entry's raw attributes are decoded as additional-path enabled (they differ
+/// for RIB_GENERIC_ADDPATH, RFC 8050 §4.2).
+pub(crate) fn parse_rib_entry_with(
+    input: &mut Bytes,
+    entry_add_path: bool,
+    attr_add_path: bool,
+    afi: &Afi,
+    safi: &Safi,
+    prefix: NetworkPrefix,
+) -> Result<RibEntry, ParserError> {
     if input.remaining() < 8 {
         // total length - current position less than 16 --
         // meaning less than 16 bytes available to read
@@ -228,7 +252,7 @@ pub fn parse_rib_entry(
     let peer_index = input.read_u16()?;
     let originated_time = input.read_u32()?;
 
-    let path_id = match is_add_path {
+    let path_id = match entry_add_path {
         true => Some(input.read_u32()?),
         false => None,
     };
@@ -240,14 +264,16 @@ pub fn parse_rib_entry(
     let mut attributes = parse_attributes(
         attr_data_slice,
         &AsnLength::Bits32,
-        is_add_path,
+        attr_add_path,
         Some(*afi),
         Some(*safi),
         Some(&[prefix]),
     )?;
 
-    // validate mandatory attributes (RIB entry is always an announcement)
-    attributes.check_mandatory_attributes(true, *afi == Afi::Ipv4);
+    // validate mandatory attributes (RIB entry is always an announcement);
+    // NEXT_HOP is required only for the classic IPv4 prefix families.
+    let has_standard_nlri = *afi == Afi::Ipv4 && matches!(safi, Safi::Unicast | Safi::Multicast);
+    attributes.check_mandatory_attributes(true, has_standard_nlri);
 
     Ok(RibEntry {
         peer_index,

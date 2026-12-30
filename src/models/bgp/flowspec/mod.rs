@@ -180,6 +180,8 @@ pub enum FlowSpecError {
     InvalidPrefix,
     /// Invalid value length
     InvalidValueLength(u8),
+    /// NLRI carries no Flow-Spec components
+    EmptyComponents,
 }
 
 impl std::fmt::Display for FlowSpecError {
@@ -209,6 +211,9 @@ impl std::fmt::Display for FlowSpecError {
             }
             FlowSpecError::InvalidValueLength(len) => {
                 write!(f, "Invalid value length: {}", len)
+            }
+            FlowSpecError::EmptyComponents => {
+                write!(f, "Flow-Spec NLRI carries no components")
             }
         }
     }

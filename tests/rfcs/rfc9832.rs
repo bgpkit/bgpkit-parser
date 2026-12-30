@@ -512,3 +512,90 @@ fn rfc9832_a_2_29_peer_route_with_transport_class_mapping_community() {
     );
     assert_eq!(update.attributes.effective_transport_class_id(), Some(100));
 }
+
+#[test]
+fn rfc9832_6_1_ct_mp_unreach_withdrawal_decodes_and_round_trips() {
+    // RFC 8277 §2.4 / RFC 9832 §6.1 withdrawal: compatibility field 0x800000,
+    // 8-octet RD, /24 prefix; total bits = 24 + 64 + 24 = 112.
+    let rd = [0, 0, 0, 0, 0, 0, 0, 1];
+    let mut nlri = vec![0x70, 0x80, 0x00, 0x00];
+    nlri.extend_from_slice(&rd);
+    nlri.extend_from_slice(&[203, 0, 113]);
+    let attrs = mp_unreach_attr(1, 76, &nlri);
+    let update = parse_update(&attrs);
+    let unreach = update
+        .attributes
+        .get_unreachable_nlri()
+        .expect("MP_UNREACH_NLRI decoded");
+    let entries = unreach
+        .ct_nlris
+        .as_ref()
+        .expect("Classful Transport entries");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].route_distinguisher, RouteDistinguisher(rd));
+    assert_eq!(
+        entries[0].prefix,
+        ipnet::IpNet::from_str("203.0.113.0/24").unwrap()
+    );
+    assert_eq!(entries[0].withdrawal_compat, Some([0x80, 0x00, 0x00]));
+    assert!(entries[0].labels.is_empty());
+    assert_eq!(update.attributes.encode(AsnLength::Bits32).unwrap(), attrs);
+}
+
+#[test]
+fn rfc9832_6_1_ct_addpath_entry_round_trips_through_encode() {
+    let rd = [0, 0, 0, 0, 0, 0, 0, 1];
+    let mut nlri = 7u32.to_be_bytes().to_vec(); // ADD-PATH path id
+    nlri.extend_from_slice(&ct_nlri(&[100], rd, [192, 0, 2, 1]));
+    let mut attrs = mp_reach_attr(1, 76, &[192, 0, 2, 1], &nlri);
+    attrs.extend_from_slice(&origin_as_path_attrs());
+    let update = parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[])),
+        true,
+        &AsnLength::Bits32,
+    )
+    .expect("ADD-PATH CT UPDATE parses");
+    let reach = reach_nlri(&update);
+    let entries = reach.ct_nlris.as_ref().expect("Classful Transport entries");
+    assert_eq!(entries[0].path_id, Some(7));
+    // has_path_id now sees CT NLRI, so the attribute re-encodes with its path id.
+    assert_eq!(update.attributes.encode(AsnLength::Bits32).unwrap(), attrs);
+}
+
+#[test]
+fn rfc9832_6_2_ct_next_hop_with_nonzero_rd_is_flagged() {
+    let rd = [0, 0, 0, 0, 0, 0, 0, 1];
+    let nlri = ct_nlri(&[100], rd, [192, 0, 2, 1]);
+    // 12-octet next hop: non-zero RD + IPv4 address.
+    let mut next_hop = vec![0u8; 8];
+    next_hop[7] = 1;
+    next_hop.extend_from_slice(&[192, 0, 2, 1]);
+    let mut attrs = mp_reach_attr(1, 76, &next_hop, &nlri);
+    attrs.extend_from_slice(&origin_as_path_attrs());
+    let update = parse_update(&attrs);
+    assert!(
+        update.attributes.validation_warnings().contains(
+            &BgpValidationWarning::VpnNextHopNonZeroRd {
+                afi: Afi::Ipv4,
+                safi: Safi::ClassfulTransport,
+                link_local: false,
+            }
+        ),
+        "unexpected warnings: {:?}",
+        update.attributes.validation_warnings()
+    );
+
+    // Control: a zero RD in the 12-octet next hop is clean.
+    let mut zero_rd_next_hop = vec![0u8; 8];
+    zero_rd_next_hop.extend_from_slice(&[192, 0, 2, 1]);
+    let mut attrs = mp_reach_attr(1, 76, &zero_rd_next_hop, &nlri);
+    attrs.extend_from_slice(&origin_as_path_attrs());
+    let update = parse_update(&attrs);
+    assert!(!update.attributes.validation_warnings().contains(
+        &BgpValidationWarning::VpnNextHopNonZeroRd {
+            afi: Afi::Ipv4,
+            safi: Safi::ClassfulTransport,
+            link_local: false,
+        }
+    ));
+}

@@ -52,10 +52,10 @@ fn orf_data(when_to_refresh: u8, blocks: &[Vec<u8>]) -> Vec<u8> {
 
 #[test]
 fn rfc5291_4_2_multiple_orfs_and_entries_decode() {
-    let entry1 = address_prefix_entry(0x00, 1, 8, 24, 24, &[203, 0, 113]);
-    let entry2 = address_prefix_entry(0x40, 2, 16, 24, 16, &[198, 51]);
+    let entry1 = address_prefix_entry(0x00, 1, 25, 32, 24, &[203, 0, 113]);
+    let entry2 = address_prefix_entry(0x40, 2, 17, 24, 16, &[198, 51]);
     let block1 = orf_block(64, &[entry1.as_slice(), entry2.as_slice()].concat());
-    let entry3 = address_prefix_entry(0x20, 3, 8, 32, 32, &[203, 0, 113, 7]);
+    let entry3 = address_prefix_entry(0x20, 3, 25, 32, 24, &[203, 0, 113]);
     let block2 = orf_block(64, &entry3);
     let raw_block = orf_block(128, &[0x00, 0xaa]);
     let data = orf_data(0x01, &[block1.clone(), block2.clone(), raw_block.clone()]);
@@ -78,8 +78,8 @@ fn rfc5291_4_2_multiple_orfs_and_entries_decode() {
         &first.entries[0].value,
         RouteRefreshOrfValue::AddressPrefix {
             sequence: 1,
-            min_len: 8,
-            max_len: 24,
+            min_len: 25,
+            max_len: 32,
             length: 24,
             ..
         }
@@ -107,7 +107,7 @@ fn rfc5291_4_2_multiple_orfs_and_entries_decode() {
 #[test]
 fn rfc5291_4_3_reserved_bits_are_ignored() {
     // First entry octet 0x1F: Action=0 (ADD), Match=0 (PERMIT), Reserved=0b11111.
-    let entry = address_prefix_entry(0x1f, 1, 8, 24, 24, &[203, 0, 113]);
+    let entry = address_prefix_entry(0x1f, 1, 25, 32, 24, &[203, 0, 113]);
     let message = route_refresh(1, 0, 1, &orf_data(0x01, &[orf_block(64, &entry)]));
     let orfs = message
         .orfs()

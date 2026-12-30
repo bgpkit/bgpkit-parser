@@ -149,10 +149,10 @@ fn rfc9003_4_10_malformed_payload_keeps_raw_bytes() {
     assert_eq!(message.shutdown_communication().unwrap().raw, vec![0xff]);
 
     // Control: a well-formed payload has neither finding.
-    let clean = notification(6, 2, &[1, 0xff]);
-    // 0xFF alone is not valid UTF-8, so only the UTF-8 finding applies.
-    assert!(!clean.validation_warnings().iter().any(|w| matches!(
-        w,
-        BgpValidationWarning::ShutdownCommunicationMalformedLength { .. }
-    )));
+    let clean = notification(6, 2, &[1, b'a']);
+    assert!(
+        clean.validation_warnings().is_empty(),
+        "unexpected warnings: {:?}",
+        clean.validation_warnings()
+    );
 }

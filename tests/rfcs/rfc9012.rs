@@ -136,6 +136,13 @@ fn tunnel_attr(attributes: &Attributes) -> &TunnelEncapAttribute {
         .expect("TunnelEncapsulation attribute")
 }
 
+fn assert_raw_tunnel(attributes: &Attributes) {
+    match attributes.iter().next().unwrap() {
+        AttributeValue::Raw(raw) => assert_eq!(raw.code, 23),
+        other => panic!("expected Raw fallback for Tunnel Encapsulation, got {other:?}"),
+    }
+}
+
 fn warning<'a>(attributes: &'a Attributes, code: &str) -> Option<&'a BgpValidationWarning> {
     attributes
         .validation_warnings()
@@ -284,7 +291,7 @@ fn rfc9012_3_1_6_malformed_egress_endpoint() {
             "tunnel_encap_no_valid_tlvs",
             ValidationAction::TreatAsWithdraw,
         );
-        assert!(tunnel_attr(&attributes).tunnel_tlvs.is_empty());
+        assert_raw_tunnel(&attributes);
         assert_eq!(
             attributes.aggregate_validation_action(),
             ValidationAction::TreatAsWithdraw
@@ -323,7 +330,7 @@ fn rfc9012_3_1_7_exactly_one_egress_endpoint() {
         "tunnel_encap_no_valid_tlvs",
         ValidationAction::TreatAsWithdraw,
     );
-    assert!(tunnel_attr(&attributes).tunnel_tlvs.is_empty());
+    assert_raw_tunnel(&attributes);
 
     // Clean control: exactly one endpoint on 1/1.
     let control = tunnel_tlv(
@@ -989,7 +996,12 @@ fn rfc9012_13_76_trailing_bytes_in_tlv() {
         "tunnel_encap_malformed_attribute",
         ValidationAction::TreatAsWithdraw,
     );
-    assert_eq!(tunnel_attr(&attributes).tunnel_tlvs.len(), 1);
+    // The trailing bytes keep the attribute raw and lossless.
+    assert_raw_tunnel(&attributes);
+    assert_eq!(
+        attributes.encode(AsnLength::Bits32).unwrap(),
+        Bytes::from(attr(0xC0, 23, &value))
+    );
     assert_eq!(
         attributes.aggregate_validation_action(),
         ValidationAction::TreatAsWithdraw
@@ -1014,7 +1026,7 @@ fn rfc9012_13_78_no_valid_tlvs() {
         "tunnel_encap_no_valid_tlvs",
         ValidationAction::TreatAsWithdraw,
     );
-    assert!(tunnel_attr(&attributes).tunnel_tlvs.is_empty());
+    assert_raw_tunnel(&attributes);
     assert_eq!(
         attributes.aggregate_validation_action(),
         ValidationAction::TreatAsWithdraw
@@ -1178,9 +1190,9 @@ fn rfc9012_13_88_malformed_egress_endpoint_removes_tlv() {
         Bytes::from(tunnel_attr_wire(&[good_tlv]))
     );
 
-    // Single malformed TLV leaves no valid TLV: treat-as-withdraw.
+    // Single malformed TLV leaves no valid TLV: treat-as-withdraw and raw.
     let attributes = parse_attrs(&tunnel_attr_wire(&[bad_tlv]), None, None);
-    assert!(tunnel_attr(&attributes).tunnel_tlvs.is_empty());
+    assert_raw_tunnel(&attributes);
     assert_warning(
         &attributes,
         "tunnel_encap_no_valid_tlvs",
@@ -1225,7 +1237,7 @@ fn rfc9012_13_89_missing_egress_endpoint_removes_tlv() {
         "tunnel_encap_no_valid_tlvs",
         ValidationAction::TreatAsWithdraw,
     );
-    assert!(tunnel_attr(&attributes).tunnel_tlvs.is_empty());
+    assert_raw_tunnel(&attributes);
 
     // Control: the same TLV with one endpoint on 1/1 is accepted.
     let with_endpoint = tunnel_tlv(
@@ -1297,7 +1309,7 @@ fn rfc9012_13_81_update_path_keeps_unknown_tunnel_type() {
 }
 
 #[test]
-fn rfc9012_13_82_diagnostic_iterator_reports_tunnel_finding_and_keeps_raw() {
+fn rfc9012_3_3_2_27_diagnostic_iterator_reports_tunnel_finding_and_keeps_raw() {
     let tlv = tunnel_tlv(8, &[sub_tlv(8, &0u16.to_be_bytes())]);
     let mut attrs = clean_ipv4_attrs();
     attrs.extend_from_slice(&tunnel_attr_wire(&[tlv]));
@@ -1354,4 +1366,66 @@ fn rfc9012_13_83_diagnostic_iterator_clean_tunnel_attribute_has_no_warnings() {
         event => panic!("expected record event, got {event:?}"),
     }
     assert!(iter.next().is_none());
+}
+
+#[test]
+fn rfc9012_1_1_zero_length_tunnel_tlv_is_malformed() {
+    // A Tunnel TLV with a zero-length value carries no sub-TLV (RFC 9012 §1.1).
+    let wire = attr(0xC0, 23, &tunnel_tlv_raw(8, &[]));
+    let attributes = parse_attrs(&wire, None, None);
+    assert_warning(
+        &attributes,
+        "tunnel_encap_malformed_tlv",
+        ValidationAction::TreatAsWithdraw,
+    );
+    assert_raw_tunnel(&attributes);
+    assert_eq!(
+        attributes.aggregate_validation_action(),
+        ValidationAction::TreatAsWithdraw
+    );
+}
+
+#[test]
+fn rfc9012_13_tunnel_finding_spans_the_tunnel_attribute_node() {
+    use bgpkit_parser::models::DissectionNode;
+    use bgpkit_parser::DissectedDiagnosticEvent;
+
+    fn find_node<'a>(node: &'a DissectionNode, field: &str) -> Option<&'a DissectionNode> {
+        if node.field == field {
+            return Some(node);
+        }
+        node.children
+            .iter()
+            .find_map(|child| find_node(child, field))
+    }
+
+    // Prefix-SID (attr 40) first, then Tunnel Encapsulation (attr 23) with a
+    // malformed UDP destination port: the finding must anchor at bgp.attr.23.
+    let mut attrs = origin_as_path_attrs();
+    attrs.extend_from_slice(&[0x40, 0x03, 0x04, 192, 0, 2, 254]);
+    attrs.extend_from_slice(&attr(
+        0xC0,
+        40,
+        &[0x01, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a],
+    ));
+    let bad_port = tunnel_tlv(8, &[sub_tlv(8, &[0x00, 0x00])]);
+    attrs.extend_from_slice(&attr(0xC0, 23, &bad_port));
+    let wire = bgp4mp_update_wire(&[], &attrs, &[24, 203, 0, 113]);
+    let mut iter = BgpkitParser::from_reader(Cursor::new(wire))
+        .into_diagnostic_iter()
+        .with_dissection();
+    match iter.next().expect("record event") {
+        DissectedDiagnosticEvent::Record { tree, warnings, .. } => {
+            let attr23 = find_node(&tree, "bgp.attr.23").expect("bgp.attr.23 node");
+            let attr40 = find_node(&tree, "bgp.attr.40").expect("bgp.attr.40 node");
+            let tunnel = warnings
+                .iter()
+                .find(|w| w.warning.code() == "tunnel_encap_malformed_sub_tlv")
+                .expect("tunnel sub-TLV warning");
+            assert_eq!(tunnel.span.offset, attr23.offset);
+            assert_eq!(tunnel.span.length, attr23.length);
+            assert_ne!(tunnel.span.offset, attr40.offset);
+        }
+        other => panic!("expected record, got {other:?}"),
+    }
 }

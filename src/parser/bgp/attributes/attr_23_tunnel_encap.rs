@@ -109,6 +109,18 @@ pub(crate) fn parse_tunnel_encapsulation_attribute_with_context(
             )));
         }
 
+        if tunnel_length == 0 {
+            // RFC 9012 §1.1/§13: a Tunnel TLV carries at least one sub-TLV.
+            let reason = format!(
+                "Tunnel TLV type {tunnel_type} is empty (zero-length value; RFC 9012 §1.1)"
+            );
+            warnings.push(BgpValidationWarning::TunnelEncapMalformedTlv {
+                tunnel_type,
+                reason: reason.clone(),
+            });
+            return Err(ParserError::TruncatedMsg(reason));
+        }
+
         let tunnel_data = data.read_n_bytes(tunnel_length as usize)?;
         if let Some(tunnel_tlv) = parse_tunnel_tlv(tunnel_type, tunnel_data.into(), &ctx, warnings)?
         {
@@ -119,18 +131,26 @@ pub(crate) fn parse_tunnel_encapsulation_attribute_with_context(
 
     let trailing = data.remaining();
     if valid_tlvs == 0 && total_value_len > 0 {
-        // RFC 9012 §13: an attribute with no valid TLVs is treat-as-withdraw.
+        // RFC 9012 §13: an attribute with no valid TLVs is treat-as-withdraw;
+        // keep the bytes raw rather than returning an empty attribute.
+        let reason = format!(
+            "Tunnel Encapsulation attribute value of {total_value_len} octet(s) contains no valid Tunnel TLV"
+        );
         warnings.push(BgpValidationWarning::TunnelEncapNoValidTlvs {
-            reason: format!(
-                "Tunnel Encapsulation attribute value of {total_value_len} octet(s) contains no valid Tunnel TLV"
-            ),
+            reason: reason.clone(),
         });
-    } else if trailing > 0 {
+        return Err(ParserError::TruncatedMsg(reason));
+    }
+    if trailing > 0 {
+        // Trailing bytes cannot be re-encoded from the typed value; fall back
+        // to Raw so the original bytes stay lossless.
+        let reason = format!(
+            "{trailing} trailing octet(s) after the last Tunnel TLV do not form a TLV header"
+        );
         warnings.push(BgpValidationWarning::TunnelEncapMalformedAttribute {
-            reason: format!(
-                "{trailing} trailing octet(s) after the last Tunnel TLV do not form a TLV header"
-            ),
+            reason: reason.clone(),
         });
+        return Err(ParserError::TruncatedMsg(reason));
     }
 
     Ok(AttributeValue::TunnelEncapsulation(attr))
