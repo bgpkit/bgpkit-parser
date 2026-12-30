@@ -402,8 +402,15 @@ fn locate_warning_span(
         | W::TunnelEncapMalformedEgressEndpoint { .. }
         | W::TunnelEncapMalformedSubTlv { .. }
         | W::TunnelEncapDuplicateSubTlv { .. }
-        | W::TunnelEncapDisregardedSubTlv { .. } => {
-            current_attr_span(23).or_else(|| section_span("bgp.update.path_attributes"))
+        | W::TunnelEncapDisregardedSubTlv { .. }
+        | W::PrefixSidMissingLabelIndex
+        | W::PrefixSidMalformedTlv { .. }
+        | W::PrefixSidTlvIgnoredForFamily { .. }
+        | W::PrefixSidDuplicateTlv { .. }
+        | W::PrefixSidMalformedSrv6ServiceTlv { .. }
+        | W::PrefixSidInvalidSidStructure { .. }
+        | W::PrefixSidIgnoredSidWithArguments { .. } => {
+            current_attr_span(40).or_else(|| section_span("bgp.update.path_attributes"))
         }
     }
 }

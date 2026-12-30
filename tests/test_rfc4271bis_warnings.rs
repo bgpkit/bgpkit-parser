@@ -1445,6 +1445,56 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             "flowspec_non_recommended_value_length",
             ValidationAction::None,
         ),
+        (
+            BgpValidationWarning::PrefixSidMissingLabelIndex,
+            "prefix_sid_missing_label_index",
+            ValidationAction::AttributeDiscard,
+        ),
+        (
+            BgpValidationWarning::PrefixSidMalformedTlv {
+                tlv_type: 1,
+                reason: "length 6".to_string(),
+            },
+            "prefix_sid_malformed_tlv",
+            ValidationAction::AttributeDiscard,
+        ),
+        (
+            BgpValidationWarning::PrefixSidTlvIgnoredForFamily {
+                tlv_type: 1,
+                afi: 1,
+                safi: 1,
+            },
+            "prefix_sid_tlv_ignored_for_family",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::PrefixSidDuplicateTlv { tlv_type: 1 },
+            "prefix_sid_duplicate_tlv",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv {
+                tlv_type: 5,
+                reason: "length 0".to_string(),
+            },
+            "prefix_sid_malformed_srv6_service_tlv",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::PrefixSidInvalidSidStructure {
+                reason: "transposition length 24 exceeds 20".to_string(),
+            },
+            "prefix_sid_invalid_sid_structure",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::PrefixSidIgnoredSidWithArguments {
+                endpoint_behavior: 0x1234,
+                argument_length: 16,
+            },
+            "prefix_sid_ignored_sid_with_arguments",
+            ValidationAction::None,
+        ),
     ];
 
     let mut seen_codes = HashSet::new();
@@ -1454,13 +1504,13 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         assert!(!warning.to_string().is_empty());
         seen_codes.insert(warning.code());
     }
-    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012).
-    assert_eq!(seen_codes.len(), 45);
+    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012/8669/9252).
+    assert_eq!(seen_codes.len(), 52);
 
     // Every rule carries unique code and at least one RFC reference; the
     // warning's own code()/action() must agree with its static metadata.
     let rules = validation_rules();
-    assert_eq!(rules.len(), 45);
+    assert_eq!(rules.len(), 52);
     let mut rule_codes = HashSet::new();
     for rule in rules {
         assert!(

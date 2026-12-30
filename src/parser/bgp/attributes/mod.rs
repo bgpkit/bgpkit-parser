@@ -88,7 +88,8 @@ use crate::parser::bgp::attributes::attr_38_bfd_discriminator::{
 };
 use crate::parser::bgp::attributes::attr_39_nhc::{encode_nhc, parse_nhc};
 use crate::parser::bgp::attributes::attr_40_bgp_prefix_sid::{
-    encode_bgp_prefix_sid, parse_bgp_prefix_sid,
+    encode_bgp_prefix_sid, parse_bgp_prefix_sid_with_warnings, validate_bgp_prefix_sid_route,
+    PrefixSidRouteContext,
 };
 use crate::parser::bgp::attributes::attr_41_bier::{encode_bier, parse_bier};
 use crate::parser::ReadUtils;
@@ -726,6 +727,18 @@ pub fn parse_attributes(
             validation_warnings.push(warning);
         }
     }
+    if inner
+        .iter()
+        .any(|attribute| matches!(attribute.value, AttributeValue::BgpPrefixSid(_)))
+    {
+        let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
+        let context = PrefixSidRouteContext::from_attributes(&inner, declared);
+        for attribute in &inner {
+            if let AttributeValue::BgpPrefixSid(prefix_sid) = &attribute.value {
+                validate_bgp_prefix_sid_route(prefix_sid, &context, &mut validation_warnings);
+            }
+        }
+    }
 
     Ok(Attributes {
         inner,
@@ -1013,7 +1026,15 @@ where
                 AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC => parse_nhc(attr_data),
                 AttrType::SFP_ATTRIBUTE => parse_sfp(attr_data),
                 AttrType::BFD_DISCRIMINATOR => parse_bfd_discriminator(attr_data),
-                AttrType::BGP_PREFIX_SID => parse_bgp_prefix_sid(attr_data),
+                AttrType::BGP_PREFIX_SID => {
+                    let mut prefix_sid_warnings = Vec::new();
+                    let parsed =
+                        parse_bgp_prefix_sid_with_warnings(attr_data, &mut prefix_sid_warnings);
+                    for warning in prefix_sid_warnings {
+                        validation.add_warning(warning);
+                    }
+                    parsed
+                }
                 AttrType::BIER => parse_bier(attr_data),
                 _ => Err(ParserError::Unsupported(format!(
                     "unsupported attribute type: {attr_type:?}"

@@ -552,6 +552,46 @@ pub enum BgpValidationWarning {
         component_type: u8,
         value_length: u8,
     },
+    /// A BGP Prefix-SID attribute attached to an IPv4/IPv6 Labeled Unicast
+    /// prefix has no Label-Index TLV (RFC 8669 §3.1, §4.1). The attribute is
+    /// considered invalid and RFC 8669 §6 requires ignoring it (RFC 7606
+    /// attribute discard); the parser retains the decoded attribute losslessly.
+    PrefixSidMissingLabelIndex,
+    /// A Label-Index TLV (type 1) or Originator SRGB TLV (type 3) has a value
+    /// length that does not conform to its RFC 8669 §3.1/§3.2 layout. This
+    /// makes the BGP Prefix-SID attribute malformed; RFC 8669 §6 requires
+    /// attribute discard.
+    PrefixSidMalformedTlv { tlv_type: u8, reason: String },
+    /// A Label-Index TLV (type 1) or Originator SRGB TLV (type 3) was received
+    /// for an AFI/SAFI combination other than IPv4/IPv6 Labeled Unicast; RFC
+    /// 8669 §3.1/§3.2 requires it to be ignored.
+    PrefixSidTlvIgnoredForFamily { tlv_type: u8, afi: u16, safi: u8 },
+    /// A recognized single-occurrence BGP Prefix-SID TLV appears more than
+    /// once. RFC 8669 §6 requires discarding all occurrences other than the
+    /// first for the RFC 8669 TLVs; RFC 9252 §7 requires ignoring all but the
+    /// first SRv6 L3/L2 Service TLV. The attribute continues to be processed.
+    PrefixSidDuplicateTlv { tlv_type: u8 },
+    /// An SRv6 Service TLV (type 5 or 6) is malformed: its length is less than
+    /// 1, inconsistent with the attribute length, or a constituent Service /
+    /// SID Information / Service Data Sub-Sub-TLV has an inconsistent length
+    /// (RFC 9252 §7). The parser retains the raw TLV; a conformant receiver
+    /// performs treat-as-withdraw.
+    PrefixSidMalformedSrv6ServiceTlv { tlv_type: u8, reason: String },
+    /// An SRv6 SID Structure Sub-Sub-TLV fails a semantic constraint from
+    /// RFC 9252 §3.2.1, §5.1, §6.1.1, §6.1.2 or §7 (transposition fields,
+    /// LBL/LNL/FL/AL bounds, SID bits in the transposed range, AL consistency
+    /// with a known Endpoint Behavior, or transposition used where the route
+    /// family has no label field). The path is ineligible; the parser keeps
+    /// the decoded structure and SID for inspection.
+    PrefixSidInvalidSidStructure { reason: String },
+    /// An SRv6 SID has an unknown (or opaque) Endpoint Behavior and a
+    /// non-zero Argument Length; RFC 9252 §3.2.1 requires the receiver to
+    /// ignore that SID. The SID Information Sub-TLV is retained and
+    /// [`crate::models::Srv6SidInformation::is_ignored`] reports the condition.
+    PrefixSidIgnoredSidWithArguments {
+        endpoint_behavior: u16,
+        argument_length: u8,
+    },
 }
 
 /// Requirement level of an RFC clause behind a validation rule.
@@ -671,13 +711,20 @@ enum RuleId {
     FlowSpecNextHopLengthNonZero,
     MalformedFlowSpecNlri,
     FlowSpecNonRecommendedValueLength,
+    PrefixSidMissingLabelIndex,
+    PrefixSidMalformedTlv,
+    PrefixSidTlvIgnoredForFamily,
+    PrefixSidDuplicateTlv,
+    PrefixSidMalformedSrv6ServiceTlv,
+    PrefixSidInvalidSidStructure,
+    PrefixSidIgnoredSidWithArguments,
 }
 
 use RequirementLevel::{Must, MustNot, Should, ShouldNot};
 use RuleSide::{Both, Receiver, Sender};
 use ValidationAction::{AfiSafiDisable, AttributeDiscard, SessionReset, TreatAsWithdraw};
 
-static VALIDATION_RULES: [ValidationRule; 45] = [
+static VALIDATION_RULES: [ValidationRule; 52] = [
     ValidationRule {
         code: "attribute_flags_error",
         rfc_refs: &[
@@ -1026,6 +1073,62 @@ static VALIDATION_RULES: [ValidationRule; 45] = [
         ],
         action: RuleAction::Fixed(ValidationAction::None),
     },
+    ValidationRule {
+        code: "prefix_sid_missing_label_index",
+        rfc_refs: &[
+            rfc_ref("RFC 8669", "3.1", Must, Receiver),
+            rfc_ref("RFC 8669", "4.1", Must, Receiver),
+            rfc_ref("RFC 8669", "6", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(AttributeDiscard),
+    },
+    ValidationRule {
+        code: "prefix_sid_malformed_tlv",
+        rfc_refs: &[
+            rfc_ref("RFC 8669", "3.1", Must, Receiver),
+            rfc_ref("RFC 8669", "3.2", Must, Receiver),
+            rfc_ref("RFC 8669", "6", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(AttributeDiscard),
+    },
+    ValidationRule {
+        code: "prefix_sid_tlv_ignored_for_family",
+        rfc_refs: &[
+            rfc_ref("RFC 8669", "3.1", Must, Receiver),
+            rfc_ref("RFC 8669", "3.2", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "prefix_sid_duplicate_tlv",
+        rfc_refs: &[
+            rfc_ref("RFC 8669", "6", Must, Receiver),
+            rfc_ref("RFC 9252", "7", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "prefix_sid_malformed_srv6_service_tlv",
+        rfc_refs: &[rfc_ref("RFC 9252", "7", Must, Receiver)],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "prefix_sid_invalid_sid_structure",
+        rfc_refs: &[
+            rfc_ref("RFC 9252", "3.2.1", Must, Receiver),
+            rfc_ref("RFC 9252", "5.1", Must, Receiver),
+            rfc_ref("RFC 9252", "5.2", Must, Receiver),
+            rfc_ref("RFC 9252", "6.1.1", Must, Receiver),
+            rfc_ref("RFC 9252", "6.1.2", Must, Receiver),
+            rfc_ref("RFC 9252", "7", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "prefix_sid_ignored_sid_with_arguments",
+        rfc_refs: &[rfc_ref("RFC 9252", "3.2.1", Must, Receiver)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
 ];
 
 /// All validation rules with their RFC references, in enum declaration order.
@@ -1141,9 +1244,20 @@ impl BgpValidationWarning {
             | BgpValidationWarning::TunnelEncapMalformedEgressEndpoint { .. }
             | BgpValidationWarning::TunnelEncapMalformedSubTlv { .. }
             | BgpValidationWarning::TunnelEncapDuplicateSubTlv { .. }
-            | BgpValidationWarning::TunnelEncapDisregardedSubTlv { .. } => ValidationAction::None,
-            BgpValidationWarning::FlowSpecNonRecommendedValueLength { .. } => {
+            | BgpValidationWarning::TunnelEncapDisregardedSubTlv { .. }
+            | BgpValidationWarning::FlowSpecNonRecommendedValueLength { .. }
+            | BgpValidationWarning::PrefixSidTlvIgnoredForFamily { .. }
+            | BgpValidationWarning::PrefixSidDuplicateTlv { .. }
+            | BgpValidationWarning::PrefixSidInvalidSidStructure { .. }
+            | BgpValidationWarning::PrefixSidIgnoredSidWithArguments { .. } => {
                 ValidationAction::None
+            }
+            BgpValidationWarning::PrefixSidMissingLabelIndex
+            | BgpValidationWarning::PrefixSidMalformedTlv { .. } => {
+                ValidationAction::AttributeDiscard
+            }
+            BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv { .. } => {
+                ValidationAction::TreatAsWithdraw
             }
             // RFC 7606 §7.11: a malformed MP_REACH_NLRI next hop whose length
             // still decodes (an encoding the family does not allow) requires
@@ -1246,6 +1360,21 @@ impl BgpValidationWarning {
             BgpValidationWarning::MalformedFlowSpecNlri { .. } => RuleId::MalformedFlowSpecNlri,
             BgpValidationWarning::FlowSpecNonRecommendedValueLength { .. } => {
                 RuleId::FlowSpecNonRecommendedValueLength
+            }
+            BgpValidationWarning::PrefixSidMissingLabelIndex => RuleId::PrefixSidMissingLabelIndex,
+            BgpValidationWarning::PrefixSidMalformedTlv { .. } => RuleId::PrefixSidMalformedTlv,
+            BgpValidationWarning::PrefixSidTlvIgnoredForFamily { .. } => {
+                RuleId::PrefixSidTlvIgnoredForFamily
+            }
+            BgpValidationWarning::PrefixSidDuplicateTlv { .. } => RuleId::PrefixSidDuplicateTlv,
+            BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv { .. } => {
+                RuleId::PrefixSidMalformedSrv6ServiceTlv
+            }
+            BgpValidationWarning::PrefixSidInvalidSidStructure { .. } => {
+                RuleId::PrefixSidInvalidSidStructure
+            }
+            BgpValidationWarning::PrefixSidIgnoredSidWithArguments { .. } => {
+                RuleId::PrefixSidIgnoredSidWithArguments
             }
         };
         &VALIDATION_RULES[id as usize]
@@ -1472,7 +1601,7 @@ impl Display for BgpValidationWarning {
                     "Tunnel sub-TLV {sub_tlv_type} disregarded for tunnel type {tunnel_type}: {reason} (RFC 9012 §13)"
                 )
             }
-            BgpValidationWarning::FlowSpecNextHopLengthNonZero {
+           BgpValidationWarning::FlowSpecNextHopLengthNonZero {
                 afi,
                 safi,
                 next_hop_length,
@@ -1498,6 +1627,55 @@ impl Display for BgpValidationWarning {
                 f,
                 "Flow-Spec component type {component_type} uses a {value_length}-octet value length that the RFC does not recommend (AFI {afi:?}/SAFI {safi:?})"
             ),
+            BgpValidationWarning::PrefixSidMissingLabelIndex => {
+                write!(
+                    f,
+                    "BGP Prefix-SID attribute on IPv4/IPv6 Labeled Unicast lacks a Label-Index TLV (RFC 8669 §3.1, §4.1, §6)"
+                )
+            }
+            BgpValidationWarning::PrefixSidMalformedTlv { tlv_type, reason } => {
+                write!(
+                    f,
+                    "Malformed BGP Prefix-SID TLV type {tlv_type}: {reason} (RFC 8669 §6)"
+                )
+            }
+            BgpValidationWarning::PrefixSidTlvIgnoredForFamily {
+                tlv_type,
+                afi,
+                safi,
+            } => {
+                write!(
+                    f,
+                    "BGP Prefix-SID TLV type {tlv_type} ignored for AFI {afi}/SAFI {safi} (RFC 8669 §3.1, §3.2)"
+                )
+            }
+            BgpValidationWarning::PrefixSidDuplicateTlv { tlv_type } => {
+                write!(
+                    f,
+                    "Duplicate BGP Prefix-SID TLV type {tlv_type}; only the first occurrence is used (RFC 8669 §6, RFC 9252 §7)"
+                )
+            }
+            BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv { tlv_type, reason } => {
+                write!(
+                    f,
+                    "Malformed SRv6 Service TLV type {tlv_type}: {reason} (RFC 9252 §7)"
+                )
+            }
+            BgpValidationWarning::PrefixSidInvalidSidStructure { reason } => {
+                write!(
+                    f,
+                    "Invalid SRv6 SID Structure: {reason} (RFC 9252 §3.2.1, §7)"
+                )
+            }
+            BgpValidationWarning::PrefixSidIgnoredSidWithArguments {
+                endpoint_behavior,
+                argument_length,
+            } => {
+                write!(
+                    f,
+                    "SRv6 SID ignored: unknown Endpoint Behavior 0x{endpoint_behavior:04x} with non-zero Argument Length {argument_length} (RFC 9252 §3.2.1)"
+                )
+            }
         }
     }
 }

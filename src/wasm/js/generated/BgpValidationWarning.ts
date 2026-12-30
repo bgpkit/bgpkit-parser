@@ -46,4 +46,4 @@ link_local: boolean, } } | { "TunnelEncapMalformedAttribute": { reason: string, 
 /**
  * "mp_reach" or "mp_unreach"
  */
-nlri_type: string, reason: string, } } | { "FlowSpecNonRecommendedValueLength": { afi: Afi, safi: Safi, component_type: number, value_length: number, } };
+nlri_type: string, reason: string, } } | { "FlowSpecNonRecommendedValueLength": { afi: Afi, safi: Safi, component_type: number, value_length: number, } } | "PrefixSidMissingLabelIndex" | { "PrefixSidMalformedTlv": { tlv_type: number, reason: string, } } | { "PrefixSidTlvIgnoredForFamily": { tlv_type: number, afi: number, safi: number, } } | { "PrefixSidDuplicateTlv": { tlv_type: number, } } | { "PrefixSidMalformedSrv6ServiceTlv": { tlv_type: number, reason: string, } } | { "PrefixSidInvalidSidStructure": { reason: string, } } | { "PrefixSidIgnoredSidWithArguments": { endpoint_behavior: number, argument_length: number, } };
