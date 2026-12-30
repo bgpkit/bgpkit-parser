@@ -21,10 +21,12 @@ use std::net::{IpAddr, Ipv4Addr};
 /// - `Err(ParserError)` if an error occurs during parsing.
 pub fn parse_peer_index_table(data: &mut Bytes) -> Result<PeerIndexTable, ParserError> {
     let collector_bgp_id = Ipv4Addr::from(data.read_u32()?);
-    // read and ignore view name
+    // read view name (RFC 6396 §4.3.1: UTF-8)
     let view_name_length = data.read_u16()?;
     let view_name =
-        String::from_utf8(data.read_n_bytes(view_name_length as usize)?).unwrap_or("".to_string());
+        String::from_utf8(data.read_n_bytes(view_name_length as usize)?).map_err(|_| {
+            ParserError::ParseError("PEER_INDEX_TABLE view name is not valid UTF-8".to_string())
+        })?;
 
     let peer_count = data.read_u16()?;
     let mut peers = vec![];

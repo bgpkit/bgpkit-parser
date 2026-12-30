@@ -649,6 +649,74 @@ pub enum BgpValidationWarning {
     /// More than one BGPID characteristic was present; instances beyond the
     /// first are disregarded and are not propagated further (RFC 10093 §3.4).
     NhcDuplicateBgpId,
+    /// BGP message header Marker is not 16 octets of 0xFF (RFC 4271 §4.1,
+    /// §6.1: Message Header Error / Connection Not Synchronized). The parser
+    /// retains the parsed message; the finding is reported by
+    /// `parse_bgp_message_with_warnings` and, for UPDATE messages, through
+    /// `attributes.validation_warnings()`.
+    MessageHeaderConnectionNotSynchronized,
+    /// BGP message header Length exceeds the RFC 4271 §4.1 4096-octet limit
+    /// for a message type other than OPEN (rejected as a parse error) or
+    /// KEEPALIVE (fixed at 19 octets). RFC 8654 permits longer messages once
+    /// the Extended Message capability is negotiated, which MRT data cannot
+    /// show, so no receiver action is assigned.
+    MessageHeaderLengthTooLarge { length: u16 },
+    /// BGP message header Length disagrees with the octets present after the
+    /// header (RFC 4271 §4.1: padding is not allowed; RFC 4271bis §5.1: the
+    /// Length must have the smallest value required; RFC 6396 §4.4.2: one BGP
+    /// message per BGP4MP_MESSAGE). The parser still reads the declared body
+    /// clamped to the octets available.
+    MessageHeaderLengthMismatch { declared: usize, actual: usize },
+    /// OPEN carries more than one identical capability instance with the same
+    /// Capability Code, Length and Value (RFC 4271bis §5.2.2.1). Sender-side
+    /// finding; receivers must accept repeated instances.
+    DuplicateCapability { capability_code: u8 },
+    /// OPEN carries the Capabilities Optional Parameter (parameter type 2)
+    /// more than once (RFC 4271bis §5.2.2.1). Sender-side finding; receivers
+    /// must accept multiple Capabilities parameters.
+    MultipleCapabilitiesParameters { parameter_count: usize },
+    /// OPEN carries more than one Graceful Restart capability instance
+    /// (RFC 4724 §3). Sender-side finding; the capabilities are retained.
+    MultipleGracefulRestartCapabilities { capability_count: usize },
+    /// OPEN carries an optional parameter type the parser does not recognize
+    /// (RFC 4271 §6.2, RFC 4271bis §8.3: Unsupported Optional Parameters). The
+    /// parameter value is preserved raw.
+    UnsupportedOptionalParameter { parameter_type: u8 },
+    /// An OPEN capability with a recognized code carries a value that failed
+    /// typed decoding and was retained as raw bytes (RFC 4271 §6.2, RFC
+    /// 4271bis §8.3: OPEN Message Error / Unspecific).
+    MalformedCapabilityValue { capability_code: u8 },
+    /// AS_CONFED_SEQUENCE and/or AS_CONFED_SET segments were removed from an
+    /// AS4_PATH attribute (RFC 6793 §3, §6, RFC 4271bis §13.2.2.1). The
+    /// remaining AS4_PATH segments are retained.
+    As4PathConfedSegmentsDiscarded { removed: usize },
+    /// NEXT_HOP is carried next to MP_REACH_NLRI in an UPDATE that also
+    /// carries classic IPv4 NLRI (RFC 4271bis §7.1.1: an UPDATE with
+    /// MP_REACH_NLRI MUST NOT carry NEXT_HOP). Sender-side finding; the
+    /// attribute is retained.
+    NextHopWithMpReach,
+    /// NEXT_HOP is carried by an UPDATE that uses neither classic IPv4 NLRI
+    /// nor MP_REACH_NLRI (RFC 4271bis §13.3.3: NEXT_HOP MUST NOT be included
+    /// unless the legacy encoding is in use). Sender-side finding.
+    NextHopWithoutLegacyNlri,
+    /// A BMP Initiation or Termination message omits a TLV the RFC requires
+    /// (Initiation sysDescr/sysName, RFC 7854 §4.3; Termination Reason,
+    /// RFC 7854 §4.5). Sender-side finding; the parsed message is retained.
+    BmpMissingRequiredTlv {
+        /// "initiation" or "termination"
+        message: &'static str,
+        tlv_type: u16,
+    },
+    /// A BMP Route Mirroring message carries no TLV at all (RFC 7854 §4.7:
+    /// at least one TLV SHOULD be included). Sender-side finding.
+    BmpRouteMirroringNoTlvs,
+    /// A BMP Route Mirroring message carries an Errored PDU Information TLV
+    /// without a BGP Message TLV (RFC 7854 §4.7: a BGP Message TLV MUST also
+    /// occur in the TLV list). Sender-side finding.
+    BmpRouteMirroringErroredPduWithoutBgpMessage,
+    /// A BMP Statistics Report carries zero statistics (RFC 7854 §4.8: at
+    /// least one statistic MUST be carried). Sender-side finding.
+    BmpStatsReportEmpty,
 }
 
 /// Requirement level of an RFC clause behind a validation rule.
@@ -788,13 +856,28 @@ enum RuleId {
     NhcNextHopMismatch,
     NhcMalformedCharacteristic,
     NhcDuplicateBgpId,
+    MessageHeaderConnectionNotSynchronized,
+    MessageHeaderLengthTooLarge,
+    MessageHeaderLengthMismatch,
+    DuplicateCapability,
+    MultipleCapabilitiesParameters,
+    MultipleGracefulRestartCapabilities,
+    UnsupportedOptionalParameter,
+    MalformedCapabilityValue,
+    As4PathConfedSegmentsDiscarded,
+    NextHopWithMpReach,
+    NextHopWithoutLegacyNlri,
+    BmpMissingRequiredTlv,
+    BmpRouteMirroringNoTlvs,
+    BmpRouteMirroringErroredPduWithoutBgpMessage,
+    BmpStatsReportEmpty,
 }
 
 use RequirementLevel::{Must, MustNot, Should, ShouldNot};
 use RuleSide::{Both, Receiver, Sender};
 use ValidationAction::{AfiSafiDisable, AttributeDiscard, SessionReset, TreatAsWithdraw};
 
-static VALIDATION_RULES: [ValidationRule; 65] = [
+static VALIDATION_RULES: [ValidationRule; 80] = [
     ValidationRule {
         code: "attribute_flags_error",
         rfc_refs: &[
@@ -1278,6 +1361,134 @@ static VALIDATION_RULES: [ValidationRule; 65] = [
         rfc_refs: &[rfc_ref("RFC 10093", "3.4", Must, Receiver)],
         action: RuleAction::Fixed(ValidationAction::None),
     },
+    ValidationRule {
+        code: "message_header_connection_not_synchronized",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "4.1", Must, Both),
+            rfc_ref("RFC 4271", "6.1", Must, Receiver),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "5.1", Must, Both),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "8.2", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(SessionReset),
+    },
+    ValidationRule {
+        code: "message_header_length_too_large",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "4.1", Must, Both),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "5.1", Must, Both),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "message_header_length_mismatch",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "4.1", Must, Sender),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "5.1", Must, Sender),
+            rfc_ref("RFC 6396", "4.4.2", Must, Sender),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "duplicate_capability",
+        rfc_refs: &[
+            rfc_ref(
+                "draft-ietf-idr-bgp4-rfc4271bis",
+                "5.2.2.1",
+                ShouldNot,
+                Sender,
+            ),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "5.2.2.1", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "multiple_capabilities_parameters",
+        rfc_refs: &[
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "5.2.2.1", MustNot, Sender),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "5.2.2.1", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "multiple_graceful_restart_capabilities",
+        rfc_refs: &[rfc_ref("RFC 4724", "3", MustNot, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "unsupported_optional_parameter",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "6.2", Must, Receiver),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "8.3", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(SessionReset),
+    },
+    ValidationRule {
+        code: "malformed_capability_value",
+        rfc_refs: &[
+            rfc_ref("RFC 4271", "6.2", Must, Receiver),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "8.3", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(SessionReset),
+    },
+    ValidationRule {
+        code: "as4_path_confed_segments_discarded",
+        rfc_refs: &[
+            rfc_ref("RFC 6793", "3", MustNot, Both),
+            rfc_ref("RFC 6793", "6", MustNot, Sender),
+            rfc_ref("RFC 6793", "6", Must, Receiver),
+            rfc_ref(
+                "draft-ietf-idr-bgp4-rfc4271bis",
+                "13.2.2.1",
+                MustNot,
+                Sender,
+            ),
+            rfc_ref("draft-ietf-idr-bgp4-rfc4271bis", "13.2.2.1", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(AttributeDiscard),
+    },
+    ValidationRule {
+        code: "next_hop_with_mp_reach",
+        rfc_refs: &[rfc_ref(
+            "draft-ietf-idr-bgp4-rfc4271bis",
+            "7.1.1",
+            MustNot,
+            Sender,
+        )],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "next_hop_without_legacy_nlri",
+        rfc_refs: &[rfc_ref(
+            "draft-ietf-idr-bgp4-rfc4271bis",
+            "13.3.3",
+            MustNot,
+            Sender,
+        )],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_missing_required_tlv",
+        rfc_refs: &[
+            rfc_ref("RFC 7854", "4.3", Must, Sender),
+            rfc_ref("RFC 7854", "4.5", Must, Sender),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_route_mirroring_no_tlvs",
+        rfc_refs: &[rfc_ref("RFC 7854", "4.7", Should, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_route_mirroring_errored_pdu_without_bgp_message",
+        rfc_refs: &[rfc_ref("RFC 7854", "4.7", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_stats_report_empty",
+        rfc_refs: &[rfc_ref("RFC 7854", "4.8", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
 ];
 
 /// All validation rules with their RFC references, in enum declaration order.
@@ -1328,6 +1539,46 @@ impl BgpValidationWarning {
         self.rule().code
     }
 
+    /// UPDATE Message Error subcode a conformant receiver reports for this
+    /// finding (RFC 4271 §6.3, error code 3), when the finding maps to one.
+    /// Findings outside §6.3 (header, OPEN, sender-side and non-attribute
+    /// findings) return `None`.
+    pub fn update_error(&self) -> Option<crate::models::UpdateError> {
+        use crate::models::UpdateError::*;
+        match self {
+            BgpValidationWarning::AttributeFlagsError { .. } => Some(ATTRIBUTE_FLAGS_ERROR),
+            BgpValidationWarning::AttributeLengthError { .. } => Some(ATTRIBUTE_LENGTH_ERROR),
+            BgpValidationWarning::MissingWellKnownAttribute { .. } => {
+                Some(MISSING_WELL_KNOWN_ATTRIBUTE)
+            }
+            BgpValidationWarning::UnrecognizedWellKnownAttribute { .. } => {
+                Some(UNRECOGNIZED_WELL_KNOWN_ATTRIBUTE)
+            }
+            BgpValidationWarning::InvalidOriginAttribute { .. } => Some(INVALID_ORIGIN_ERROR),
+            BgpValidationWarning::InvalidNextHopAttribute { .. } => {
+                Some(INVALID_NEXT_HOP_ATTRIBUTE)
+            }
+            BgpValidationWarning::MalformedAsPath { .. } => Some(MALFORMED_AS_PATH),
+            BgpValidationWarning::OptionalAttributeError { .. } => Some(OPTIONAL_ATTRIBUTE_ERROR),
+            BgpValidationWarning::DuplicateAttribute { .. }
+            | BgpValidationWarning::MalformedAttributeList { .. } => Some(MALFORMED_ATTRIBUTE_LIST),
+            BgpValidationWarning::InvalidNetworkField { .. } => Some(INVALID_NETWORK_FIELD),
+            _ => None,
+        }
+    }
+
+    /// Build the UPDATE Message Error NOTIFICATION (error code 3) for this
+    /// finding when [`BgpValidationWarning::update_error`] identifies a
+    /// subcode (RFC 4271 §6.3). The Data field is empty because findings do
+    /// not retain the raw offending attribute bytes.
+    pub fn update_notification(&self) -> Option<crate::models::BgpNotificationMessage> {
+        self.update_error()
+            .map(|error| crate::models::BgpNotificationMessage {
+                error: crate::models::BgpError::UpdateError(error),
+                data: Vec::new(),
+            })
+    }
+
     /// Conformant BGP receiver action implied by this finding (RFC 7606 / RFC 7607 / RFC 9774).
     pub fn action(&self) -> ValidationAction {
         match self {
@@ -1366,6 +1617,7 @@ impl BgpValidationWarning {
                 _ => ValidationAction::AttributeDiscard,
             },
             BgpValidationWarning::As4PathContainsAs0
+            | BgpValidationWarning::As4PathConfedSegmentsDiscarded { .. }
             | BgpValidationWarning::AggregatorContainsAs0 { .. } => {
                 ValidationAction::AttributeDiscard
             }
@@ -1375,7 +1627,10 @@ impl BgpValidationWarning {
             | BgpValidationWarning::OpenHoldTimeUnacceptable { .. }
             | BgpValidationWarning::OpenUnsupportedVersion { .. }
             | BgpValidationWarning::OpenBgpIdentifierZero
-            | BgpValidationWarning::ConflictingRoleCapabilities { .. } => {
+            | BgpValidationWarning::ConflictingRoleCapabilities { .. }
+            | BgpValidationWarning::MessageHeaderConnectionNotSynchronized
+            | BgpValidationWarning::UnsupportedOptionalParameter { .. }
+            | BgpValidationWarning::MalformedCapabilityValue { .. } => {
                 ValidationAction::SessionReset
             }
             BgpValidationWarning::MalformedNlri { nlri_type, .. } => match *nlri_type {
@@ -1387,6 +1642,17 @@ impl BgpValidationWarning {
             | BgpValidationWarning::MpAttributeNotFirst { .. }
             | BgpValidationWarning::MultipleNlriCarriers { .. }
             | BgpValidationWarning::MultipleAddPathCapabilities { .. }
+            | BgpValidationWarning::DuplicateCapability { .. }
+            | BgpValidationWarning::MultipleCapabilitiesParameters { .. }
+            | BgpValidationWarning::MultipleGracefulRestartCapabilities { .. }
+            | BgpValidationWarning::MessageHeaderLengthTooLarge { .. }
+            | BgpValidationWarning::MessageHeaderLengthMismatch { .. }
+            | BgpValidationWarning::NextHopWithMpReach
+            | BgpValidationWarning::NextHopWithoutLegacyNlri
+            | BgpValidationWarning::BmpMissingRequiredTlv { .. }
+            | BgpValidationWarning::BmpRouteMirroringNoTlvs
+            | BgpValidationWarning::BmpRouteMirroringErroredPduWithoutBgpMessage
+            | BgpValidationWarning::BmpStatsReportEmpty
             | BgpValidationWarning::ReservedAttributeFlags { .. }
             | BgpValidationWarning::TrailingBitsNonZero { .. }
             | BgpValidationWarning::NextHopWithOnlyMpReach
@@ -1565,6 +1831,39 @@ impl BgpValidationWarning {
                 RuleId::NhcMalformedCharacteristic
             }
             BgpValidationWarning::NhcDuplicateBgpId => RuleId::NhcDuplicateBgpId,
+            BgpValidationWarning::MessageHeaderConnectionNotSynchronized => {
+                RuleId::MessageHeaderConnectionNotSynchronized
+            }
+            BgpValidationWarning::MessageHeaderLengthTooLarge { .. } => {
+                RuleId::MessageHeaderLengthTooLarge
+            }
+            BgpValidationWarning::MessageHeaderLengthMismatch { .. } => {
+                RuleId::MessageHeaderLengthMismatch
+            }
+            BgpValidationWarning::DuplicateCapability { .. } => RuleId::DuplicateCapability,
+            BgpValidationWarning::MultipleCapabilitiesParameters { .. } => {
+                RuleId::MultipleCapabilitiesParameters
+            }
+            BgpValidationWarning::MultipleGracefulRestartCapabilities { .. } => {
+                RuleId::MultipleGracefulRestartCapabilities
+            }
+            BgpValidationWarning::UnsupportedOptionalParameter { .. } => {
+                RuleId::UnsupportedOptionalParameter
+            }
+            BgpValidationWarning::MalformedCapabilityValue { .. } => {
+                RuleId::MalformedCapabilityValue
+            }
+            BgpValidationWarning::As4PathConfedSegmentsDiscarded { .. } => {
+                RuleId::As4PathConfedSegmentsDiscarded
+            }
+            BgpValidationWarning::NextHopWithMpReach => RuleId::NextHopWithMpReach,
+            BgpValidationWarning::NextHopWithoutLegacyNlri => RuleId::NextHopWithoutLegacyNlri,
+            BgpValidationWarning::BmpMissingRequiredTlv { .. } => RuleId::BmpMissingRequiredTlv,
+            BgpValidationWarning::BmpRouteMirroringNoTlvs => RuleId::BmpRouteMirroringNoTlvs,
+            BgpValidationWarning::BmpRouteMirroringErroredPduWithoutBgpMessage => {
+                RuleId::BmpRouteMirroringErroredPduWithoutBgpMessage
+            }
+            BgpValidationWarning::BmpStatsReportEmpty => RuleId::BmpStatsReportEmpty,
         };
         &VALIDATION_RULES[id as usize]
     }
@@ -1936,6 +2235,66 @@ impl Display for BgpValidationWarning {
             BgpValidationWarning::NhcDuplicateBgpId => write!(
                 f,
                 "More than one NHC BGPID characteristic; instances beyond the first disregarded (RFC 10093 §3.4)"
+            ),
+            BgpValidationWarning::MessageHeaderConnectionNotSynchronized => write!(
+                f,
+                "BGP message marker is not all 0xFF (RFC 4271 §6.1: Connection Not Synchronized)"
+            ),
+            BgpValidationWarning::MessageHeaderLengthTooLarge { length } => write!(
+                f,
+                "BGP message length {length} exceeds the 4096-octet limit (RFC 4271 §4.1)"
+            ),
+            BgpValidationWarning::MessageHeaderLengthMismatch { declared, actual } => write!(
+                f,
+                "BGP message length {declared} does not match the {actual} octet(s) present (RFC 4271 §4.1)"
+            ),
+            BgpValidationWarning::DuplicateCapability { capability_code } => write!(
+                f,
+                "Duplicate identical OPEN capability with code {capability_code} (RFC 4271bis §5.2.2.1)"
+            ),
+            BgpValidationWarning::MultipleCapabilitiesParameters { parameter_count } => write!(
+                f,
+                "OPEN carries {parameter_count} Capabilities optional parameters (RFC 4271bis §5.2.2.1 permits one)"
+            ),
+            BgpValidationWarning::MultipleGracefulRestartCapabilities { capability_count } => write!(
+                f,
+                "OPEN carries {capability_count} Graceful Restart capability instances (RFC 4724 §3 permits one)"
+            ),
+            BgpValidationWarning::UnsupportedOptionalParameter { parameter_type } => write!(
+                f,
+                "OPEN carries unrecognized optional parameter type {parameter_type} (RFC 4271 §6.2: Unsupported Optional Parameters)"
+            ),
+            BgpValidationWarning::MalformedCapabilityValue { capability_code } => write!(
+                f,
+                "OPEN capability {capability_code} has a malformed value (RFC 4271 §6.2: OPEN Message Error / Unspecific)"
+            ),
+            BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed } => write!(
+                f,
+                "Removed {removed} AS_CONFED_SEQUENCE/AS_CONFED_SET segment(s) from AS4_PATH (RFC 6793 §6)"
+            ),
+            BgpValidationWarning::NextHopWithMpReach => write!(
+                f,
+                "NEXT_HOP attribute present next to MP_REACH_NLRI and classic NLRI (RFC 4271bis §7.1.1)"
+            ),
+            BgpValidationWarning::NextHopWithoutLegacyNlri => write!(
+                f,
+                "NEXT_HOP attribute present without legacy IPv4 NLRI or MP_REACH_NLRI (RFC 4271bis §13.3.3)"
+            ),
+            BgpValidationWarning::BmpMissingRequiredTlv { message, tlv_type } => write!(
+                f,
+                "BMP {message} message is missing required TLV type {tlv_type} (RFC 7854)"
+            ),
+            BgpValidationWarning::BmpRouteMirroringNoTlvs => write!(
+                f,
+                "BMP Route Mirroring message carries no TLV (RFC 7854 §4.7)"
+            ),
+            BgpValidationWarning::BmpRouteMirroringErroredPduWithoutBgpMessage => write!(
+                f,
+                "BMP Route Mirroring message carries an Errored PDU Information TLV without a BGP Message TLV (RFC 7854 §4.7)"
+            ),
+            BgpValidationWarning::BmpStatsReportEmpty => write!(
+                f,
+                "BMP Statistics Report carries zero statistics (RFC 7854 §4.8)"
             ),
         }
     }

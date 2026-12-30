@@ -10,6 +10,19 @@ pub struct StatsReport {
     pub counters: Vec<StatCounter>,
 }
 
+impl StatsReport {
+    /// RFC 7854 §4.8 finding: a Statistics Report MUST carry at least one
+    /// statistic. Sender-side conformance finding; the parsed message is
+    /// retained.
+    pub fn validation_warnings(&self) -> Vec<crate::error::BgpValidationWarning> {
+        if self.stats_count == 0 {
+            vec![crate::error::BgpValidationWarning::BmpStatsReportEmpty]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 /// Statistics count values
 #[derive(Debug, PartialEq, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

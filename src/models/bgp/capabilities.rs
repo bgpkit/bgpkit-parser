@@ -480,6 +480,45 @@ impl Default for RouteRefreshCapability {
     }
 }
 
+/// Enhanced Route Refresh capability - RFC 7313 §3.1
+///
+/// The Capability Length field of this capability is zero: the capability is
+/// present or absent and carries no value.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EnhancedRouteRefreshCapability;
+
+impl EnhancedRouteRefreshCapability {
+    /// Create a new Enhanced Route Refresh capability.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Parse Enhanced Route Refresh capability from raw bytes - RFC 7313 §3.1.
+    #[cfg(feature = "parser")]
+    pub fn parse(data: Bytes) -> Result<Self, ParserError> {
+        if !data.is_empty() {
+            return Err(ParserError::ParseError(format!(
+                "Enhanced Route Refresh capability should have length 0, got {}",
+                data.len()
+            )));
+        }
+        Ok(EnhancedRouteRefreshCapability::new())
+    }
+
+    /// Encode Enhanced Route Refresh capability to raw bytes - RFC 7313 §3.1.
+    #[cfg(feature = "parser")]
+    pub fn encode(&self) -> Bytes {
+        Bytes::new()
+    }
+}
+
+impl Default for EnhancedRouteRefreshCapability {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// BGP Extended Message capability - RFC 8654
 /// This capability has no parameters, it's just a flag indicating support for extended messages
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

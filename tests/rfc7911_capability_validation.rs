@@ -214,16 +214,22 @@ fn add_path_capabilities_split_across_optional_parameters_are_counted() {
     assert_eq!(open.opt_params.len(), 2);
     assert_eq!(
         open.validation_warnings(),
-        vec![BgpValidationWarning::MultipleAddPathCapabilities {
-            capability_count: 2
-        }]
+        vec![
+            BgpValidationWarning::MultipleAddPathCapabilities {
+                capability_count: 2
+            },
+            BgpValidationWarning::MultipleCapabilitiesParameters { parameter_count: 2 }
+        ]
     );
     assert_eq!(message.encode(AsnLength::Bits32).unwrap(), &wire[..]);
     assert_eq!(
         diagnostic_warnings(&open_body(&opt_params)),
-        vec![BgpValidationWarning::MultipleAddPathCapabilities {
-            capability_count: 2
-        }]
+        vec![
+            BgpValidationWarning::MultipleAddPathCapabilities {
+                capability_count: 2
+            },
+            BgpValidationWarning::MultipleCapabilitiesParameters { parameter_count: 2 }
+        ]
     );
 }
 
@@ -238,9 +244,12 @@ fn multiple_add_path_capabilities_report_total_count() {
     let (open, _) = parse_open(&bgp_open_wire(&open_body(&opt_params)));
     assert_eq!(
         open.validation_warnings(),
-        vec![BgpValidationWarning::MultipleAddPathCapabilities {
-            capability_count: 3
-        }]
+        vec![
+            BgpValidationWarning::MultipleAddPathCapabilities {
+                capability_count: 3
+            },
+            BgpValidationWarning::MultipleCapabilitiesParameters { parameter_count: 2 }
+        ]
     );
 }
 
@@ -285,9 +294,17 @@ fn malformed_add_path_capability_values_are_still_counted() {
         .all(|cap| matches!(cap.value, CapabilityValue::Raw(_))));
     assert_eq!(
         open.validation_warnings(),
-        vec![BgpValidationWarning::MultipleAddPathCapabilities {
-            capability_count: 2
-        }]
+        vec![
+            BgpValidationWarning::MultipleAddPathCapabilities {
+                capability_count: 2
+            },
+            BgpValidationWarning::MalformedCapabilityValue {
+                capability_code: 69
+            },
+            BgpValidationWarning::MalformedCapabilityValue {
+                capability_code: 69
+            }
+        ]
     );
 }
 

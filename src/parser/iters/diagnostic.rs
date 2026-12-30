@@ -431,6 +431,23 @@ fn locate_warning_span(
         | W::NhcDuplicateBgpId => {
             current_attr_span(39).or_else(|| section_span("bgp.update.path_attributes"))
         }
+        W::MessageHeaderConnectionNotSynchronized => index
+            .nth("bgp.header.marker", 0)
+            .or_else(|| section_span("bgp.header")),
+        W::MessageHeaderLengthTooLarge { .. } | W::MessageHeaderLengthMismatch { .. } => index
+            .nth("bgp.header.length", 0)
+            .or_else(|| section_span("bgp.header")),
+        W::DuplicateCapability { .. }
+        | W::MultipleCapabilitiesParameters { .. }
+        | W::MultipleGracefulRestartCapabilities { .. }
+        | W::UnsupportedOptionalParameter { .. }
+        | W::MalformedCapabilityValue { .. } => section_span("bgp.open"),
+        W::As4PathConfedSegmentsDiscarded { .. } => current_attr_span(17),
+        W::NextHopWithMpReach | W::NextHopWithoutLegacyNlri => current_attr_span(3),
+        W::BmpMissingRequiredTlv { .. }
+        | W::BmpRouteMirroringNoTlvs
+        | W::BmpRouteMirroringErroredPduWithoutBgpMessage
+        | W::BmpStatsReportEmpty => None,
     }
 }
 
@@ -962,7 +979,7 @@ mod tests {
         ];
         assert_wire_validation(
             bgp4mp_update_wire(&[], &malformed_as_path, &announced),
-            |warning| matches!(warning, BgpValidationWarning::MalformedAttributeList { .. }),
+            |warning| matches!(warning, BgpValidationWarning::MalformedAsPath { .. }),
         );
 
         let invalid_next_hop = vec![

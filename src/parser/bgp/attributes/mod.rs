@@ -369,6 +369,19 @@ impl AttributeValidationState {
         }
     }
 
+    /// RFC 4271 §6.3 / RFC 4271bis §13.3.3.1: NEXT_HOP must represent a valid
+    /// IPv4 host address. Unspecified, loopback, multicast and reserved
+    /// addresses are syntactically invalid.
+    pub(crate) fn observe_next_hop(&mut self, next_hop: IpAddr) {
+        let IpAddr::V4(ip) = next_hop else {
+            return;
+        };
+        if let Some(reason) = invalid_ipv4_next_hop_reason(ip) {
+            self.warnings
+                .push(BgpValidationWarning::InvalidNextHopAttribute { reason });
+        }
+    }
+
     /// Record that the attribute's value is present in the section.
     ///
     /// Called only after the length check, so a header whose declared length runs past the end
@@ -423,6 +436,19 @@ impl AttributeValidationState {
                     reason: error.to_string(),
                 });
             debug!("PARTIAL attribute error: {}", error);
+        } else if attr_type == AttrType::AS_PATH {
+            // RFC 4271 §6.3: Malformed AS_PATH (code 3, subcode 11).
+            self.warnings.push(BgpValidationWarning::MalformedAsPath {
+                reason: error.to_string(),
+            });
+            debug!("Malformed AS_PATH attribute: {}", error);
+        } else if attr_type == AttrType::NEXT_HOP {
+            // RFC 4271 §6.3: Invalid NEXT_HOP Attribute (code 3, subcode 8).
+            self.warnings
+                .push(BgpValidationWarning::InvalidNextHopAttribute {
+                    reason: error.to_string(),
+                });
+            debug!("Invalid NEXT_HOP attribute: {}", error);
         } else if is_well_known(attr_type) {
             self.warnings
                 .push(BgpValidationWarning::MalformedAttributeList {
@@ -478,6 +504,36 @@ impl AttributeValidationState {
 
     pub(crate) fn finish(self) -> (Vec<BgpValidationWarning>, [u64; 4]) {
         (self.warnings, self.attr_mask)
+    }
+}
+
+/// Whether an IPv4 address is unusable as a NEXT_HOP host address.
+fn invalid_ipv4_next_hop_reason(ip: std::net::Ipv4Addr) -> Option<String> {
+    let first = ip.octets()[0];
+    if ip.is_unspecified() {
+        Some("NEXT_HOP 0.0.0.0 is not a valid IPv4 host address".to_string())
+    } else if ip.is_multicast() {
+        Some(format!(
+            "NEXT_HOP {ip} is a multicast address, not a valid IPv4 host address"
+        ))
+    } else if ip.is_broadcast() {
+        Some(format!(
+            "NEXT_HOP {ip} is the limited broadcast address, not a valid IPv4 host address"
+        ))
+    } else if ip.is_loopback() {
+        Some(format!(
+            "NEXT_HOP {ip} is a loopback address, not a valid IPv4 host address"
+        ))
+    } else if first >= 240 {
+        Some(format!(
+            "NEXT_HOP {ip} is in the reserved 240.0.0.0/4 range, not a valid IPv4 host address"
+        ))
+    } else if first == 0 {
+        Some(format!(
+            "NEXT_HOP {ip} is in the reserved 0.0.0.0/8 range, not a valid IPv4 host address"
+        ))
+    } else {
+        None
     }
 }
 
@@ -1195,6 +1251,9 @@ where
                         AttributeValue::As4Path(path) => {
                             validation.observe_as_path(AttrType::AS4_PATH, path);
                         }
+                        AttributeValue::NextHop(next_hop) => {
+                            validation.observe_next_hop(*next_hop);
+                        }
                         AttributeValue::Aggregator { asn, .. } => {
                             validation.observe_aggregator(AttrType::AGGREGATOR, *asn);
                         }
@@ -1207,6 +1266,48 @@ where
                         _ => {}
                     }
                 }
+                // RFC 6793 §6: AS_CONFED_SEQUENCE and AS_CONFED_SET segments MUST
+                // NOT be carried in AS4_PATH; a receiver discards those segments
+                // and continues with the remaining path.
+                let value = match value {
+                    AttributeValue::As4Path(path) => {
+                        let removed = path
+                            .segments
+                            .iter()
+                            .filter(|segment| {
+                                matches!(
+                                    segment,
+                                    AsPathSegment::ConfedSequence(_) | AsPathSegment::ConfedSet(_)
+                                )
+                            })
+                            .count();
+                        if removed == 0 {
+                            AttributeValue::As4Path(path)
+                        } else {
+                            if keep_mask.is_none() {
+                                validation.add_warning(
+                                    BgpValidationWarning::As4PathConfedSegmentsDiscarded {
+                                        removed,
+                                    },
+                                );
+                            }
+                            let retained: Vec<AsPathSegment> = path
+                                .segments
+                                .iter()
+                                .filter(|segment| {
+                                    !matches!(
+                                        segment,
+                                        AsPathSegment::ConfedSequence(_)
+                                            | AsPathSegment::ConfedSet(_)
+                                    )
+                                })
+                                .cloned()
+                                .collect();
+                            AttributeValue::As4Path(AsPath::from_segments(retained))
+                        }
+                    }
+                    other => other,
+                };
                 emit(value, flag);
             }
             Err(e) => {

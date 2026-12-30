@@ -305,10 +305,19 @@ pub fn parse_extended_community(mut input: Bytes) -> Result<AttributeValue, Pars
     let mut communities = Vec::with_capacity(num_communities);
 
     while input.remaining() > 0 {
-        communities.push(parse_extended_community_one(&mut input)?);
+        let community = parse_extended_community_one(&mut input)?;
+        // RFC 10005 §4: a Link Bandwidth Extended Community carrying a negative
+        // link-bandwidth value SHALL be ignored.
+        if matches!(
+            &community,
+            ExtendedCommunity::LinkBandwidth(link_bandwidth) if link_bandwidth.bandwidth < 0.0
+        ) {
+            continue;
+        }
+        communities.push(community);
     }
 
-    debug_assert!(communities.len() == num_communities);
+    debug_assert!(communities.len() <= num_communities);
     Ok(AttributeValue::ExtendedCommunities(communities))
 }
 

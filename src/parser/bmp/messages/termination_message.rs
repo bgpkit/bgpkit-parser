@@ -10,6 +10,25 @@ pub struct TerminationMessage {
     pub tlvs: Vec<TerminationTlv>,
 }
 
+impl TerminationMessage {
+    /// RFC 7854 §4.5 finding: the Reason TLV (type 1) is REQUIRED. Sender-side
+    /// conformance finding; the parsed message is retained.
+    pub fn validation_warnings(&self) -> Vec<crate::error::BgpValidationWarning> {
+        if self
+            .tlvs
+            .iter()
+            .any(|tlv| tlv.info_type == TerminationTlvType::Reason)
+        {
+            Vec::new()
+        } else {
+            vec![crate::error::BgpValidationWarning::BmpMissingRequiredTlv {
+                message: "termination",
+                tlv_type: 1,
+            }]
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TerminationTlv {

@@ -275,6 +275,33 @@ impl Attributes {
         }
     }
 
+    /// RFC 4271bis §7.1.1: an UPDATE carrying MP_REACH_NLRI MUST NOT carry
+    /// NEXT_HOP even when classic IPv4 NLRI is also present. The RFC 4760
+    /// MP_REACH-only case keeps its dedicated finding.
+    pub(crate) fn check_next_hop_with_mp_reach(
+        &mut self,
+        has_mp_reach: bool,
+        has_standard_nlri: bool,
+    ) {
+        if has_mp_reach && has_standard_nlri && self.has_attr(AttrType::NEXT_HOP) {
+            self.add_validation_warning(BgpValidationWarning::NextHopWithMpReach);
+        }
+    }
+
+    /// RFC 4271bis §13.3.3: NEXT_HOP MUST NOT be included unless the legacy
+    /// IPv4 encoding is in use (classic NLRI present). An UPDATE with no
+    /// classic NLRI and no MP_REACH_NLRI (for example a withdrawal-only
+    /// UPDATE) has no use for NEXT_HOP.
+    pub(crate) fn check_next_hop_without_legacy_nlri(
+        &mut self,
+        has_mp_reach: bool,
+        has_standard_nlri: bool,
+    ) {
+        if !has_mp_reach && !has_standard_nlri && self.has_attr(AttrType::NEXT_HOP) {
+            self.add_validation_warning(BgpValidationWarning::NextHopWithoutLegacyNlri);
+        }
+    }
+
     /// Add a validation warning to the attributes
     pub fn add_validation_warning(&mut self, warning: BgpValidationWarning) {
         self.validation_warnings.push(warning);
@@ -421,12 +448,29 @@ impl Attributes {
     /// When both AS_PATH and AS4_PATH are present (a 2-octet session carrying
     /// 4-octet AS numbers), the two are merged: the leading ASes come from the
     /// 2-octet AS_PATH and the trailing ASes from the 4-octet AS4_PATH.
+    /// However, when an AGGREGATOR attribute is present with an AS number
+    /// other than AS_TRANS, §4.2.3 requires AS4_AGGREGATOR and AS4_PATH to be
+    /// ignored and AS_PATH taken as the AS path information.
     /// Otherwise whichever attribute is present is returned as-is.
     pub fn effective_as_path(&self) -> Option<AsPath> {
+        const AS_TRANS: u32 = 23456;
+        let aggregator_is_as_trans =
+            self.inner
+                .iter()
+                .find_map(|attribute| match &attribute.value {
+                    AttributeValue::Aggregator { asn, .. } => Some(asn.to_u32() == AS_TRANS),
+                    _ => None,
+                });
         match (self.as_path(), self.as4_path()) {
             (None, None) => None,
             (Some(path), None) | (None, Some(path)) => Some(path.clone()),
-            (Some(path), Some(as4_path)) => Some(AsPath::merge_aspath_as4path(path, as4_path)),
+            (Some(path), Some(as4_path)) => {
+                if aggregator_is_as_trans == Some(false) {
+                    Some(path.clone())
+                } else {
+                    Some(AsPath::merge_aspath_as4path(path, as4_path))
+                }
+            }
         }
     }
 

@@ -854,12 +854,20 @@ impl Iterator for CommunitiesIter<'_> {
                     if bytes.len() >= 8 {
                         let mut chunk = &bytes[..8];
                         *bytes = &bytes[8..];
-                        return Some(MetaCommunity::Extended(
+                        let community =
                             crate::parser::bgp::attributes::parse_extended_community_one(
                                 &mut chunk,
                             )
-                            .unwrap_or(ExtendedCommunity::Raw([0u8; 8])),
-                        ));
+                            .unwrap_or(ExtendedCommunity::Raw([0u8; 8]));
+                        // RFC 10005 §4: ignore a negative Link Bandwidth community.
+                        if matches!(
+                            &community,
+                            ExtendedCommunity::LinkBandwidth(link_bandwidth)
+                                if link_bandwidth.bandwidth < 0.0
+                        ) {
+                            continue;
+                        }
+                        return Some(MetaCommunity::Extended(community));
                     }
                 }
                 ActiveCommunityAttr::Ipv6Extended(bytes) => {

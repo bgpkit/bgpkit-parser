@@ -257,8 +257,13 @@ fn wire_as_path_contains_as_set_and_confed_set() {
             BgpValidationWarning::AsPathContainsConfedSet {
                 attr_type: AttrType::AS4_PATH
             },
+            BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 1 },
         ]
     );
+    // RFC 6793 §6: the AS_CONFED_SET segment is removed from the stored path.
+    let as4_path = update_as4.attributes.as4_path().expect("AS4_PATH decoded");
+    assert_eq!(as4_path.segments.len(), 1);
+    assert!(matches!(as4_path.segments[0], AsPathSegment::AsSet(_)));
 }
 
 #[test]
@@ -1577,6 +1582,89 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             "nhc_duplicate_bgp_id",
             ValidationAction::None,
         ),
+        (
+            BgpValidationWarning::MessageHeaderConnectionNotSynchronized,
+            "message_header_connection_not_synchronized",
+            ValidationAction::SessionReset,
+        ),
+        (
+            BgpValidationWarning::MessageHeaderLengthTooLarge { length: 4097 },
+            "message_header_length_too_large",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::MessageHeaderLengthMismatch {
+                declared: 5,
+                actual: 9,
+            },
+            "message_header_length_mismatch",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::DuplicateCapability { capability_code: 2 },
+            "duplicate_capability",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::MultipleCapabilitiesParameters { parameter_count: 2 },
+            "multiple_capabilities_parameters",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::MultipleGracefulRestartCapabilities {
+                capability_count: 2,
+            },
+            "multiple_graceful_restart_capabilities",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::UnsupportedOptionalParameter { parameter_type: 99 },
+            "unsupported_optional_parameter",
+            ValidationAction::SessionReset,
+        ),
+        (
+            BgpValidationWarning::MalformedCapabilityValue { capability_code: 1 },
+            "malformed_capability_value",
+            ValidationAction::SessionReset,
+        ),
+        (
+            BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 1 },
+            "as4_path_confed_segments_discarded",
+            ValidationAction::AttributeDiscard,
+        ),
+        (
+            BgpValidationWarning::NextHopWithMpReach,
+            "next_hop_with_mp_reach",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::NextHopWithoutLegacyNlri,
+            "next_hop_without_legacy_nlri",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpMissingRequiredTlv {
+                message: "initiation",
+                tlv_type: 1,
+            },
+            "bmp_missing_required_tlv",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpRouteMirroringNoTlvs,
+            "bmp_route_mirroring_no_tlvs",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpRouteMirroringErroredPduWithoutBgpMessage,
+            "bmp_route_mirroring_errored_pdu_without_bgp_message",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpStatsReportEmpty,
+            "bmp_stats_report_empty",
+            ValidationAction::None,
+        ),
     ];
 
     let mut seen_codes = HashSet::new();
@@ -1586,13 +1674,13 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         assert!(!warning.to_string().is_empty());
         seen_codes.insert(warning.code());
     }
-    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012/8669/9252/9793/7311/10093).
-    assert_eq!(seen_codes.len(), 65);
+    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012/8669/9252/9793/7311/10093/4271/6793/4724/5492/7313/7854).
+    assert_eq!(seen_codes.len(), 80);
 
     // Every rule carries unique code and at least one RFC reference; the
     // warning's own code()/action() must agree with its static metadata.
     let rules = validation_rules();
-    assert_eq!(rules.len(), 65);
+    assert_eq!(rules.len(), 80);
     let mut rule_codes = HashSet::new();
     for rule in rules {
         assert!(

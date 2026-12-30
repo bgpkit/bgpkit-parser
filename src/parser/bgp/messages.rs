@@ -4,11 +4,14 @@ use std::convert::TryFrom;
 use std::net::Ipv4Addr;
 
 use crate::encoder::sink::{put_u16_len_slice, put_u8_len_slice, with_u16_len};
-use crate::error::{check_max, BgpValidationWarning, EncodingError, ParserError, ValidationAction};
+use crate::error::{
+    check_max, BgpValidationResult, BgpValidationWarning, EncodingError, ParserError,
+    ValidationAction,
+};
 use crate::models::capabilities::{
     AddPathCapability, BgpCapabilityType, BgpExtendedMessageCapability, BgpRoleCapability,
-    ExtendedNextHopCapability, FourOctetAsCapability, GracefulRestartCapability,
-    MultiprotocolExtensionsCapability, RouteRefreshCapability,
+    EnhancedRouteRefreshCapability, ExtendedNextHopCapability, FourOctetAsCapability,
+    GracefulRestartCapability, MultiprotocolExtensionsCapability, RouteRefreshCapability,
 };
 use crate::models::error::BgpError;
 use crate::parser::bgp::attributes::{
@@ -44,16 +47,17 @@ struct RawRouteRefreshHeader {
 
 const _: () = assert!(size_of::<RawRouteRefreshHeader>() == 4);
 
-pub(crate) fn read_and_validate_bgp_marker(data: &mut Bytes) -> Result<(), ParserError> {
+pub(crate) fn read_and_validate_bgp_marker(data: &mut Bytes) -> Result<bool, ParserError> {
     data.has_n_remaining(16)?;
 
     let mut marker = [0u8; 16];
     data.copy_to_slice(&mut marker);
     if marker != [0xFF; 16] {
         warn_on_bad_bgp_marker();
+        return Ok(true);
     }
 
-    Ok(())
+    Ok(false)
 }
 
 /// Report a BGP marker that is not 16 bytes of `0xFF` (RFC 4271 section 4.1).
@@ -138,8 +142,27 @@ pub fn parse_bgp_message(
     add_path: bool,
     asn_len: &AsnLength,
 ) -> Result<BgpMessage, ParserError> {
-    let (msg_type, mut msg_data) = read_bgp_message_header(data)?;
-    Ok(match msg_type {
+    parse_bgp_message_with_warnings(data, add_path, asn_len).map(|result| result.value)
+}
+
+/// Parse a BGP message and report the message-header validation findings that
+/// do not prevent parsing (RFC 4271 §4.1 / §6.1, RFC 4271bis §5.1 / §8.2):
+/// a Marker that is not all 0xFF, a Length above the 4096-octet base limit, and
+/// a Length that disagrees with the octets present.
+///
+/// Header framing errors that leave the message unparseable (Length below 19,
+/// an unknown message type, KEEPALIVE Length other than 19, OPEN above 4096)
+/// remain fatal [`ParserError`]s, as in [`parse_bgp_message`]. For UPDATE
+/// messages the same findings are also appended to
+/// `attributes.validation_warnings()` so record-level warning collection sees
+/// them; the returned list holds the message-header findings only.
+pub fn parse_bgp_message_with_warnings(
+    data: &mut Bytes,
+    add_path: bool,
+    asn_len: &AsnLength,
+) -> Result<BgpValidationResult<BgpMessage>, ParserError> {
+    let (msg_type, mut msg_data, warnings) = read_bgp_message_header_with_warnings(data)?;
+    let mut message = match msg_type {
         BgpMessageType::OPEN => BgpMessage::Open(parse_bgp_open_message(&mut msg_data)?),
         BgpMessageType::UPDATE => {
             BgpMessage::Update(parse_bgp_update_message(msg_data, add_path, asn_len)?)
@@ -151,7 +174,14 @@ pub fn parse_bgp_message(
         BgpMessageType::ROUTE_REFRESH => {
             BgpMessage::RouteRefresh(parse_bgp_route_refresh_message(&mut msg_data)?)
         }
-    })
+    };
+    if let BgpMessage::Update(update) = &mut message {
+        update
+            .attributes
+            .validation_warnings
+            .extend(warnings.iter().cloned());
+    }
+    Ok(BgpValidationResult::with_warnings(message, warnings))
 }
 
 /// Read and validate the BGP message header and split off the message body.
@@ -161,8 +191,18 @@ pub fn parse_bgp_message(
 pub(crate) fn read_bgp_message_header(
     data: &mut Bytes,
 ) -> Result<(BgpMessageType, Bytes), ParserError> {
+    let (msg_type, msg_data, _warnings) = read_bgp_message_header_with_warnings(data)?;
+    Ok((msg_type, msg_data))
+}
+
+fn read_bgp_message_header_with_warnings(
+    data: &mut Bytes,
+) -> Result<(BgpMessageType, Bytes, Vec<BgpValidationWarning>), ParserError> {
     data.has_n_remaining(19)?;
-    read_and_validate_bgp_marker(data)?;
+    let mut warnings = Vec::new();
+    if read_and_validate_bgp_marker(data)? {
+        warnings.push(BgpValidationWarning::MessageHeaderConnectionNotSynchronized);
+    }
 
     /*
     This 2-octet unsigned integer indicates the total length of the
@@ -202,9 +242,22 @@ pub(crate) fn read_bgp_message_header(
     // Additional validation for OPEN and KEEPALIVE messages per RFC 8654
     validate_bgp_message_length(msg_type, length)?;
 
-    let bgp_msg_length = bgp_body_length(length, data.remaining());
+    if length > 4096 && !matches!(msg_type, BgpMessageType::OPEN | BgpMessageType::KEEPALIVE) {
+        warnings.push(BgpValidationWarning::MessageHeaderLengthTooLarge { length });
+    }
+
+    let declared_body = (length as usize).saturating_sub(19);
+    let available = data.remaining();
+    if declared_body != available {
+        warnings.push(BgpValidationWarning::MessageHeaderLengthMismatch {
+            declared: declared_body,
+            actual: available,
+        });
+    }
+
+    let bgp_msg_length = bgp_body_length(length, available);
     let msg_data = data.split_to(bgp_msg_length);
-    Ok((msg_type, msg_data))
+    Ok((msg_type, msg_data, warnings))
 }
 
 /// Parse BGP ROUTE-REFRESH message.
@@ -267,6 +320,73 @@ impl BgpNotificationMessage {
         buf.put_slice(&self.data);
         buf.freeze()
     }
+}
+
+/// Parse a sequence of BGP Capability TLVs (`<Code, Length, Value>`, RFC 5492
+/// §3). Stops when fewer than two octets remain so the caller can report a
+/// trailing fragment. Used for the Capabilities optional parameter (RFC 5492)
+/// and for the Data field of an Unsupported Capability NOTIFICATION.
+pub fn parse_capability_tlvs(param_data: &mut Bytes) -> Result<Vec<Capability>, ParserError> {
+    let mut capacities = vec![];
+    while param_data.remaining() >= 2 {
+        // capability codes:
+        // https://www.iana.org/assignments/capability-codes/capability-codes.xhtml#capability-codes-2
+        let code = param_data.read_u8()?;
+        let len = param_data.read_u8()? as u16; // Capability length is ALWAYS 1 byte per RFC 5492
+
+        let capability_data = param_data.read_n_bytes(len as usize)?;
+        let capability_type = BgpCapabilityType::from(code);
+
+        // Parse specific capability types with fallback to raw bytes
+        macro_rules! parse_capability {
+            ($parser:path, $variant:ident) => {
+                match $parser(Bytes::from(capability_data.clone())) {
+                    Ok(parsed) => CapabilityValue::$variant(parsed),
+                    Err(_) => CapabilityValue::Raw(capability_data),
+                }
+            };
+        }
+
+        let capability_value = match capability_type {
+            BgpCapabilityType::MULTIPROTOCOL_EXTENSIONS_FOR_BGP_4 => {
+                parse_capability!(
+                    MultiprotocolExtensionsCapability::parse,
+                    MultiprotocolExtensions
+                )
+            }
+            BgpCapabilityType::ROUTE_REFRESH_CAPABILITY_FOR_BGP_4 => {
+                parse_capability!(RouteRefreshCapability::parse, RouteRefresh)
+            }
+            BgpCapabilityType::EXTENDED_NEXT_HOP_ENCODING => {
+                parse_capability!(ExtendedNextHopCapability::parse, ExtendedNextHop)
+            }
+            BgpCapabilityType::GRACEFUL_RESTART_CAPABILITY => {
+                parse_capability!(GracefulRestartCapability::parse, GracefulRestart)
+            }
+            BgpCapabilityType::SUPPORT_FOR_4_OCTET_AS_NUMBER_CAPABILITY => {
+                parse_capability!(FourOctetAsCapability::parse, FourOctetAs)
+            }
+            BgpCapabilityType::ADD_PATH_CAPABILITY => {
+                parse_capability!(AddPathCapability::parse, AddPath)
+            }
+            BgpCapabilityType::BGP_ROLE => {
+                parse_capability!(BgpRoleCapability::parse, BgpRole)
+            }
+            BgpCapabilityType::BGP_EXTENDED_MESSAGE => {
+                parse_capability!(BgpExtendedMessageCapability::parse, BgpExtendedMessage)
+            }
+            BgpCapabilityType::ENHANCED_ROUTE_REFRESH_CAPABILITY => {
+                parse_capability!(EnhancedRouteRefreshCapability::parse, EnhancedRouteRefresh)
+            }
+            _ => CapabilityValue::Raw(capability_data),
+        };
+
+        capacities.push(Capability {
+            ty: capability_type,
+            value: capability_value,
+        });
+    }
+    Ok(capacities)
 }
 
 /// Parse BGP OPEN message.
@@ -392,70 +512,11 @@ pub fn parse_bgp_open_message(input: &mut Bytes) -> Result<BgpOpenMessage, Parse
 
         let param_value = match param_type {
             2 => {
-                let mut capacities = vec![];
-
                 // Split off only the bytes for this parameter to avoid consuming other parameters
                 input.has_n_remaining(param_len as usize)?;
                 let mut param_data = input.split_to(param_len as usize);
 
-                while param_data.remaining() >= 2 {
-                    // capability codes:
-                    // https://www.iana.org/assignments/capability-codes/capability-codes.xhtml#capability-codes-2
-                    let code = param_data.read_u8()?;
-                    let len = param_data.read_u8()? as u16; // Capability length is ALWAYS 1 byte per RFC 5492
-
-                    let capability_data = param_data.read_n_bytes(len as usize)?;
-                    let capability_type = BgpCapabilityType::from(code);
-
-                    // Parse specific capability types with fallback to raw bytes
-                    macro_rules! parse_capability {
-                        ($parser:path, $variant:ident) => {
-                            match $parser(Bytes::from(capability_data.clone())) {
-                                Ok(parsed) => CapabilityValue::$variant(parsed),
-                                Err(_) => CapabilityValue::Raw(capability_data),
-                            }
-                        };
-                    }
-
-                    let capability_value = match capability_type {
-                        BgpCapabilityType::MULTIPROTOCOL_EXTENSIONS_FOR_BGP_4 => {
-                            parse_capability!(
-                                MultiprotocolExtensionsCapability::parse,
-                                MultiprotocolExtensions
-                            )
-                        }
-                        BgpCapabilityType::ROUTE_REFRESH_CAPABILITY_FOR_BGP_4 => {
-                            parse_capability!(RouteRefreshCapability::parse, RouteRefresh)
-                        }
-                        BgpCapabilityType::EXTENDED_NEXT_HOP_ENCODING => {
-                            parse_capability!(ExtendedNextHopCapability::parse, ExtendedNextHop)
-                        }
-                        BgpCapabilityType::GRACEFUL_RESTART_CAPABILITY => {
-                            parse_capability!(GracefulRestartCapability::parse, GracefulRestart)
-                        }
-                        BgpCapabilityType::SUPPORT_FOR_4_OCTET_AS_NUMBER_CAPABILITY => {
-                            parse_capability!(FourOctetAsCapability::parse, FourOctetAs)
-                        }
-                        BgpCapabilityType::ADD_PATH_CAPABILITY => {
-                            parse_capability!(AddPathCapability::parse, AddPath)
-                        }
-                        BgpCapabilityType::BGP_ROLE => {
-                            parse_capability!(BgpRoleCapability::parse, BgpRole)
-                        }
-                        BgpCapabilityType::BGP_EXTENDED_MESSAGE => {
-                            parse_capability!(
-                                BgpExtendedMessageCapability::parse,
-                                BgpExtendedMessage
-                            )
-                        }
-                        _ => CapabilityValue::Raw(capability_data),
-                    };
-
-                    capacities.push(Capability {
-                        ty: capability_type,
-                        value: capability_value,
-                    });
-                }
+                let capacities = parse_capability_tlvs(&mut param_data)?;
                 if param_data.remaining() != 0 {
                     return Err(ParserError::ParseError(format!(
                         "BGP OPEN capability parameter has {} trailing byte(s)",
@@ -502,6 +563,7 @@ fn encode_bgp_open_param_value(param: &OptParam) -> Result<Bytes, EncodingError>
                 let encoded_value = match &cap.value {
                     CapabilityValue::MultiprotocolExtensions(mp) => mp.encode(),
                     CapabilityValue::RouteRefresh(rr) => rr.encode(),
+                    CapabilityValue::EnhancedRouteRefresh(err) => err.encode(),
                     CapabilityValue::ExtendedNextHop(enh) => enh.encode(),
                     CapabilityValue::GracefulRestart(gr) => gr.encode(),
                     CapabilityValue::FourOctetAs(foa) => foa.encode(),
@@ -660,6 +722,18 @@ pub fn parse_bgp_update_message(
     let has_only_mp_reach_nlri =
         attributes.has_attr(AttrType::MP_REACHABLE_NLRI) && !announced_bytes_present;
     attributes.check_next_hop_with_only_mp_reach(has_only_mp_reach_nlri);
+    // RFC 4271bis §7.1.1: an UPDATE carrying MP_REACH_NLRI MUST NOT carry
+    // NEXT_HOP at all; report the mixed MP_REACH + classic NLRI case as well.
+    attributes.check_next_hop_with_mp_reach(
+        attributes.has_attr(AttrType::MP_REACHABLE_NLRI),
+        announced_bytes_present,
+    );
+    // RFC 4271bis §13.3.3: NEXT_HOP is only meaningful with the legacy IPv4
+    // encoding, so flag it when neither classic NLRI nor MP_REACH_NLRI exists.
+    attributes.check_next_hop_without_legacy_nlri(
+        attributes.has_attr(AttrType::MP_REACHABLE_NLRI),
+        announced_bytes_present,
+    );
 
     // Sender-side conformance check: an UPDATE should carry at most one NLRI
     // carrier (WITHDRAWN ROUTES, classic NLRI, MP_REACH_NLRI, or MP_UNREACH_NLRI).
@@ -889,6 +963,35 @@ impl BgpUpdateMessage {
 
         bytes.extend(encode_nlri_prefixes(&self.announced_prefixes));
         Ok(bytes.freeze())
+    }
+
+    /// Strongest conformant receiver action for this UPDATE (RFC 4271bis
+    /// §8.4.3.2 missing-NLRI escalation on top of RFC 7606 §3(h)).
+    ///
+    /// When an UPDATE carries path attributes other than MP_UNREACH_NLRI but
+    /// encodes no reachable NLRI, the NLRI may have been truncated or lost; any
+    /// encountered error whose action is not `AttributeDiscard` (or `None`)
+    /// therefore escalates to `SessionReset`.
+    pub fn aggregate_validation_action(&self) -> ValidationAction {
+        let action = self.attributes.aggregate_validation_action();
+        if matches!(
+            action,
+            ValidationAction::None | ValidationAction::AttributeDiscard
+        ) {
+            return action;
+        }
+        let has_other_attributes = self
+            .attributes
+            .inner
+            .iter()
+            .any(|attribute| !matches!(attribute.value, AttributeValue::MpUnreachNlri(_)));
+        let has_reachable_nlri = !self.announced_prefixes.is_empty()
+            || self.attributes.has_attr(AttrType::MP_REACHABLE_NLRI);
+        if has_other_attributes && !has_reachable_nlri {
+            ValidationAction::SessionReset
+        } else {
+            action
+        }
     }
 
     /// Check if this is an end-of-rib message.

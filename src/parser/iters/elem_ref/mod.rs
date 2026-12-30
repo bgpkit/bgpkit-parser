@@ -1194,6 +1194,9 @@ mod wire_parity_tests {
 
     #[test]
     fn empty_as_path_segment() {
+        // RFC 4271 §4.3: the path segment value field contains one or more AS
+        // numbers, so a zero-length segment is malformed and the AS_PATH is
+        // discarded. Both walks must agree on the result.
         let attributes: Vec<u8> = [origin_igp(), as_path_with_empty_segment(), next_hop()].concat();
         let wire = mrt(
             Bgp4MpType::MessageAs4,
@@ -1208,10 +1211,8 @@ mod wire_parity_tests {
         assert_eq!(elems.len(), 1);
         let rendered = elems[0].as_path.as_ref().map(|path| path.to_string());
         assert!(
-            rendered
-                .as_deref()
-                .is_some_and(|path| path.contains(" 3356 174")),
-            "as_path was {rendered:?}"
+            rendered.is_none(),
+            "malformed AS_PATH must be discarded, got {rendered:?}"
         );
     }
 

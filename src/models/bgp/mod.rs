@@ -25,8 +25,8 @@ pub use tunnel_encap::*;
 use crate::models::network::*;
 use capabilities::{
     AddPathCapability, BgpCapabilityType, BgpExtendedMessageCapability, BgpRoleCapability,
-    ExtendedNextHopCapability, FourOctetAsCapability, GracefulRestartCapability,
-    MultiprotocolExtensionsCapability, RouteRefreshCapability,
+    EnhancedRouteRefreshCapability, ExtendedNextHopCapability, FourOctetAsCapability,
+    GracefulRestartCapability, MultiprotocolExtensionsCapability, RouteRefreshCapability,
 };
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use std::net::Ipv4Addr;
@@ -129,6 +129,31 @@ impl BgpRouteRefreshMessage {
             }
         }
         warnings
+    }
+
+    /// Build the NOTIFICATION a conformant receiver sends for an invalid-length
+    /// BoRR/EoRR ROUTE-REFRESH message (RFC 7313 §5): error code 7 (ROUTE-REFRESH
+    /// Message Error), subcode 1 (Invalid Message Length), with the complete
+    /// 19-octet-header ROUTE-REFRESH message in the Data field.
+    ///
+    /// Returns `None` for a valid-length message or a subtype other than 1 or 2.
+    pub fn invalid_length_notification(&self) -> Option<BgpNotificationMessage> {
+        if !matches!(self.subtype, 1 | 2) || self.data.is_empty() {
+            return None;
+        }
+        let length = 19 + 4 + self.data.len();
+        let mut data = Vec::with_capacity(length);
+        data.extend_from_slice(&[0xFF; 16]);
+        data.extend_from_slice(&(length as u16).to_be_bytes());
+        data.push(BgpMessageType::ROUTE_REFRESH as u8);
+        data.extend_from_slice(&self.afi.to_be_bytes());
+        data.push(self.subtype);
+        data.push(self.safi);
+        data.extend_from_slice(&self.data);
+        Some(BgpNotificationMessage {
+            error: BgpError::RouteFreshError(RouteRefreshError::INVALID_MESSAGE_LENGTH),
+            data,
+        })
     }
 }
 
@@ -263,7 +288,93 @@ impl BgpOpenMessage {
                 warnings.push(BgpValidationWarning::ConflictingRoleCapabilities { roles });
             }
         }
+
+        // RFC 4271bis §8.3 / RFC 4271 §6.2: an optional parameter type other
+        // than Capabilities (2) is an unrecognized parameter. RFC 9072's
+        // extended-length marker (255) is consumed before this list only in
+        // the first position, so a later type-255 parameter lands here too.
+        let mut capabilities_parameter_count = 0usize;
+        let mut capability_instances: Vec<(u8, &Capability)> = Vec::new();
+        for param in &self.opt_params {
+            if param.param_type != 2 {
+                warnings.push(BgpValidationWarning::UnsupportedOptionalParameter {
+                    parameter_type: param.param_type,
+                });
+                continue;
+            }
+            capabilities_parameter_count += 1;
+            if let ParamValue::Capacities(capabilities) = &param.param_value {
+                for capability in capabilities {
+                    capability_instances.push((capability.ty.into(), capability));
+                }
+            }
+        }
+        // RFC 4271bis §5.2.2.1: the Capabilities Optional Parameter MUST occur
+        // only once; receivers must accept multiple instances.
+        if capabilities_parameter_count > 1 {
+            warnings.push(BgpValidationWarning::MultipleCapabilitiesParameters {
+                parameter_count: capabilities_parameter_count,
+            });
+        }
+
+        // RFC 4271 §6.2 / RFC 4271bis §8.3: a recognized capability whose value
+        // failed typed decoding is retained raw and reported as malformed.
+        for (code, capability) in &capability_instances {
+            if matches!(capability.value, CapabilityValue::Raw(_))
+                && matches!(*code, 1 | 2 | 5 | 6 | 64 | 65 | 69 | 70)
+            {
+                warnings.push(BgpValidationWarning::MalformedCapabilityValue {
+                    capability_code: *code,
+                });
+            }
+        }
+
+        // RFC 4724 §3: at most one Graceful Restart capability (code 64).
+        let graceful_restart_count = capability_instances
+            .iter()
+            .filter(|(code, _)| *code == u8::from(BgpCapabilityType::GRACEFUL_RESTART_CAPABILITY))
+            .count();
+        if graceful_restart_count > 1 {
+            warnings.push(BgpValidationWarning::MultipleGracefulRestartCapabilities {
+                capability_count: graceful_restart_count,
+            });
+        }
+
+        // RFC 4271bis §5.2.2.1: identical capability instances (same code,
+        // length and value) SHOULD NOT be repeated. Codes 9, 64 and 69 have
+        // dedicated duplicate rules above and below.
+        let mut duplicate_reported: Vec<u8> = Vec::new();
+        for (index, (code, capability)) in capability_instances.iter().enumerate() {
+            if matches!(*code, 9 | 64 | 69) || duplicate_reported.contains(code) {
+                continue;
+            }
+            let repeated = capability_instances[..index]
+                .iter()
+                .any(|(other_code, other)| other_code == code && other.value == capability.value);
+            if repeated {
+                duplicate_reported.push(*code);
+                warnings.push(BgpValidationWarning::DuplicateCapability {
+                    capability_code: *code,
+                });
+            }
+        }
         warnings
+    }
+
+    /// Effective peer AS number per RFC 6793 §4.1: the AS number in the
+    /// 4-octet AS capability (code 65) value when present, otherwise the
+    /// 2-octet My AS field of the OPEN message.
+    pub fn effective_asn(&self) -> Asn {
+        for param in &self.opt_params {
+            if let ParamValue::Capacities(capabilities) = &param.param_value {
+                for capability in capabilities {
+                    if let CapabilityValue::FourOctetAs(capability) = &capability.value {
+                        return Asn::new_32bit(capability.asn);
+                    }
+                }
+            }
+        }
+        self.asn
     }
 }
 
@@ -302,6 +413,8 @@ pub enum CapabilityValue {
     MultiprotocolExtensions(MultiprotocolExtensionsCapability),
     /// Route Refresh capability - RFC 2918
     RouteRefresh(RouteRefreshCapability),
+    /// Enhanced Route Refresh capability - RFC 7313
+    EnhancedRouteRefresh(EnhancedRouteRefreshCapability),
     /// Extended Next Hop capability - RFC 8950, Section 3
     ExtendedNextHop(ExtendedNextHopCapability),
     /// Graceful Restart capability - RFC 4724
@@ -370,6 +483,31 @@ pub struct BgpUpdateMessage {
 pub struct BgpNotificationMessage {
     pub error: BgpError,
     pub data: Vec<u8>,
+}
+
+impl BgpNotificationMessage {
+    /// Decode the Data field of an Unsupported Capability NOTIFICATION (OPEN
+    /// Message Error code 2, subcode 7) as the list of Capability TLVs that
+    /// caused the notification (RFC 5492 §3, §5).
+    ///
+    /// Returns `Ok(None)` when this NOTIFICATION carries another error
+    /// code/subcode, and `Err` when the Data field is not a well-formed
+    /// capability list.
+    #[cfg(feature = "parser")]
+    pub fn unsupported_capabilities(&self) -> Result<Option<Vec<Capability>>, crate::ParserError> {
+        if self.error.get_codes() != (2, 7) {
+            return Ok(None);
+        }
+        let mut data = bytes::Bytes::from(self.data.clone());
+        let capabilities = crate::parser::bgp::messages::parse_capability_tlvs(&mut data)?;
+        if !data.is_empty() {
+            return Err(crate::ParserError::ParseError(format!(
+                "NOTIFICATION capability data has {} trailing byte(s)",
+                data.len()
+            )));
+        }
+        Ok(Some(capabilities))
+    }
 }
 
 #[cfg(test)]

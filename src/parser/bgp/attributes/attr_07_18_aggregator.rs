@@ -3,7 +3,6 @@ use crate::models::*;
 use crate::parser::ReadUtils;
 use crate::ParserError;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use log::warn;
 use std::net::IpAddr;
 
 /// Parse aggregator attribute.
@@ -32,10 +31,13 @@ pub fn parse_aggregator(
         }
     };
     if asn_len_found != *asn_len {
-        warn!(
-            "Aggregator attribute with ASN length set to {:?} but found {:?} (parsing Aggregator attribute)",
+        // RFC 4271bis §8.4.5.8: an AGGREGATOR length that does not match the
+        // negotiated AS number width (6 for 2-octet, 8 for 4-octet) makes the
+        // attribute malformed (attribute discard).
+        return Err(ParserError::ParseError(format!(
+            "Aggregator attribute with ASN length set to {:?} but found {:?}",
             asn_len, asn_len_found
-        );
+        )));
     }
     let asn = input.read_asn(asn_len_found)?;
 
