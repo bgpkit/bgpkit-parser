@@ -340,13 +340,11 @@ pub fn parse_capability_tlvs(param_data: &mut Bytes) -> Result<Vec<Capability>, 
 
         // Parse recognized capability types through the shared dispatch helper
         // with fallback to raw bytes.
-        let capability_value = match crate::models::capabilities::parse_known_capability(
-            code,
-            Bytes::from(capability_data.clone()),
-        ) {
-            Some(Ok(parsed)) => parsed,
-            _ => CapabilityValue::Raw(capability_data),
-        };
+        let capability_value =
+            match crate::models::capabilities::parse_known_capability(code, &capability_data) {
+                Some(Ok(parsed)) => parsed,
+                _ => CapabilityValue::Raw(capability_data),
+            };
 
         capacities.push(Capability {
             ty: capability_type,

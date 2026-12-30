@@ -1113,12 +1113,15 @@ pub fn parse_attributes(
     // The wire walker already recorded every attribute type code in `attr_mask`,
     // so the post-parse family/NHC/community checks run only for attribute types
     // that are present instead of rescanning `inner` on every parsed message.
-    let mask0 = attr_mask[0];
     let has_attr = |ty: AttrType| {
-        let code = u8::from(ty);
-        code < 64 && (mask0 & (1u64 << code)) != 0
+        let code = u8::from(ty) as usize;
+        (attr_mask[code / 64] & (1u64 << (code % 64))) != 0
     };
-    if has_attr(AttrType::BGP_DOMAIN_PATH) {
+    if has_attr(AttrType::BGP_DOMAIN_PATH)
+        && inner
+            .iter()
+            .any(|attribute| matches!(attribute.value, AttributeValue::DomainPath(_)))
+    {
         let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
         let families = DomainPathFamilies::from_attributes(&inner, declared);
         if let Some(warning) = domain_path_family_warning(families) {

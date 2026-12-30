@@ -376,9 +376,7 @@ impl BgpOpenMessage {
         // are not malformed and are not reported.
         for (code, capability) in &capability_instances {
             if let CapabilityValue::Raw(data) = &capability.value {
-                if matches!(*code, 1 | 2 | 5 | 6 | 7 | 9 | 64 | 65 | 69 | 70 | 71)
-                    && capabilities::capability_raw_is_malformed(*code, data)
-                {
+                if capabilities::capability_raw_is_malformed(*code, data) {
                     warnings.push(BgpValidationWarning::MalformedCapabilityValue {
                         capability_code: *code,
                     });

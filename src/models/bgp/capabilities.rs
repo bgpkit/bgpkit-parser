@@ -32,13 +32,17 @@ pub(crate) fn capability_raw_is_malformed(_code: u8, _data: &[u8]) -> bool {
 }
 
 /// Parse one recognized capability value from its raw bytes. Returns `None`
-/// for unrecognized capability codes. Shared by the OPEN message walker and
-/// the raw-capability malformedness check so both use the same dispatch.
+/// for unrecognized capability codes without copying the value. Shared by the
+/// OPEN message walker and the raw-capability malformedness check.
 #[cfg(feature = "parser")]
 pub(crate) fn parse_known_capability(
     code: u8,
-    data: Bytes,
+    data: &[u8],
 ) -> Option<Result<CapabilityValue, ParserError>> {
+    if !matches!(code, 1 | 2 | 5 | 6 | 7 | 9 | 64 | 65 | 69 | 70 | 71) {
+        return None;
+    }
+    let data = Bytes::copy_from_slice(data);
     let parsed = match code {
         1 => MultiprotocolExtensionsCapability::parse(data)
             .map(CapabilityValue::MultiprotocolExtensions),
@@ -62,7 +66,7 @@ pub(crate) fn parse_known_capability(
 
 #[cfg(feature = "parser")]
 pub(crate) fn capability_raw_is_malformed(code: u8, data: &[u8]) -> bool {
-    match parse_known_capability(code, Bytes::copy_from_slice(data)) {
+    match parse_known_capability(code, data) {
         Some(Ok(_)) | Some(Err(ParserError::Unsupported(_))) | None => false,
         Some(Err(_)) => true,
     }
