@@ -11,9 +11,18 @@
 //! `validation_rules()` metadata and the tests join by id.
 
 mod common;
+mod rfc10005;
 mod rfc10093;
+mod rfc4271;
+mod rfc4271bis;
+mod rfc4724;
+mod rfc5492;
+mod rfc6396;
+mod rfc6793;
 mod rfc7311;
+mod rfc7313;
 mod rfc7607;
+mod rfc7854;
 mod rfc8669;
 mod rfc8955;
 mod rfc8956;

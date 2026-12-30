@@ -1,0 +1,488 @@
+//! Wire-level tests for RFC 4271bis message-header, OPEN/capability,
+//! AS_PATH/AS4_PATH, NEXT_HOP and missing-NLRI handling.
+
+use super::common::*;
+use bgpkit_parser::error::{BgpValidationWarning, ValidationAction};
+use bgpkit_parser::models::*;
+use bgpkit_parser::parser::bgp::messages::{
+    parse_bgp_message_with_warnings, parse_bgp_update_message,
+};
+use bytes::Bytes;
+
+fn parse_open_body(body: &[u8]) -> BgpOpenMessage {
+    let wire = bgp_message_wire(BgpMessageType::OPEN, body);
+    let mut bytes = Bytes::from(wire);
+    match bgpkit_parser::parser::bgp::messages::parse_bgp_message(
+        &mut bytes,
+        false,
+        &AsnLength::Bits16,
+    )
+    .unwrap()
+    {
+        BgpMessage::Open(open) => open,
+        other => panic!("expected OPEN, got {other:?}"),
+    }
+}
+
+fn message_wire(marker: [u8; 16], length: u16, msg_type: u8, body: &[u8]) -> Vec<u8> {
+    let mut wire = marker.to_vec();
+    wire.extend_from_slice(&length.to_be_bytes());
+    wire.push(msg_type);
+    wire.extend_from_slice(body);
+    wire
+}
+
+fn update_with_attrs(attrs: &[u8], announced: &[u8]) -> BgpUpdateMessage {
+    parse_bgp_update_message(
+        Bytes::from(update_body(&[], attrs, announced)),
+        false,
+        &AsnLength::Bits32,
+    )
+    .expect("UPDATE parses")
+}
+
+fn next_hop_attr(ip: [u8; 4]) -> Vec<u8> {
+    let mut attr = vec![0x40, 0x03, 0x04];
+    attr.extend_from_slice(&ip);
+    attr
+}
+
+fn update_with_as4_path(as4_path_value: &[u8]) -> BgpUpdateMessage {
+    let mut attrs = vec![
+        0x40, 0x01, 0x01, 0x00, // ORIGIN = IGP
+        0x40, 0x02, 0x04, 0x02, 0x01, 0x5b, 0xa0, // AS_PATH (2-octet) = [23456]
+    ];
+    attrs.extend_from_slice(&next_hop_attr([192, 0, 2, 254]));
+    attrs.extend_from_slice(&attr(0xc0, 0x11, as4_path_value));
+    parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[24, 203, 0, 113])),
+        false,
+        &AsnLength::Bits16,
+    )
+    .expect("UPDATE parses")
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4271bis §5.1 message header
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rfc4271bis_5_1_4_bad_marker_reports_connection_not_synchronized() {
+    let wire = message_wire([0x00; 16], 19, BgpMessageType::KEEPALIVE as u8, &[]);
+    let mut bytes = Bytes::from(wire);
+    let result = parse_bgp_message_with_warnings(&mut bytes, false, &AsnLength::Bits32).unwrap();
+    assert_eq!(result.value, BgpMessage::KeepAlive);
+    assert_eq!(
+        result.warnings,
+        vec![BgpValidationWarning::MessageHeaderConnectionNotSynchronized]
+    );
+    assert_eq!(
+        result.warnings[0].code(),
+        "message_header_connection_not_synchronized"
+    );
+    assert_eq!(result.warnings[0].action(), ValidationAction::SessionReset);
+
+    // Control: the standard all-0xFF marker is clean.
+    let wire = message_wire([0xFF; 16], 19, BgpMessageType::KEEPALIVE as u8, &[]);
+    let mut bytes = Bytes::from(wire);
+    let result = parse_bgp_message_with_warnings(&mut bytes, false, &AsnLength::Bits32).unwrap();
+    assert!(result.warnings.is_empty());
+}
+
+#[test]
+fn rfc4271bis_5_1_5_message_length_above_4096_is_flagged() {
+    let body = update_body(&[], &[], &[]);
+    let wire = message_wire([0xFF; 16], 4097, BgpMessageType::UPDATE as u8, &body);
+    let mut bytes = Bytes::from(wire);
+    let result = parse_bgp_message_with_warnings(&mut bytes, false, &AsnLength::Bits32).unwrap();
+    assert!(matches!(result.value, BgpMessage::Update(_)));
+    assert!(result
+        .warnings
+        .contains(&BgpValidationWarning::MessageHeaderLengthTooLarge { length: 4097 }));
+    assert!(result
+        .warnings
+        .iter()
+        .any(|w| matches!(w, BgpValidationWarning::MessageHeaderLengthMismatch { .. })));
+
+    // Control: a 4096-octet message is within the base limit.
+    let wire = update_message_wire(&[], &[], &[]);
+    let mut bytes = Bytes::from(wire);
+    let result = parse_bgp_message_with_warnings(&mut bytes, false, &AsnLength::Bits32).unwrap();
+    assert!(!result
+        .warnings
+        .iter()
+        .any(|w| matches!(w, BgpValidationWarning::MessageHeaderLengthTooLarge { .. })));
+}
+
+#[test]
+fn rfc4271bis_5_1_6_length_mismatch_is_flagged() {
+    let body = update_body(&[], &[], &[]);
+    // Declared length (24) is 1 octet larger than the 23-octet message present.
+    let wire = message_wire([0xFF; 16], 24, BgpMessageType::UPDATE as u8, &body);
+    let mut bytes = Bytes::from(wire);
+    let result = parse_bgp_message_with_warnings(&mut bytes, false, &AsnLength::Bits32).unwrap();
+    assert!(matches!(result.value, BgpMessage::Update(_)));
+    assert_eq!(
+        result.warnings,
+        vec![BgpValidationWarning::MessageHeaderLengthMismatch {
+            declared: 5,
+            actual: 4
+        }]
+    );
+
+    // Control: matching length produces no finding.
+    let wire = update_message_wire(&[], &[], &[]);
+    let mut bytes = Bytes::from(wire);
+    let result = parse_bgp_message_with_warnings(&mut bytes, false, &AsnLength::Bits32).unwrap();
+    assert!(result.warnings.is_empty());
+}
+
+#[test]
+fn rfc4271bis_8_2_71_bad_marker_reports_connection_not_synchronized() {
+    let wire = message_wire([0x00; 16], 19, BgpMessageType::KEEPALIVE as u8, &[]);
+    let mut bytes = Bytes::from(wire);
+    let result = parse_bgp_message_with_warnings(&mut bytes, false, &AsnLength::Bits32).unwrap();
+    assert_eq!(result.value, BgpMessage::KeepAlive);
+    assert_eq!(
+        result.warnings,
+        vec![BgpValidationWarning::MessageHeaderConnectionNotSynchronized]
+    );
+    assert_eq!(result.warnings[0].action(), ValidationAction::SessionReset);
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4271bis §5.2.2 capabilities
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rfc4271bis_5_2_2_1_16_duplicate_capability_is_flagged() {
+    let params = capabilities_param(&[&[65, 4, 0, 0, 0xfd, 0xe8], &[2, 0], &[2, 0]]);
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert_eq!(
+        open.validation_warnings(),
+        vec![BgpValidationWarning::DuplicateCapability { capability_code: 2 }]
+    );
+    assert_eq!(
+        open.validation_warnings()[0].action(),
+        ValidationAction::None
+    );
+
+    // Control: a single Route Refresh capability is clean.
+    let params = capabilities_param(&[&[65, 4, 0, 0, 0xfd, 0xe8], &[2, 0]]);
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert!(open.validation_warnings().is_empty());
+}
+
+#[test]
+fn rfc4271bis_5_2_2_1_18_multiple_capabilities_parameters_are_flagged() {
+    let mut params = capabilities_param(&[&[65, 4, 0, 0, 0xfd, 0xe8]]);
+    params.extend_from_slice(&capabilities_param(&[&[2, 0]]));
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert_eq!(
+        open.validation_warnings(),
+        vec![BgpValidationWarning::MultipleCapabilitiesParameters { parameter_count: 2 }]
+    );
+
+    // Control: a single Capabilities parameter is clean.
+    let params = capabilities_param(&[&[65, 4, 0, 0, 0xfd, 0xe8], &[2, 0]]);
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert!(open.validation_warnings().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4271bis §7 / §8 error handling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rfc4271bis_7_1_1_43_next_hop_with_mp_reach_is_flagged() {
+    let mut attrs = mp_reach_attr(
+        2,
+        1,
+        &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        &[32, 0x20, 0x01, 0x0d, 0xb8],
+    );
+    attrs.extend_from_slice(&origin_as_path_attrs());
+    attrs.extend_from_slice(&next_hop_attr([192, 0, 2, 254]));
+    let update = update_with_attrs(&attrs, &[24, 203, 0, 113]);
+    let warnings = update.attributes.validation_warnings();
+    assert!(warnings.contains(&BgpValidationWarning::NextHopWithMpReach));
+
+    // Control: MP_REACH + classic NLRI without NEXT_HOP has no such finding.
+    let mut attrs = mp_reach_attr(
+        2,
+        1,
+        &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        &[32, 0x20, 0x01, 0x0d, 0xb8],
+    );
+    attrs.extend_from_slice(&origin_as_path_attrs());
+    let update = update_with_attrs(&attrs, &[24, 203, 0, 113]);
+    assert!(!update
+        .attributes
+        .validation_warnings()
+        .contains(&BgpValidationWarning::NextHopWithMpReach));
+}
+
+#[test]
+fn rfc4271bis_8_3_79_unknown_optional_parameter_is_flagged() {
+    let params = [0x63, 0x01, 0x00];
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert_eq!(
+        open.validation_warnings(),
+        vec![BgpValidationWarning::UnsupportedOptionalParameter { parameter_type: 99 }]
+    );
+    assert_eq!(
+        open.validation_warnings()[0].action(),
+        ValidationAction::SessionReset
+    );
+    // Preserved for round-trip.
+    let ParamValue::Raw(raw) = &open.opt_params[0].param_value else {
+        panic!("expected raw parameter");
+    };
+    assert_eq!(raw, &vec![0x00]);
+
+    // Control: a Capabilities parameter is recognized.
+    let params = capabilities_param(&[&[2, 0]]);
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert!(open.validation_warnings().is_empty());
+}
+
+#[test]
+fn rfc4271bis_8_3_80_later_type_255_parameter_is_unrecognized() {
+    let mut params = capabilities_param(&[&[2, 0]]);
+    params.extend_from_slice(&[0xff, 0x01, 0x00]);
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert_eq!(
+        open.validation_warnings(),
+        vec![BgpValidationWarning::UnsupportedOptionalParameter {
+            parameter_type: 255
+        }]
+    );
+}
+
+#[test]
+fn rfc4271bis_8_3_81_malformed_recognized_capability_is_flagged() {
+    let params = capabilities_param(&[&[1, 3, 0x00, 0x01, 0x01]]);
+    let body = open_body_with(4, 65000, 180, [192, 0, 2, 1], &params);
+    let open = parse_open_body(&body);
+    assert_eq!(
+        open.validation_warnings(),
+        vec![BgpValidationWarning::MalformedCapabilityValue { capability_code: 1 }]
+    );
+    assert_eq!(
+        open.validation_warnings()[0].action(),
+        ValidationAction::SessionReset
+    );
+    let ParamValue::Capacities(caps) = &open.opt_params[0].param_value else {
+        panic!("expected capabilities");
+    };
+    assert!(matches!(caps[0].value, CapabilityValue::Raw(_)));
+    // Lossless: raw bytes round-trip.
+    assert_eq!(open.encode().unwrap(), Bytes::from(body));
+
+    // Control: valid Multiprotocol Extensions capability is clean.
+    let params = capabilities_param(&[&[1, 4, 0x00, 0x02, 0x00, 0x01]]);
+    let open = parse_open_body(&open_body_with(4, 65000, 180, [192, 0, 2, 1], &params));
+    assert!(open.validation_warnings().is_empty());
+}
+
+#[test]
+fn rfc4271bis_8_4_3_2_91_missing_nlri_escalates_to_session_reset() {
+    // ORIGIN + AS_PATH + malformed MED (length 3), no reachable NLRI.
+    let mut attrs = origin_as_path_attrs();
+    attrs.extend_from_slice(&[0x80, 0x04, 0x03, 0x00, 0x00, 0x01]);
+    let update = update_with_attrs(&attrs, &[]);
+    assert!(update
+        .attributes
+        .validation_warnings()
+        .iter()
+        .any(|w| w.action() == ValidationAction::TreatAsWithdraw));
+    assert_eq!(
+        update.aggregate_validation_action(),
+        ValidationAction::SessionReset
+    );
+
+    // Control: the same malformed MED with reachable NLRI stays treat-as-withdraw.
+    let mut attrs = origin_as_path_attrs();
+    attrs.extend_from_slice(&next_hop_attr([192, 0, 2, 254]));
+    attrs.extend_from_slice(&[0x80, 0x04, 0x03, 0x00, 0x00, 0x01]);
+    let update = update_with_attrs(&attrs, &[24, 203, 0, 113]);
+    assert_eq!(
+        update.aggregate_validation_action(),
+        ValidationAction::TreatAsWithdraw
+    );
+}
+
+#[test]
+fn rfc4271bis_8_4_5_4_105_zero_count_as_path_segment_is_malformed() {
+    let mut attrs = vec![0x40, 0x01, 0x01, 0x00];
+    attrs.extend_from_slice(&[0x40, 0x02, 0x02, 0x02, 0x00]);
+    attrs.extend_from_slice(&next_hop_attr([192, 0, 2, 254]));
+    let update = update_with_attrs(&attrs, &[24, 203, 0, 113]);
+    let warning = update
+        .attributes
+        .validation_warnings()
+        .iter()
+        .find(|w| matches!(w, BgpValidationWarning::MalformedAsPath { .. }))
+        .expect("MalformedAsPath warning");
+    assert_eq!(warning.action(), ValidationAction::TreatAsWithdraw);
+    assert!(matches!(
+        update.attributes.get_attr(AttrType::AS_PATH).unwrap().value,
+        AttributeValue::Raw(_)
+    ));
+
+    // Control: a one-ASN AS_SEQUENCE is clean.
+    let mut attrs = vec![0x40, 0x01, 0x01, 0x00];
+    attrs.extend_from_slice(&[0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0]);
+    attrs.extend_from_slice(&next_hop_attr([192, 0, 2, 254]));
+    let update = update_with_attrs(&attrs, &[24, 203, 0, 113]);
+    assert!(update.attributes.validation_warnings().is_empty());
+}
+
+#[test]
+fn rfc4271bis_8_4_5_8_112_aggregator_width_must_match_session() {
+    // 6-octet AGGREGATOR parsed with a 4-octet-capability session.
+    let mut attrs = vec![0x40, 0x01, 0x01, 0x00];
+    attrs.extend_from_slice(&[0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0]);
+    attrs.extend_from_slice(&next_hop_attr([192, 0, 2, 254]));
+    attrs.extend_from_slice(&[0xc0, 0x07, 0x06, 0x00, 0x01, 192, 0, 2, 1]);
+    let update = update_with_attrs(&attrs, &[24, 203, 0, 113]);
+    let warning = update
+        .attributes
+        .validation_warnings()
+        .iter()
+        .find(|w| {
+            matches!(
+                w,
+                BgpValidationWarning::OptionalAttributeError {
+                    attr_type: AttrType::AGGREGATOR,
+                    ..
+                }
+            )
+        })
+        .expect("OptionalAttributeError for AGGREGATOR");
+    assert_eq!(warning.action(), ValidationAction::AttributeDiscard);
+    assert!(update.attributes.aggregator().is_none());
+    assert!(matches!(
+        update
+            .attributes
+            .get_attr(AttrType::AGGREGATOR)
+            .unwrap()
+            .value,
+        AttributeValue::Raw(_)
+    ));
+
+    // Control: 8-octet AGGREGATOR in a 4-octet-capability session is clean.
+    let mut attrs = vec![0x40, 0x01, 0x01, 0x00];
+    attrs.extend_from_slice(&[0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfb, 0xf0]);
+    attrs.extend_from_slice(&next_hop_attr([192, 0, 2, 254]));
+    attrs.extend_from_slice(&[0xc0, 0x07, 0x08, 0x00, 0x00, 0x00, 0x01, 192, 0, 2, 1]);
+    let update = update_with_attrs(&attrs, &[24, 203, 0, 113]);
+    assert!(update.attributes.validation_warnings().is_empty());
+}
+
+#[test]
+fn rfc4271bis_13_2_2_1_168_confed_segment_in_as4_path_is_flagged() {
+    // AS_CONFED_SET [64497]
+    let update = update_with_as4_path(&[0x04, 0x01, 0x00, 0x00, 0xfb, 0xf1]);
+    let warnings = update.attributes.validation_warnings();
+    assert!(
+        warnings.contains(&BgpValidationWarning::AsPathContainsConfedSet {
+            attr_type: AttrType::AS4_PATH
+        })
+    );
+    assert!(warnings.contains(&BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 1 }));
+}
+
+#[test]
+fn rfc4271bis_13_2_2_1_169_confed_segments_are_removed_from_as4_path() {
+    // AS_CONFED_SEQUENCE [65010] + AS_SEQUENCE [126976]
+    let value = [
+        0x03, 0x01, 0x00, 0x00, 0xfd, 0xf2, // ConfedSequence 65010
+        0x02, 0x01, 0x00, 0x01, 0xf0, 0x00, // AsSequence 126976
+    ];
+    let update = update_with_as4_path(&value);
+    assert!(update
+        .attributes
+        .validation_warnings()
+        .contains(&BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 1 }));
+    assert_eq!(
+        update.attributes.as4_path(),
+        Some(&AsPath::from_segments(vec![AsPathSegment::sequence([
+            126976
+        ])]))
+    );
+}
+
+#[test]
+fn rfc4271bis_13_2_2_1_170_malformed_as4_path_is_attribute_discarded() {
+    let update = update_with_as4_path(&[0x02, 0x00, 0x02, 0x00]);
+    let warning = update
+        .attributes
+        .validation_warnings()
+        .iter()
+        .find(|w| {
+            matches!(
+                w,
+                BgpValidationWarning::OptionalAttributeError {
+                    attr_type: AttrType::AS4_PATH,
+                    ..
+                }
+            )
+        })
+        .expect("OptionalAttributeError for AS4_PATH");
+    assert_eq!(warning.action(), ValidationAction::AttributeDiscard);
+    assert!(update.attributes.as4_path().is_none());
+}
+
+#[test]
+fn rfc4271bis_13_3_3_177_next_hop_without_legacy_nlri_is_flagged() {
+    let mut attrs = origin_as_path_attrs();
+    attrs.extend_from_slice(&next_hop_attr([192, 0, 2, 254]));
+    let update = parse_bgp_update_message(
+        Bytes::from(update_body(&[24, 198, 51, 100], &attrs, &[])),
+        false,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    assert!(update
+        .attributes
+        .validation_warnings()
+        .contains(&BgpValidationWarning::NextHopWithoutLegacyNlri));
+
+    // Control: classic IPv4 NLRI with NEXT_HOP is clean.
+    let update = update_with_attrs(&attrs, &[24, 203, 0, 113]);
+    assert!(!update
+        .attributes
+        .validation_warnings()
+        .contains(&BgpValidationWarning::NextHopWithoutLegacyNlri));
+}
+
+#[test]
+fn rfc4271bis_13_3_3_1_179_invalid_next_hop_host_address() {
+    let mut attrs = origin_as_path_attrs();
+    attrs.extend_from_slice(&next_hop_attr([0, 0, 0, 0]));
+    let update = update_with_attrs(&attrs, &[24, 203, 0, 113]);
+    let warning = update
+        .attributes
+        .validation_warnings()
+        .iter()
+        .find(|w| matches!(w, BgpValidationWarning::InvalidNextHopAttribute { .. }))
+        .expect("InvalidNextHopAttribute warning");
+    assert_eq!(warning.action(), ValidationAction::TreatAsWithdraw);
+
+    // Multicast is also not a valid IPv4 host address.
+    let mut attrs = origin_as_path_attrs();
+    attrs.extend_from_slice(&next_hop_attr([224, 0, 0, 1]));
+    let update = update_with_attrs(&attrs, &[24, 203, 0, 113]);
+    assert!(update
+        .attributes
+        .validation_warnings()
+        .iter()
+        .any(|w| matches!(w, BgpValidationWarning::InvalidNextHopAttribute { .. })));
+
+    // Control: a unicast host address is clean.
+    let mut attrs = origin_as_path_attrs();
+    attrs.extend_from_slice(&next_hop_attr([192, 0, 2, 254]));
+    let update = update_with_attrs(&attrs, &[24, 203, 0, 113]);
+    assert!(update.attributes.validation_warnings().is_empty());
+}
