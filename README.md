@@ -785,7 +785,7 @@ See the [BgpElem] documentation for the complete structure definition.
 
 ## RFCs Support
 
-BGPKIT Parser implements comprehensive BGP, MRT, BMP, and related protocol standards. All listed RFCs are fully supported.
+BGPKIT Parser implements comprehensive BGP, MRT, BMP, and related protocol standards. Coverage is scoped to what an offline parser can observe: wire decoding, lossless re-encoding, and validation findings with RFC 7606-style receiver actions. Router and session behaviour (route selection, propagation policy, timers, FSM actions) is outside a parser's scope; partially covered RFCs note the supported surface.
 
 **Request a feature**: If you need support for a specific RFC not listed here, please [submit an issue on GitHub](https://github.com/bgpkit/bgpkit-parser/issues).
 
@@ -799,19 +799,28 @@ BGPKIT Parser implements comprehensive BGP, MRT, BMP, and related protocol stand
 
 **Additional BGP RFCs**:
 - [RFC 2042](https://datatracker.ietf.org/doc/html/rfc2042): Registering New BGP Attribute Types
+- [RFC 2545](https://datatracker.ietf.org/doc/html/rfc2545): Use of BGP-4 Multiprotocol Extensions for IPv6 Inter-Domain Routing
 - [RFC 2918](https://datatracker.ietf.org/doc/html/rfc2918): Route Refresh Capability for BGP-4
 - [RFC 3392](https://datatracker.ietf.org/doc/html/rfc3392): Capabilities Advertisement with BGP-4
-- [RFC 4724](https://datatracker.ietf.org/doc/html/rfc4724): Graceful Restart Mechanism for BGP
 - [RFC 4456](https://datatracker.ietf.org/doc/html/rfc4456): BGP Route Reflection
+- [RFC 4486](https://datatracker.ietf.org/doc/html/rfc4486): Subcodes for BGP Cease Notification Message
+- [RFC 4724](https://datatracker.ietf.org/doc/html/rfc4724): Graceful Restart Mechanism for BGP
 - [RFC 5065](https://datatracker.ietf.org/doc/html/rfc5065): Autonomous System Confederations for BGP
 - [RFC 5492](https://datatracker.ietf.org/doc/html/rfc5492): Capabilities Advertisement with BGP-4
+- [RFC 6286](https://datatracker.ietf.org/doc/html/rfc6286): Autonomous-System-Wide Unique BGP Identifier for BGP-4
+- [RFC 6608](https://datatracker.ietf.org/doc/html/rfc6608): Subcodes for BGP Finite State Machine Error
+- [RFC 7313](https://datatracker.ietf.org/doc/html/rfc7313): Enhanced Route Refresh Capability for BGP-4
 - [RFC 7606](https://datatracker.ietf.org/doc/html/rfc7606): Revised Error Handling for BGP UPDATE Messages (`BgpValidationWarning` findings plus `ValidationAction` receiver-action classification)
 - [RFC 7607](https://datatracker.ietf.org/doc/html/rfc7607): Codification of AS 0 Processing (validation warnings for AS 0 in AS_PATH, AS4_PATH, AGGREGATOR, AS4_AGGREGATOR, and the OPEN My AS / 4-octet AS capability)
 - [RFC 8277](https://datatracker.ietf.org/doc/html/rfc8277): Using BGP to Bind MPLS Labels to Address Prefixes (obsoletes RFC 3107)
+- [RFC 8538](https://datatracker.ietf.org/doc/html/rfc8538): Notification Message Support for BGP Graceful Restart
 - [RFC 8654](https://datatracker.ietf.org/doc/html/rfc8654): Extended Message Support for BGP
 - [RFC 8950](https://datatracker.ietf.org/doc/html/rfc8950): Advertising IPv4 NLRI with an IPv6 Next Hop
+- [RFC 9003](https://datatracker.ietf.org/doc/html/rfc9003): Extended BGP Administrative Shutdown Communication
 - [RFC 9072](https://datatracker.ietf.org/doc/html/rfc9072): Extended Optional Parameters Length for BGP OPEN Message
 - [RFC 9234](https://datatracker.ietf.org/doc/html/rfc9234): Route Leak Prevention Using Roles in UPDATE and OPEN Messages
+- [RFC 9384](https://datatracker.ietf.org/doc/html/rfc9384): A BGP Cease NOTIFICATION Subcode for Bidirectional Forwarding Detection (BFD)
+- [RFC 9494](https://datatracker.ietf.org/doc/html/rfc9494): Long-Lived Graceful Restart for BGP
 - [RFC 9774](https://datatracker.ietf.org/doc/html/rfc9774): Deprecation of AS_SET and AS_CONFED_SET in BGP (validation warnings on AS_PATH and AS4_PATH)
 
 Note: `draft-ietf-idr-bgp4-rfc4271bis` consolidates RFC 4271, RFC 7606, RFC 7607, and RFC 9774; the parser tracks those error-handling rules through `BgpValidationWarning` and `ValidationAction` while remaining permissive and lossless.
@@ -862,6 +871,7 @@ Typed parsing for these RFC-defined BGP path attributes:
 - [RFC 10093](https://datatracker.ietf.org/doc/html/rfc10093): BGP Next Hop-Dependent Characteristics (NHC) Attribute
 - [RFC 10005](https://datatracker.ietf.org/doc/html/rfc10005): BGP Link Bandwidth Extended Community
 - [RFC 8205](https://datatracker.ietf.org/doc/html/rfc8205): BGPsec_PATH Attribute
+- [RFC 9252](https://datatracker.ietf.org/doc/html/rfc9252): BGP Overlay Services Based on Segment Routing over IPv6 (SRv6) - SRv6 service TLVs in Prefix-SID
 
 Additional known attribute type codes are raw-retained (`AttributeValue::Raw`) and re-encoded faithfully. Deprecated and unassigned codes are also preserved.
 
@@ -884,6 +894,13 @@ Route types 1 and 4 are accepted and preserved as raw octets; they are not decod
 - [RFC 8365](https://datatracker.ietf.org/doc/html/rfc8365): Ethernet VPN (EVPN)
 - [RFC 9012](https://datatracker.ietf.org/doc/html/rfc9012): BGP Tunnel Encapsulation Attribute
 
+**Outbound Route Filtering (ORF)**:
+- [RFC 5291](https://datatracker.ietf.org/doc/html/rfc5291): Outbound Route Filtering Capability for BGP-4
+- [RFC 5292](https://datatracker.ietf.org/doc/html/rfc5292): Address-Prefix-Based Outbound Route Filter for BGP-4
+
+**Classful Transport (SAFI 76)**:
+- [RFC 9832](https://datatracker.ietf.org/doc/html/rfc9832): BGP Classful Transport Planes - Classful Transport NLRI and Transport Class Route Target extended community
+
 **Link-State (BGP-LS)**:
 - [RFC 7752](https://datatracker.ietf.org/doc/html/rfc7752): North-Bound Distribution of Link-State and TE Information
 - [RFC 8571](https://datatracker.ietf.org/doc/html/rfc8571): BGP-LS Advertisement of IGP TE Performance Metric Extensions
@@ -894,7 +911,7 @@ Route types 1 and 4 are accepted and preserved as raw octets; they are not decod
 
 The test suite combines unit tests beside the code in `src/` with integration and wire-level tests in `tests/`:
 
-- **RFC conformance**: `tests/rfc*.rs` and `tests/test_rfc*.rs` cover RFC 4271bis (OPEN validation, MP_REACH next-hop length, unrecognized well-known attributes, 8-octet `AS4_AGGREGATOR`), RFC 4760 MP_REACH validation, RFC 7606 and RFC 7607 error handling and AS 0 processing, RFC 7911 ADD-PATH capability validation, RFC 8950 next-hop validation, RFC 9234 BGP Role capability validation, and the RFC 4271bis / 7606 / 7607 / 9774 warning codes and error actions.
+- **RFC conformance**: `tests/rfcs/` holds per-RFC wire-test modules (301 clause-named tests across 40 files) driven through public parser entry points with malformed and clean-control cases; `src/error.rs`'s `VALIDATION_RULES` records the RFC reference and required action for every `BgpValidationWarning` rule (109 rules, locked by `tests/test_rfc4271bis_warnings.rs`). Legacy `tests/rfc*.rs` and `tests/test_rfc*.rs` cover RFC 4271bis/4760/7606/7607/7911/8950/9234 validation paths.
 - **Parity and invariants**: `elem_ref_parity.rs`, `filtered_elem_parity.rs`, `peer_pushdown_parity.rs`, `prefix_pushdown_parity.rs`, `mixed_stream_elems.rs` and `psv_reference.rs` check that the borrowed element view, the owned iterators, filter pushdown and the PSV renderer agree element for element; `elem_ref_rss.rs` guards the memory bound of the borrowed path.
 - **Robustness and real captures**: `recovery.rs`, `torn_mrt_records.rs`, `fallible_compressed.rs`, `parse_error_logging.rs`, `raw_iter.rs` and `bgp_length_mismatch_warning.rs` cover malformed and truncated inputs; `legacy_ripe_2000.rs`, `quagga_bgp_states.rs`, `zebra_bgp4mp_compat.rs`, `rislive_frames.rs` and `evpn.rs` replay real captures.
 - **Encoding and types**: `test_encoding_errors.rs` covers encoder error paths, `test_wasm_type_fixtures.rs` covers the generated WASM TypeScript surface, and offline round trips live in the `src/encoder` and `src/models` unit tests (the network-backed `tests/test_encoding.rs` is `#[ignore]`).
