@@ -413,3 +413,25 @@ fn rfc8669_3_2_unknown_tlv_round_trip() {
     );
     assert!(prefix_sid_warnings(&attributes).is_empty());
 }
+
+#[test]
+fn rfc8669_3_1_4_classic_ipv4_update_prefix_sid_family_finding_once() {
+    let mut attrs = origin_as_path_attrs();
+    attrs.extend_from_slice(&[0x40, 0x03, 0x04, 192, 0, 2, 254]);
+    attrs.extend_from_slice(&prefix_sid_attr(&[label_index_tlv(10)]));
+    let update = parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[24, 203, 0, 113])),
+        false,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    assert_eq!(
+        update
+            .attributes
+            .validation_warnings()
+            .iter()
+            .filter(|w| w.code() == "prefix_sid_tlv_ignored_for_family")
+            .count(),
+        1
+    );
+}

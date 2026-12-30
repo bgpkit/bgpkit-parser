@@ -676,3 +676,39 @@ fn rfc4271bis_5_1_3_record_validation_warnings_with_raw_is_public() {
         &bgpkit_parser::parser::mrt::RawMrtRecord,
     ) -> Vec<BgpValidationWarning> = bgpkit_parser::record_validation_warnings_with_raw;
 }
+
+#[test]
+fn rfc4271bis_8_4_3_2_classic_domain_path_warning_keeps_order_and_reason() {
+    // ORIGIN only (missing AS_PATH/NEXT_HOP) plus D-PATH and classic IPv4 NLRI.
+    let mut attrs = vec![0x40, 0x01, 0x01, 0x00];
+    attrs.extend_from_slice(&attr(
+        0xc0,
+        36,
+        &[0x01, 0x00, 0x00, 0xfd, 0xe8, 0x00, 0x01, 0x46],
+    ));
+    let update = update_with_attrs(&attrs, &[24, 203, 0, 113]);
+    let warnings = update.attributes.validation_warnings();
+    let missing = warnings
+        .iter()
+        .position(|w| matches!(w, BgpValidationWarning::MissingWellKnownAttribute { .. }))
+        .expect("missing mandatory attribute warning");
+    let dpath = warnings
+        .iter()
+        .position(|w| {
+            matches!(
+                w,
+                BgpValidationWarning::OptionalAttributeError { attr_type, .. }
+                    if *attr_type == AttrType::BGP_DOMAIN_PATH
+            )
+        })
+        .expect("D-PATH warning");
+    assert!(dpath > missing, "warnings: {warnings:?}");
+    assert!(
+        matches!(
+            &warnings[dpath],
+            BgpValidationWarning::OptionalAttributeError { reason, .. }
+                if reason.contains("classic IPv4 unicast NLRI")
+        ),
+        "warnings: {warnings:?}"
+    );
+}

@@ -1142,25 +1142,11 @@ pub fn encode_nlri(
         // FlowSpec NLRI entries (RFC 8955); previously silently dropped on encode
         if let Some(flowspec_nlris) = &nlri.flowspec_nlris {
             for flowspec in flowspec_nlris {
-                match (add_path, flowspec.path_id) {
-                    (true, Some(path_id)) => bytes.put_u32(path_id),
-                    (true, None) => {
-                        return Err(EncodingError::unencodable(
-                            "FlowSpec NLRI path id",
-                            "ADD-PATH is requested but the rule carries no path identifier",
-                        ))
-                    }
-                    (false, Some(_)) => {
-                        return Err(EncodingError::unencodable(
-                            "FlowSpec NLRI path id",
-                            "the rule carries a path identifier but ADD-PATH is not enabled",
-                        ))
-                    }
-                    (false, None) => {}
-                }
-                bytes.put_slice(&encode_flowspec_nlri_for_family(
-                    flowspec, nlri.afi, nlri.safi,
-                )?);
+                bytes.put_slice(
+                    &crate::models::flowspec::encode_flowspec_nlri_for_family_with_path(
+                        flowspec, nlri.afi, nlri.safi, add_path,
+                    )?,
+                );
             }
         }
     }

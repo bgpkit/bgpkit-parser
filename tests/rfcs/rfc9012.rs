@@ -1532,3 +1532,59 @@ fn rfc9012_3_1_0_ipv4_update_requires_exactly_one_egress_endpoint() {
     );
     assert_eq!(tunnel_attr(&update.attributes).tunnel_tlvs.len(), 1);
 }
+
+#[test]
+fn rfc9012_3_1_0_trailing_overrun_does_not_hide_classic_ipv4_family() {
+    let tlv = tunnel_tlv(8, &[color_sub_tlv(100)]);
+    let mut attrs = clean_ipv4_attrs();
+    attrs.extend_from_slice(&tunnel_attr_wire(&[tlv]));
+    // Extended-length attribute 4 (MED) declaring 4 octets but carrying 1.
+    attrs.extend_from_slice(&[0x90, 0x04, 0x00, 0x04, 0x00]);
+    let update = parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[24, 203, 0, 113])),
+        false,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    assert!(
+        update
+            .attributes
+            .validation_warnings()
+            .iter()
+            .any(|w| w.code() == "tunnel_encap_no_valid_tlvs"),
+        "warnings: {:?}",
+        update.attributes.validation_warnings()
+    );
+    assert!(matches!(
+        update
+            .attributes
+            .get_attr(AttrType::TUNNEL_ENCAPSULATION)
+            .map(|a| a.value),
+        Some(AttributeValue::Raw(raw)) if raw.code == 23
+    ));
+}
+
+#[test]
+fn rfc9012_3_1_0_borrowed_update_keeps_missing_endpoint_attribute_raw() {
+    let tlv = tunnel_tlv(8, &[color_sub_tlv(100)]);
+    let mut attrs = clean_ipv4_attrs();
+    attrs.extend_from_slice(&tunnel_attr_wire(&[tlv]));
+    let wire = bgp4mp_update_wire(&[], &attrs, &[24, 203, 0, 113]);
+    let owned: Vec<BgpElem> = BgpkitParser::from_reader(Cursor::new(wire.clone()))
+        .into_elem_iter()
+        .collect();
+    assert_eq!(owned.len(), 1);
+    let owned_unknown = owned[0].unknown.as_ref().expect("owned unknown attrs");
+    assert!(owned_unknown.iter().any(|raw| raw.code == 23));
+    let mut parser = BgpkitParser::from_reader(Cursor::new(wire));
+    let mut checked = 0;
+    while let Some(batch) = parser.next_record_elems() {
+        for view in &batch {
+            let elem = view.to_bgp_elem();
+            let unknown = elem.unknown.as_ref().expect("borrowed unknown attrs");
+            assert!(unknown.iter().any(|raw| raw.code == 23));
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 1);
+}

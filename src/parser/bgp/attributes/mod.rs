@@ -206,16 +206,21 @@ fn validate_attribute_flags(
 
 /// Decoder findings that already stand for the structural failure that made the
 /// decoder return `Err`: the generic attribute error must not be added on top.
-fn decode_error_warning_reported(warning: &BgpValidationWarning) -> bool {
-    matches!(
-        warning,
+fn decode_error_warning_reported(warning: &BgpValidationWarning, error: &ParserError) -> bool {
+    match warning {
         BgpValidationWarning::TunnelEncapMalformedAttribute { .. }
-            | BgpValidationWarning::TunnelEncapMalformedTlv { .. }
-            | BgpValidationWarning::TunnelEncapNoValidTlvs { .. }
-            | BgpValidationWarning::FlowSpecNextHopLengthNonZero { .. }
-            | BgpValidationWarning::PrefixSidMalformedTlv { .. }
-            | BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv { .. }
-    )
+        | BgpValidationWarning::TunnelEncapMalformedTlv { .. }
+        | BgpValidationWarning::TunnelEncapNoValidTlvs { .. }
+        | BgpValidationWarning::PrefixSidMalformedTlv { .. }
+        | BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv { .. } => true,
+        // The non-zero next-hop warning accompanies an unsupported Flow-Spec
+        // next-hop width (raw fallback); a later MalformedFlowSpecNlri error is
+        // an independent finding and must still be reported.
+        BgpValidationWarning::FlowSpecNextHopLengthNonZero { .. } => {
+            !matches!(error, ParserError::MalformedFlowSpecNlri { .. })
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn is_raw_retained_attr(attr_type: AttrType) -> bool {
@@ -1119,15 +1124,17 @@ pub(crate) fn peek_update_family(
         let code = data[1];
         let (length, header): (usize, usize) = if extended {
             if data.len() < 4 {
-                return None;
+                break;
             }
             (u16::from_be_bytes([data[2], data[3]]) as usize, 4)
         } else {
             (data[2] as usize, 3)
         };
-        let end = header.checked_add(length)?;
+        let Some(end) = header.checked_add(length) else {
+            break;
+        };
         if end > data.len() {
-            return None;
+            break;
         }
         if code == u8::from(AttrType::MP_REACHABLE_NLRI) && length >= 3 {
             let value = &data[header..end];
@@ -1193,14 +1200,14 @@ fn parse_attributes_core(
             .iter()
             .any(|attribute| matches!(attribute.value, AttributeValue::DomainPath(_)))
     {
-        let declared = family.map(|(afi, safi)| (afi as u16, safi as u8));
+        let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
         let families = DomainPathFamilies::from_attributes(&inner, declared);
         if let Some(warning) = domain_path_family_warning(families) {
             validation_warnings.push(warning);
         }
     }
     if has_attr(AttrType::BGP_PREFIX_SID) {
-        let declared = family.map(|(afi, safi)| (afi as u16, safi as u8));
+        let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
         let context = PrefixSidRouteContext::from_attributes(&inner, declared);
         for attribute in &inner {
             if let AttributeValue::BgpPrefixSid(prefix_sid) = &attribute.value {
@@ -1209,7 +1216,7 @@ fn parse_attributes_core(
         }
     }
     if has_attr(AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC) {
-        let declared = family.map(|(afi, safi)| (afi as u16, safi as u8));
+        let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
         validation_warnings.extend(nhc_attribute_warnings(&inner, declared));
     }
     if has_attr(AttrType::EXTENDED_COMMUNITIES)
@@ -1584,7 +1591,7 @@ where
                 let specific_failure = validation
                     .warnings_since(warnings_before)
                     .iter()
-                    .any(decode_error_warning_reported);
+                    .any(|warning| decode_error_warning_reported(warning, &e));
                 if !specific_failure {
                     validation.observe_parse_error(attr_type, partial, &e);
                 }
@@ -1654,6 +1661,27 @@ fn has_path_id(nlri: &Nlri) -> bool {
             .is_some_and(|rules| rules.iter().any(|r| r.path_id.is_some()))
 }
 
+/// Whether a decoded `MP_REACH_NLRI` inside a TABLE_DUMP_V2 RIB entry can be
+/// written in the abbreviated RFC 6396 §4.3.4 form: it must carry only the
+/// outer prefix (or nothing) and no inner Path Identifier that differs from the
+/// record header, otherwise the full UPDATE form preserves the decoded value.
+fn rib_mp_reach_is_abbreviated(nlri: &Nlri, outer_prefix: Option<&NetworkPrefix>) -> bool {
+    let only_prefixes = nlri.labeled_prefixes.as_ref().is_none_or(|v| v.is_empty())
+        && nlri.link_state_nlris.as_ref().is_none_or(|v| v.is_empty())
+        && nlri.flowspec_nlris.as_ref().is_none_or(|v| v.is_empty())
+        && nlri.evpn_nlris.as_ref().is_none_or(|v| v.is_empty())
+        && nlri.ct_nlris.as_ref().is_none_or(|v| v.is_empty());
+    if !only_prefixes {
+        return false;
+    }
+    match (outer_prefix, nlri.prefixes.as_slice()) {
+        (_, []) => true,
+        (Some(outer), [prefix]) => prefix.prefix == outer.prefix && prefix.path_id == outer.path_id,
+        (None, [_]) => true,
+        _ => false,
+    }
+}
+
 impl Attribute {
     /// Append the wire representation of this attribute to `buf`.
     ///
@@ -1671,7 +1699,7 @@ impl Attribute {
     /// before the descriptor bytes are appended where practical, but this
     /// generic API does not promise transactional semantics.
     pub fn encode_to(&self, asn_len: AsnLength, buf: &mut BytesMut) -> Result<(), EncodingError> {
-        self.encode_to_impl(asn_len, buf, false)
+        self.encode_to_impl(asn_len, buf, false, None)
     }
 
     /// Encode for a TABLE_DUMP_V2 RIB entry: MP_REACH_NLRI uses the abbreviated
@@ -1680,8 +1708,9 @@ impl Attribute {
         &self,
         asn_len: AsnLength,
         buf: &mut BytesMut,
+        outer_prefix: Option<&NetworkPrefix>,
     ) -> Result<(), EncodingError> {
-        self.encode_to_impl(asn_len, buf, true)
+        self.encode_to_impl(asn_len, buf, true, outer_prefix)
     }
 
     fn encode_to_impl(
@@ -1689,6 +1718,7 @@ impl Attribute {
         asn_len: AsnLength,
         buf: &mut BytesMut,
         rib_form: bool,
+        outer_prefix: Option<&NetworkPrefix>,
     ) -> Result<(), EncodingError> {
         buf.put_u8(self.flag.bits());
         buf.put_u8(self.value.attr_code());
@@ -1733,7 +1763,7 @@ impl Attribute {
                 }
                 AttributeValue::Clusters(v) => b.put_slice(&encode_clusters(v)),
                 AttributeValue::MpReachNlri(v) => {
-                    if rib_form {
+                    if rib_form && rib_mp_reach_is_abbreviated(v, outer_prefix) {
                         encode_rib_mp_reach(v, b)?;
                     } else {
                         encode_nlri(v, true, has_path_id(v), b)?;
@@ -1804,9 +1834,10 @@ impl Attributes {
         &self,
         asn_len: AsnLength,
         buf: &mut BytesMut,
+        outer_prefix: Option<&NetworkPrefix>,
     ) -> Result<(), EncodingError> {
         for attr in &self.inner {
-            attr.encode_to_rib(asn_len, buf)?;
+            attr.encode_to_rib(asn_len, buf, outer_prefix)?;
         }
         Ok(())
     }

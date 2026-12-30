@@ -559,7 +559,7 @@ pub enum BgpValidationWarning {
     FlowSpecNonRecommendedValueLength {
         afi: Afi,
         safi: Safi,
-        /// "mp_reach" or "mp_unreach"
+        /// "mp_reach", "mp_unreach", or "unknown" for the standalone decoder
         nlri_type: &'static str,
         component_type: u8,
         value_length: u8,

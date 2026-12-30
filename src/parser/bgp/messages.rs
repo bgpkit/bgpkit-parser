@@ -986,6 +986,13 @@ impl BgpUpdateMessage {
                 .iter()
                 .any(|attribute| match &attribute.value {
                     AttributeValue::MpReachNlri(nlri) => !nlri.is_empty(),
+                    // A Raw MP_REACH still carries the attribute; unless its
+                    // value is empty, it is not evidence of a lost NLRI section.
+                    AttributeValue::Raw(raw) | AttributeValue::Unknown(raw)
+                        if raw.code == u8::from(AttrType::MP_REACHABLE_NLRI) =>
+                    {
+                        !raw.bytes.is_empty()
+                    }
                     _ => false,
                 });
         if has_other_attributes && !has_reachable_nlri {

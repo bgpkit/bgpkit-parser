@@ -208,6 +208,43 @@ pub fn encode_flowspec_nlri_for_family(
     afi: Afi,
     safi: Safi,
 ) -> Result<Vec<u8>, EncodingError> {
+    encode_flowspec_nlri_impl(nlri, afi, safi, nlri.path_id.is_some())
+}
+
+/// Encode one Flow-Spec NLRI with an explicit ADD-PATH state (RFC 7911).
+///
+/// With `add_path` the 4-octet Path Identifier is written ahead of the
+/// Flow-Spec length field; the state must agree with `nlri.path_id`.
+pub fn encode_flowspec_nlri_for_family_with_path(
+    nlri: &FlowSpecNlri,
+    afi: Afi,
+    safi: Safi,
+    add_path: bool,
+) -> Result<Vec<u8>, EncodingError> {
+    encode_flowspec_nlri_impl(nlri, afi, safi, add_path)
+}
+
+fn encode_flowspec_nlri_impl(
+    nlri: &FlowSpecNlri,
+    afi: Afi,
+    safi: Safi,
+    add_path: bool,
+) -> Result<Vec<u8>, EncodingError> {
+    match (add_path, nlri.path_id) {
+        (true, None) => {
+            return Err(EncodingError::unencodable(
+                "FlowSpec NLRI path id",
+                "ADD-PATH is requested but the rule carries no path identifier",
+            ))
+        }
+        (false, Some(_)) => {
+            return Err(EncodingError::unencodable(
+                "FlowSpec NLRI path id",
+                "the rule carries a path identifier but ADD-PATH is not enabled",
+            ))
+        }
+        _ => {}
+    }
     match (safi, &nlri.route_distinguisher) {
         (Safi::FlowSpec, None) | (Safi::FlowSpecL3Vpn, Some(_)) => {}
         (Safi::FlowSpec, Some(_)) => {
@@ -305,6 +342,9 @@ pub fn encode_flowspec_nlri_for_family(
         FLOWSPEC_NLRI_MAX_LEN,
     )?;
     let mut result = Vec::new();
+    if let Some(path_id) = nlri.path_id.filter(|_| add_path) {
+        result.extend_from_slice(&path_id.to_be_bytes());
+    }
     encode_length(data.len() as u16, &mut result);
     result.extend(data);
     Ok(result)
@@ -606,7 +646,7 @@ fn record_non_recommended_length(
         warnings.push(BgpValidationWarning::FlowSpecNonRecommendedValueLength {
             afi,
             safi,
-            nlri_type: "",
+            nlri_type: "unknown",
             component_type,
             value_length: operator.value_length,
         });

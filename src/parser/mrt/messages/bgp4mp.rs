@@ -268,11 +268,15 @@ fn path_id_presence(message: &BgpMessage) -> PathIdPresence {
             total += 1;
             with_path_id += usize::from(route.path_id.is_some());
         }
-        // BGP-LS and FlowSpec routes have no path identifier in this model, so
-        // they count as routes without one instead of being invisible to the
-        // subtype check; BGP-LS ADD-PATH is not encoded at all.
+        // BGP-LS routes have no path identifier in this model, so they count as
+        // routes without one instead of being invisible to the subtype check;
+        // BGP-LS ADD-PATH is not encoded at all. FlowSpec rules carry the
+        // optional RFC 7911 path identifier on the rule itself.
         total += nlri.link_state_nlris.as_ref().map_or(0, Vec::len);
-        total += nlri.flowspec_nlris.as_ref().map_or(0, Vec::len);
+        if let Some(rules) = &nlri.flowspec_nlris {
+            total += rules.len();
+            with_path_id += rules.iter().filter(|rule| rule.path_id.is_some()).count();
+        }
     }
 
     if total == 0 {

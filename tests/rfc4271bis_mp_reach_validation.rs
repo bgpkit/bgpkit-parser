@@ -270,3 +270,24 @@ fn partial_flag_does_not_downgrade_next_hop_length_mismatch() {
         ValidationAction::SessionReset
     );
 }
+
+#[test]
+fn raw_nonempty_mp_reach_does_not_escalate_to_session_reset() {
+    let mut next_hop = vec![0u8; 8];
+    next_hop.extend_from_slice(&[192, 0, 2, 1]);
+    let vpnv4_nlri = [
+        0x70, 0x00, 0x01, 0x01, 0x00, 0x00, 0xfd, 0xe8, 0x00, 0x00, 0x00, 0x01, 0xcb, 0x00, 0x71,
+    ];
+    let update = parse_mp_reach(1, 128, &next_hop, &vpnv4_nlri);
+    assert!(matches!(
+        update
+            .attributes
+            .get_attr(AttrType::MP_REACHABLE_NLRI)
+            .map(|a| a.value),
+        Some(AttributeValue::Raw(_))
+    ));
+    assert_eq!(
+        update.aggregate_validation_action(),
+        update.attributes.aggregate_validation_action()
+    );
+}

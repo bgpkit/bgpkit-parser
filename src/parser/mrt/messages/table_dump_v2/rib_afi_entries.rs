@@ -196,7 +196,7 @@ impl RibGenericEntries {
         check_max("RIB entry count", entry_count, u16::MAX as usize)?;
         bytes.put_u16(entry_count as u16);
         for entry in &self.rib_entries {
-            entry.encode_for_rib_type(false, &mut bytes)?;
+            entry.encode_for_rib_type(false, Some(&self.nlri), &mut bytes)?;
         }
         Ok(bytes.freeze())
     }
@@ -297,7 +297,7 @@ impl RibAfiEntries {
         bytes.put_u16(entry_count as u16);
 
         for entry in &self.rib_entries {
-            entry.encode_for_rib_type(is_add_path, &mut bytes)?;
+            entry.encode_for_rib_type(is_add_path, Some(&self.prefix), &mut bytes)?;
         }
 
         Ok(bytes.freeze())
@@ -307,13 +307,14 @@ impl RibAfiEntries {
 impl RibEntry {
     pub fn encode(&self) -> Result<Bytes, EncodingError> {
         let mut bytes = BytesMut::new();
-        self.encode_for_rib_type(self.path_id.is_some(), &mut bytes)?;
+        self.encode_for_rib_type(self.path_id.is_some(), None, &mut bytes)?;
         Ok(bytes.freeze())
     }
 
     fn encode_for_rib_type(
         &self,
         include_path_id: bool,
+        outer_prefix: Option<&NetworkPrefix>,
         bytes: &mut BytesMut,
     ) -> Result<(), EncodingError> {
         let path_id = match (include_path_id, self.path_id) {
@@ -338,7 +339,8 @@ impl RibEntry {
             bytes.put_u32(path_id);
         }
         with_u16_len(bytes, "RIB entry attribute length", |b| {
-            self.attributes.encode_to_rib(AsnLength::Bits32, b)
+            self.attributes
+                .encode_to_rib(AsnLength::Bits32, b, outer_prefix)
         })
     }
 }

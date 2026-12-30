@@ -1008,3 +1008,125 @@ fn rfc8955_4_2_4_flowspec_unreach_warning_span_anchors_attr15() {
         other => panic!("expected record event, got {other:?}"),
     }
 }
+
+#[test]
+fn rfc8955_4_1_flowspec_add_path_encoding_keeps_path_id() {
+    use bgpkit_parser::models::flowspec::{
+        encode_flowspec_nlri_for_family, parse_flowspec_nlri_for_family_with_path,
+    };
+    let data = [0x03, 0x03, 0x81, 0x06, 0x03, 0x03, 0x81, 0x11];
+    let decoded = parse_flowspec_nlri_for_family_with_path(&data, Afi::Ipv4, Safi::FlowSpec, true)
+        .expect("ADD-PATH FlowSpec parses");
+    assert_eq!(decoded.nlri.path_id, Some(0x0303_8106));
+    assert_eq!(decoded.consumed, data.len());
+    assert_eq!(
+        encode_flowspec_nlri_for_family(&decoded.nlri, Afi::Ipv4, Safi::FlowSpec).unwrap(),
+        data.to_vec()
+    );
+
+    // Direct parse warnings use the documented unknown-context sentinel.
+    let decoded = parse_flowspec_nlri_for_family_with_path(
+        &[0x04, 0x03, 0x91, 0x00, 0x06],
+        Afi::Ipv4,
+        Safi::FlowSpec,
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        decoded.warnings.as_slice(),
+        [BgpValidationWarning::FlowSpecNonRecommendedValueLength {
+            nlri_type: "unknown",
+            component_type: 3,
+            value_length: 2,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn rfc8955_4_1_flowspec_nonzero_next_hop_and_malformed_nlri_both_reported() {
+    let update = reach_update_with_nh(&[0x00], &[192, 0, 2, 1]);
+    let warnings = update.attributes.validation_warnings();
+    assert_eq!(warnings.len(), 2, "warnings: {warnings:?}");
+    assert!(matches!(
+        warnings[0],
+        BgpValidationWarning::FlowSpecNextHopLengthNonZero {
+            next_hop_length: 4,
+            ..
+        }
+    ));
+    assert!(matches!(
+        warnings[1],
+        BgpValidationWarning::MalformedFlowSpecNlri {
+            nlri_type: "mp_reach",
+            ..
+        }
+    ));
+    let attr = update
+        .attributes
+        .get_attr(AttrType::MP_REACHABLE_NLRI)
+        .expect("MP_REACH attribute");
+    assert!(matches!(&attr.value, AttributeValue::Raw(raw) if raw.code == 14));
+}
+
+#[test]
+fn rfc8955_4_2_flow_spec_bgp4mp_add_path_subtype_tracks_flow_spec_path_ids() {
+    use bgpkit_parser::models::Bgp4MpMessage;
+    use bgpkit_parser::parse_mrt_record;
+    use bgpkit_parser::parser::bgp::messages::parse_bgp_update_message;
+
+    let nlri = [0x03, 0x03, 0x81, 0x06, 0x03, 0x03, 0x81, 0x11];
+    let mut attrs = mp_unreach_attr(1, u8::from(Safi::FlowSpec), &nlri);
+    attrs.extend_from_slice(&origin_as_path_attrs());
+    let update = parse_bgp_update_message(
+        Bytes::from(update_body(&[], &attrs, &[])),
+        true,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+
+    let record_with = |msg_type: Bgp4MpType| MrtRecord {
+        common_header: CommonHeader {
+            timestamp: 1_700_000_000,
+            microsecond_timestamp: None,
+            entry_type: EntryType::BGP4MP,
+            entry_subtype: msg_type as u16,
+            length: 0,
+        },
+        message: MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(Bgp4MpMessage {
+            msg_type,
+            peer_asn: Asn::new_32bit(65000),
+            local_asn: Asn::new_32bit(65001),
+            interface_index: 0,
+            peer_ip: "10.0.0.1".parse().unwrap(),
+            local_ip: "10.0.0.2".parse().unwrap(),
+            bgp_message: BgpMessage::Update(update.clone()),
+        })),
+    };
+
+    // MessageAs4 must reject a FlowSpec withdrawal carrying path IDs.
+    assert!(record_with(Bgp4MpType::MessageAs4).encode().is_err());
+
+    // MessageAs4Addpath encodes and re-parses to one protocol-17 rule with
+    // the original Path Identifier.
+    let encoded = record_with(Bgp4MpType::MessageAs4Addpath)
+        .encode()
+        .expect("ADD-PATH FlowSpec BGP4MP encodes");
+    let parsed = parse_mrt_record(&mut std::io::Cursor::new(encoded)).unwrap();
+    let MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(message)) = parsed.message else {
+        panic!("expected BGP4MP message");
+    };
+    let BgpMessage::Update(update) = message.bgp_message else {
+        panic!("expected UPDATE");
+    };
+    let nlri = unreach_nlri(&update);
+    let rules = nlri.flowspec_nlris.expect("FlowSpec rules");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].path_id, Some(0x0303_8106));
+    assert_eq!(
+        rules[0].components,
+        vec![FlowSpecComponent::IpProtocol(vec![
+            NumericOperator::equal_to(17)
+        ])]
+    );
+}

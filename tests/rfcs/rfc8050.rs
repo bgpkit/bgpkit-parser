@@ -339,3 +339,40 @@ fn rfc8050_4_2_rib_generic_mp_reach_uses_abbreviated_rib_form() {
         assert_eq!(encoded, Bytes::from(body), "subtype {subtype}");
     }
 }
+
+#[test]
+fn rfc8050_4_2_rib_generic_full_form_mp_reach_preserves_inner_path_id() {
+    let nh: [u8; 16] = "2001:db8::1"
+        .parse::<std::net::Ipv6Addr>()
+        .unwrap()
+        .octets();
+    // Full UPDATE-form MP_REACH inside a RIB_GENERIC_ADDPATH entry: AFI 2,
+    // SAFI 1, next hop 2001:db8::1, reserved, inner ADD-PATH prefix id 43.
+    let mut mp_reach = vec![0x00, 0x02, 0x01, 16];
+    mp_reach.extend_from_slice(&nh);
+    mp_reach.push(0);
+    mp_reach.extend_from_slice(&43u32.to_be_bytes());
+    mp_reach.extend_from_slice(&[32, 0x20, 0x01, 0x0d, 0xb8]);
+    let mut attrs = origin_as_path_attrs();
+    attrs.extend_from_slice(&attr(0x80, 14, &mp_reach));
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&7u32.to_be_bytes());
+    body.extend_from_slice(&2u16.to_be_bytes());
+    body.push(1);
+    // Outer record NLRI path id 42 differs from the inner attribute path id 43.
+    body.extend_from_slice(&42u32.to_be_bytes());
+    body.extend_from_slice(&[32, 0x20, 0x01, 0x0d, 0xb8]);
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&1000u32.to_be_bytes());
+    body.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+    body.extend_from_slice(&attrs);
+
+    let parsed = parse_table_dump_v2_message(12, Bytes::from(body.clone()))
+        .expect("RIB_GENERIC full-form MP_REACH parses");
+    let TableDumpV2Message::RibGeneric(entries) = parsed else {
+        panic!("expected RibGeneric");
+    };
+    assert_eq!(entries.encode().unwrap(), Bytes::from(body));
+}

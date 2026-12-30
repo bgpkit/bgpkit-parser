@@ -805,19 +805,31 @@ impl<'a> ElemRef<'a> {
                             // the record's prefix.
                             let tlv = &bytes[tlv_start..val_end];
                             let own_prefix = [self.prefix()];
-                            let (afi, safi, prefixes) = if from_update {
-                                (None, None, None)
+                            let parsed = if from_update {
+                                // Mirror the owned UPDATE path: the family hint lets
+                                // RFC 9012 Tunnel Encapsulation validate its endpoint
+                                // rule on IPv4 unicast and MP_REACH families.
+                                let family = if (self.flags & FLAG_MP_NLRI) != 0 {
+                                    (afi, safi)
+                                } else {
+                                    (Afi::Ipv4, Safi::Unicast)
+                                };
+                                crate::parser::bgp::attributes::parse_attributes_for_update(
+                                    bytes::Bytes::copy_from_slice(tlv),
+                                    &AsnLength::Bits32,
+                                    is_add_path,
+                                    Some(family),
+                                )
                             } else {
-                                (Some(afi), Some(safi), Some(&own_prefix[..]))
+                                crate::parser::bgp::attributes::parse_attributes(
+                                    bytes::Bytes::copy_from_slice(tlv),
+                                    &AsnLength::Bits32,
+                                    is_add_path,
+                                    Some(afi),
+                                    Some(safi),
+                                    Some(&own_prefix[..]),
+                                )
                             };
-                            let parsed = crate::parser::bgp::attributes::parse_attributes(
-                                bytes::Bytes::copy_from_slice(tlv),
-                                &AsnLength::Bits32,
-                                is_add_path,
-                                afi,
-                                safi,
-                                prefixes,
-                            );
                             let raw = match parsed {
                                 Ok(attributes) => attributes.inner.iter().any(|attribute| {
                                     matches!(
