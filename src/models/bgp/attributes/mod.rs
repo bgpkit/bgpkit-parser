@@ -533,6 +533,49 @@ impl Attributes {
         })
     }
 
+    /// Extended communities carried by the EXTENDED_COMMUNITIES attribute, if present.
+    pub fn extended_communities(&self) -> Option<&[ExtendedCommunity]> {
+        self.inner.iter().find_map(|x| match &x.value {
+            AttributeValue::ExtendedCommunities(x) => Some(x.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// Color value from the first Color extended community (RFC 9012 §4.5), if any.
+    ///
+    /// On a Flow-Spec redirect-to-IP route the Color extended community acts as
+    /// the Mapping Community (RFC 9832 §5.1, §7.11).
+    pub fn color(&self) -> Option<u32> {
+        self.extended_communities()?
+            .iter()
+            .find_map(|community| match community {
+                ExtendedCommunity::Color(color) => Some(color.color),
+                _ => None,
+            })
+    }
+
+    /// Effective Transport Class ID carried by RFC 9832 Transport Class Route
+    /// Target extended communities on this route.
+    ///
+    /// RFC 9832 §7.14: when both a transitive (type 0x0a) and a non-transitive
+    /// (type 0x4a) Transport Class extended community are present, only the
+    /// transitive one is used. The first transitive one wins; a non-transitive
+    /// one is used only when no transitive one is present.
+    pub fn effective_transport_class_id(&self) -> Option<u32> {
+        let mut non_transitive = None;
+        for community in self.extended_communities()?.iter() {
+            if let ExtendedCommunity::TransportClassRouteTarget(tc) = community {
+                if tc.transitive {
+                    return Some(tc.tc_id);
+                }
+                if non_transitive.is_none() {
+                    non_transitive = Some(tc.tc_id);
+                }
+            }
+        }
+        non_transitive
+    }
+
     pub fn iter_communities(&self) -> MetaCommunitiesIter<'_> {
         MetaCommunitiesIter {
             attributes: &self.inner,

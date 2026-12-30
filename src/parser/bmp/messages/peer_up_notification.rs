@@ -58,6 +58,55 @@ pub struct PeerUpNotificationTlv {
     pub info_value: String,
 }
 
+impl PeerUpNotification {
+    /// Address families advertised by the Multiprotocol Extensions capability
+    /// in the Peer Up OPEN messages (RFC 9069 §6.1.1), in sent-then-received
+    /// order and deduplicated.
+    pub fn address_families(&self) -> Vec<(Afi, Safi)> {
+        let mut families = Vec::new();
+        for message in [&self.sent_open, &self.received_open] {
+            let BgpMessage::Open(open) = message else {
+                continue;
+            };
+            for capability in open.capabilities() {
+                if let CapabilityValue::MultiprotocolExtensions(mp) = &capability.value {
+                    if !families.contains(&(mp.afi, mp.safi)) {
+                        families.push((mp.afi, mp.safi));
+                    }
+                }
+            }
+        }
+        families
+    }
+
+    /// RFC 9736 §3.3 / RFC 9069 §5.2.1 findings for the version 3 Peer Up
+    /// Information TLVs: the VRF/Table Name TLV (type 3) must be a UTF-8
+    /// string of 1 to 255 bytes.
+    pub fn validation_warnings(&self) -> Vec<crate::error::BgpValidationWarning> {
+        use crate::error::BgpValidationWarning as W;
+        let mut warnings = Vec::new();
+        for tlv in &self.tlvs {
+            if tlv.info_type != PeerUpTlvType::VrTableName {
+                continue;
+            }
+            if tlv.info_len == 0 || tlv.info_len > 255 {
+                warnings.push(W::BmpPeerUpInvalidVrTableNameLength {
+                    info_len: tlv.info_len,
+                });
+            }
+            // read_n_bytes_to_string decodes valid UTF-8 as such and falls back
+            // to a Latin-1 byte mapping otherwise, which makes the String
+            // longer in UTF-8 bytes than the raw field.
+            if tlv.info_len != 0 && tlv.info_value.len() != usize::from(tlv.info_len) {
+                warnings.push(W::BmpPeerUpInvalidVrTableNameUtf8 {
+                    info_len: tlv.info_len,
+                });
+            }
+        }
+        warnings
+    }
+}
+
 /// How the TLV block after the two OPENs is framed.
 #[derive(Clone, Copy, PartialEq)]
 enum TlvStyle {

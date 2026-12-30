@@ -426,6 +426,7 @@ fn build_exhaustive_rib_stream() -> Vec<u8> {
             link_state_nlris: None,
             flowspec_nlris: None,
             evpn_nlris: None,
+            ct_nlris: None,
         })
         .into(),
     );
@@ -446,6 +447,7 @@ fn build_exhaustive_rib_stream() -> Vec<u8> {
             link_state_nlris: None,
             flowspec_nlris: None,
             evpn_nlris: None,
+            ct_nlris: None,
         })
         .into(),
     );

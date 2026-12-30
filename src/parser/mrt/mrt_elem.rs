@@ -640,7 +640,15 @@ impl Elementor {
                         entries: t.rib_entries.into_iter(),
                     })
                 }
-                TableDumpV2Message::RibGeneric(_) => Err(ElemError::UnsupportedRibGeneric),
+                TableDumpV2Message::RibGeneric(t) => {
+                    if self.peer_table.is_none() {
+                        return Err(ElemError::MissingPeerTable);
+                    }
+                    Ok(PendingElems::RibAfi {
+                        prefix: t.nlri,
+                        entries: t.rib_entries.into_iter(),
+                    })
+                }
                 TableDumpV2Message::GeoPeerTable(_) => Ok(PendingElems::Empty),
             },
 

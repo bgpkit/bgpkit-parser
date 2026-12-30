@@ -11,8 +11,8 @@ use crate::error::{
 use crate::models::capabilities::{
     AddPathCapability, BgpCapabilityType, BgpExtendedMessageCapability, BgpRoleCapability,
     BgpsecCapability, EnhancedRouteRefreshCapability, ExtendedNextHopCapability,
-    FourOctetAsCapability, GracefulRestartCapability, MultiprotocolExtensionsCapability,
-    RouteRefreshCapability,
+    FourOctetAsCapability, GracefulRestartCapability, LongLivedGracefulRestartCapability,
+    MultiprotocolExtensionsCapability, RouteRefreshCapability,
 };
 use crate::models::error::BgpError;
 use crate::parser::bgp::attributes::{
@@ -382,6 +382,12 @@ pub fn parse_capability_tlvs(param_data: &mut Bytes) -> Result<Vec<Capability>, 
             BgpCapabilityType::BGPSEC_CAPABILITY => {
                 parse_capability!(BgpsecCapability::parse, Bgpsec)
             }
+            BgpCapabilityType::LONG_LIVED_GRACEFUL_RESTART_CAPABILITY => {
+                parse_capability!(
+                    LongLivedGracefulRestartCapability::parse,
+                    LongLivedGracefulRestart
+                )
+            }
             _ => CapabilityValue::Raw(capability_data),
         };
 
@@ -575,6 +581,7 @@ fn encode_bgp_open_param_value(param: &OptParam) -> Result<Bytes, EncodingError>
                     CapabilityValue::BgpRole(br) => br.encode(),
                     CapabilityValue::BgpExtendedMessage(bem) => bem.encode(),
                     CapabilityValue::Bgpsec(cap) => cap.encode(),
+                    CapabilityValue::LongLivedGracefulRestart(llgr) => llgr.encode(),
                     CapabilityValue::Raw(raw) => Bytes::from(raw.clone()),
                 };
                 put_u8_len_slice(&mut buf, "BGP capability value length", &encoded_value)?;
@@ -1175,6 +1182,7 @@ mod tests {
             link_state_nlris: None,
             flowspec_nlris: None,
             evpn_nlris: None,
+            ct_nlris: None,
         })]);
         let msg = BgpUpdateMessage {
             withdrawn_prefixes: vec![],
@@ -1249,6 +1257,7 @@ mod tests {
             link_state_nlris: None,
             flowspec_nlris: None,
             evpn_nlris: None,
+            ct_nlris: None,
         })]);
         let msg = BgpUpdateMessage {
             withdrawn_prefixes: vec![],
@@ -1267,6 +1276,7 @@ mod tests {
             link_state_nlris: None,
             flowspec_nlris: None,
             evpn_nlris: None,
+            ct_nlris: None,
         })]);
         let msg = BgpUpdateMessage {
             withdrawn_prefixes: vec![],
@@ -1285,6 +1295,7 @@ mod tests {
             link_state_nlris: None,
             flowspec_nlris: None,
             evpn_nlris: None,
+            ct_nlris: None,
         })]);
         let msg = BgpUpdateMessage {
             withdrawn_prefixes: vec![],
@@ -1304,6 +1315,7 @@ mod tests {
                 link_state_nlris: None,
                 flowspec_nlris: None,
                 evpn_nlris: None,
+                ct_nlris: None,
             }),
             AttributeValue::AtomicAggregate,
         ]);

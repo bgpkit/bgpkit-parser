@@ -57,7 +57,7 @@ const _: () = assert!(std::mem::size_of::<ElemRef<'static>>() <= 128);
 impl<'a> ElemRef<'a> {
     #[inline]
     pub(super) fn new(
-        prefix: IpNet,
+        prefix: NetworkPrefix,
         peer: &'a Peer,
         originated_time: u32,
         flags: u8,
@@ -71,8 +71,8 @@ impl<'a> ElemRef<'a> {
             peer_bgp_id: Some(peer.peer_bgp_id),
             as_path_slot: Cell::new(SLOT_UNSCANNED),
             timestamp: originated_time as f64,
-            prefix,
-            path_id: None,
+            prefix: prefix.prefix,
+            path_id: prefix.path_id,
             flags,
             elem_type: ElemType::ANNOUNCE,
             update_next_hop: None,

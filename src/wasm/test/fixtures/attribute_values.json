@@ -176,6 +176,7 @@
       "value": {
         "MpReachNlri": {
           "afi": "Ipv6",
+          "ct_nlris": null,
           "evpn_nlris": null,
           "flowspec_nlris": null,
           "labeled_prefixes": null,
@@ -202,6 +203,7 @@
       "value": {
         "MpUnreachNlri": {
           "afi": "Ipv6",
+          "ct_nlris": null,
           "evpn_nlris": null,
           "flowspec_nlris": null,
           "labeled_prefixes": null,
@@ -391,6 +393,7 @@
     {
       "MpReachNlri": {
         "afi": "Ipv6",
+        "ct_nlris": null,
         "evpn_nlris": null,
         "flowspec_nlris": null,
         "labeled_prefixes": null,
@@ -414,6 +417,7 @@
     {
       "MpUnreachNlri": {
         "afi": "Ipv6",
+        "ct_nlris": null,
         "evpn_nlris": null,
         "flowspec_nlris": null,
         "labeled_prefixes": null,

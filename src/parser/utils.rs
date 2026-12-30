@@ -51,6 +51,16 @@ pub trait ReadUtils: Buf {
         Ok(self.get_u32())
     }
 
+    /// Read a big-endian 24-bit unsigned integer.
+    #[inline]
+    fn read_u24(&mut self) -> Result<u32, ParserError> {
+        self.has_n_remaining(3)?;
+        let high = self.get_u8();
+        let mid = self.get_u8();
+        let low = self.get_u8();
+        Ok((u32::from(high) << 16) | (u32::from(mid) << 8) | u32::from(low))
+    }
+
     #[inline]
     fn read_u64(&mut self) -> Result<u64, ParserError> {
         self.has_n_remaining(8)?;
@@ -175,10 +185,19 @@ pub trait ReadUtils: Buf {
 
     fn read_n_bytes_to_string(&mut self, n_bytes: usize) -> Result<String, ParserError> {
         let buffer = self.read_n_bytes(n_bytes)?;
-        Ok(buffer
-            .into_iter()
-            .map(|x: u8| x as char)
-            .collect::<String>())
+        // BMP strings (RFC 9736 §2) and MRT view names are UTF-8. Decode valid
+        // UTF-8 as such; invalid bytes fall back to the byte-per-character
+        // Latin-1 mapping so the raw octets stay recoverable, and the resulting
+        // String is longer in UTF-8 bytes than the raw field length, which lets
+        // validators detect the invalid encoding.
+        match String::from_utf8(buffer) {
+            Ok(text) => Ok(text),
+            Err(error) => Ok(error
+                .into_bytes()
+                .into_iter()
+                .map(|x: u8| x as char)
+                .collect::<String>()),
+        }
     }
 }
 

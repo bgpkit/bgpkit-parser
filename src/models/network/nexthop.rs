@@ -41,6 +41,9 @@ pub enum NextHopAddress {
     Ipv4(Ipv4Addr),
     Ipv6(Ipv6Addr),
     Ipv6LinkLocal(Ipv6Addr, Ipv6Addr),
+    /// VPN-IPv4 next hop - RFC 4364 / RFC 9832 §6.2
+    /// Contains Route Distinguisher (8 bytes) + IPv4 address (4 bytes) = 12 bytes total
+    VpnIpv4(RouteDistinguisher, Ipv4Addr),
     /// VPN-IPv6 next hop - RFC 8950, Section 4
     /// Contains Route Distinguisher (8 bytes) + IPv6 address (16 bytes) = 24 bytes total
     VpnIpv6(RouteDistinguisher, Ipv6Addr),
@@ -56,6 +59,7 @@ impl NextHopAddress {
             NextHopAddress::Ipv4(x) => x.is_link_local(),
             NextHopAddress::Ipv6(x) => x.is_unicast_link_local(),
             NextHopAddress::Ipv6LinkLocal(_, _) => true,
+            NextHopAddress::VpnIpv4(_, x) => x.is_link_local(),
             NextHopAddress::VpnIpv6(_, x) => x.is_unicast_link_local(),
             NextHopAddress::VpnIpv6LinkLocal(_, _, _, _) => true,
         }
@@ -69,6 +73,7 @@ impl NextHopAddress {
             NextHopAddress::Ipv4(x) => IpAddr::V4(*x),
             NextHopAddress::Ipv6(x) => IpAddr::V6(*x),
             NextHopAddress::Ipv6LinkLocal(x, _) => IpAddr::V6(*x),
+            NextHopAddress::VpnIpv4(_, x) => IpAddr::V4(*x),
             NextHopAddress::VpnIpv6(_, x) => IpAddr::V6(*x),
             NextHopAddress::VpnIpv6LinkLocal(_, x, _, _) => IpAddr::V6(*x),
         }
@@ -154,6 +159,7 @@ impl Debug for NextHopAddress {
             NextHopAddress::Ipv4(x) => write!(f, "{x}"),
             NextHopAddress::Ipv6(x) => write!(f, "{x}"),
             NextHopAddress::Ipv6LinkLocal(x, y) => write!(f, "Ipv6LinkLocal({x}, {y})"),
+            NextHopAddress::VpnIpv4(rd, x) => write!(f, "VpnIpv4({rd}, {x})"),
             NextHopAddress::VpnIpv6(rd, x) => write!(f, "VpnIpv6({rd}, {x})"),
             NextHopAddress::VpnIpv6LinkLocal(rd1, x, rd2, y) => {
                 write!(f, "VpnIpv6LinkLocal({rd1}, {x}, {rd2}, {y})")

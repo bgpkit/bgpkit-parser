@@ -342,7 +342,7 @@ impl AttributeValidationState {
         if let Some(next_hop) = nlri.next_hop {
             self.warnings
                 .extend(validate_mp_next_hop(nlri.afi, nlri.safi, next_hop));
-        } else if nlri.afi == Afi::Ipv4
+        } else if (nlri.afi == Afi::Ipv4
             && matches!(
                 nlri.safi,
                 Safi::Unicast
@@ -350,10 +350,12 @@ impl AttributeValidationState {
                     | Safi::MplsLabel
                     | Safi::MplsVpn
                     | Safi::MulticastVpn
-            )
+            ))
+            || (nlri.afi == Afi::Ipv6
+                && matches!(nlri.safi, Safi::Unicast | Safi::Multicast | Safi::MplsLabel))
         {
             // A zero-length next hop is not a valid encoding for the RFC 8950
-            // families (RFC 8950 §3, RFC 7606 §7.11).
+            // families or for IPv6 NLRI (RFC 2545 §3, RFC 7606 §7.11).
             self.warnings
                 .push(BgpValidationWarning::InvalidMpReachNextHop {
                     afi: nlri.afi,
@@ -550,6 +552,18 @@ fn validate_attribute_length(
     length: usize,
     warnings: &mut Vec<BgpValidationWarning>,
 ) {
+    // RFC 8092 §6: a BGP Large Communities attribute is malformed if its value
+    // length is not a non-zero multiple of 12 octets.
+    if attr_type == AttrType::LARGE_COMMUNITIES {
+        if length == 0 || !length.is_multiple_of(12) {
+            warnings.push(BgpValidationWarning::AttributeLengthError {
+                attr_type,
+                expected_length: None,
+                actual_length: length,
+            });
+        }
+        return;
+    }
     let expected_length = match attr_type {
         AttrType::ORIGIN => Some(1),
         AttrType::NEXT_HOP => Some(4), // IPv4 next hop
@@ -726,6 +740,7 @@ fn mp_next_hop_global(next_hop: &NextHopAddress) -> RouteNextHopGlobal {
         NextHopAddress::Ipv4(address) => (1u16, address.octets().to_vec()),
         NextHopAddress::Ipv6(address) => (2, address.octets().to_vec()),
         NextHopAddress::Ipv6LinkLocal(global, _) => (2, global.octets().to_vec()),
+        NextHopAddress::VpnIpv4(_, address) => (1, address.octets().to_vec()),
         NextHopAddress::VpnIpv6(_, address) => (2, address.octets().to_vec()),
         NextHopAddress::VpnIpv6LinkLocal(_, global, _, _) => (2, global.octets().to_vec()),
     };
@@ -739,6 +754,54 @@ fn nhc_next_hop_global(nhc: &NhcAttribute) -> Option<(u16, &[u8])> {
         (2, 16) | (2, 32) => nhc.next_hop.get(..16).map(|bytes| (2, bytes)),
         _ => None,
     }
+}
+
+/// Attribute-section findings that need the whole EXTENDED_COMMUNITIES list
+/// plus the rest of the attributes: an RFC 9832 Transport Class extended
+/// community with an unknown subtype (§7.14 treat-as-withdraw) and an RFC
+/// 10085 redirect-to-IPv4 community that is invalid and ignored because
+/// AS_PATH carries an AS_SET or AS_CONFED_SET segment (§2.1).
+fn extended_community_attribute_warnings(attributes: &[Attribute]) -> Vec<BgpValidationWarning> {
+    use BgpValidationWarning as W;
+    let mut warnings = Vec::new();
+    let mut redirect_to_ipv4 = false;
+    for attribute in attributes {
+        if let AttributeValue::ExtendedCommunities(communities) = &attribute.value {
+            for community in communities {
+                match community {
+                    // Types 0x0a and 0x4a with a subtype other than 0x02 stay
+                    // Raw because only subtype 0x02 is defined.
+                    ExtendedCommunity::Raw(bytes)
+                        if matches!(bytes[0], 0x0a | 0x4a) && bytes[1] != 0x02 =>
+                    {
+                        warnings.push(W::TransportClassInvalidExtendedCommunity {
+                            subtype: bytes[1],
+                            transitive: bytes[0] == 0x0a,
+                        });
+                    }
+                    ExtendedCommunity::FlowSpecRedirectToIpv4(_) => redirect_to_ipv4 = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if redirect_to_ipv4 {
+        let has_as_set = attributes.iter().any(|attribute| match &attribute.value {
+            AttributeValue::AsPath(path) | AttributeValue::As4Path(path) => {
+                path.segments.iter().any(|segment| {
+                    matches!(
+                        segment,
+                        AsPathSegment::AsSet(_) | AsPathSegment::ConfedSet(_)
+                    )
+                })
+            }
+            _ => false,
+        });
+        if has_as_set {
+            warnings.push(W::FlowSpecRedirectToIpv4Ignored);
+        }
+    }
+    warnings
 }
 
 /// RFC 10093 §2.2 and §2.3 findings that need the rest of the attribute section: the carried
@@ -920,6 +983,12 @@ pub fn parse_attributes(
     {
         let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
         validation_warnings.extend(nhc_attribute_warnings(&inner, declared));
+    }
+    if inner
+        .iter()
+        .any(|attribute| matches!(attribute.value, AttributeValue::ExtendedCommunities(_)))
+    {
+        validation_warnings.extend(extended_community_attribute_warnings(&inner));
     }
 
     Ok(Attributes {

@@ -236,9 +236,18 @@ impl<R: Read> Iterator for UpdateIterator<R> {
                                 rib_entries: entries.rib_entries,
                             }));
                         }
-                        TableDumpV2Message::RibGeneric(_) => {
-                            // RibGeneric is not commonly used, skip for now
-                            continue;
+                        TableDumpV2Message::RibGeneric(entries) => {
+                            return Some(MrtUpdate::TableDumpV2Entry(TableDumpV2Entry {
+                                timestamp,
+                                rib_type: entries
+                                    .path_id
+                                    .map_or(TableDumpV2Type::RibGeneric, |_| {
+                                        TableDumpV2Type::RibGenericAddPath
+                                    }),
+                                sequence_number: entries.sequence_number,
+                                prefix: entries.nlri,
+                                rib_entries: entries.rib_entries,
+                            }));
                         }
                         TableDumpV2Message::GeoPeerTable(_) => {
                             // GeoPeerTable doesn't contain route data
@@ -344,8 +353,18 @@ impl<R: Read> Iterator for FallibleUpdateIterator<R> {
                                     rib_entries: entries.rib_entries,
                                 })));
                             }
-                            TableDumpV2Message::RibGeneric(_) => {
-                                continue;
+                            TableDumpV2Message::RibGeneric(entries) => {
+                                return Some(Ok(MrtUpdate::TableDumpV2Entry(TableDumpV2Entry {
+                                    timestamp,
+                                    rib_type: entries
+                                        .path_id
+                                        .map_or(TableDumpV2Type::RibGeneric, |_| {
+                                            TableDumpV2Type::RibGenericAddPath
+                                        }),
+                                    sequence_number: entries.sequence_number,
+                                    prefix: entries.nlri,
+                                    rib_entries: entries.rib_entries,
+                                })));
                             }
                             TableDumpV2Message::GeoPeerTable(_) => {
                                 continue;

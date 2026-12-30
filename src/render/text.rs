@@ -837,6 +837,7 @@ UPDATE:
                 link_state_nlris: None,
                 flowspec_nlris: None,
                 evpn_nlris: None,
+                ct_nlris: None,
             })
             .into(),
         );
@@ -890,6 +891,7 @@ UPDATE:
                 link_state_nlris: None,
                 flowspec_nlris: None,
                 evpn_nlris: None,
+                ct_nlris: None,
             })
             .into(),
         );
@@ -1126,6 +1128,7 @@ UPDATE:
                 link_state_nlris: Some(vec![]),
                 flowspec_nlris: Some(vec![]),
                 evpn_nlris: None,
+                ct_nlris: None,
             })
             .into(),
         );

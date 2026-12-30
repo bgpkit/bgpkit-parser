@@ -769,6 +769,94 @@ pub enum BgpValidationWarning {
         /// Raw Flags octet of the first offending Secure_Path Segment
         flags: u8,
     },
+    /// OPEN carries a Long-Lived Graceful Restart capability (code 71)
+    /// without a Graceful Restart capability (code 64) (RFC 9494 §3.1, §4.1,
+    /// §4.5). A conformant receiver disregards the LLGR capability; the parsed
+    /// OPEN is retained.
+    LlgrWithoutGracefulRestart,
+    /// A Cease NOTIFICATION carries Data on a subcode other than the
+    /// Administrative Shutdown (2) or Administrative Reset (4) subcodes that
+    /// RFC 9003 defines a Shutdown Communication for (RFC 9003 §2).
+    InvalidShutdownCommunicationSubcode { subcode: u8 },
+    /// The Length octet of an RFC 9003 Shutdown Communication disagrees with
+    /// the number of octets present in the NOTIFICATION Data field.
+    ShutdownCommunicationMalformedLength { declared: u8, actual: usize },
+    /// The RFC 9003 Shutdown Communication payload is not valid UTF-8 (or is
+    /// not the required UTF-8 shortest form) (RFC 9003 §2, §4).
+    ShutdownCommunicationInvalidUtf8 { reason: String },
+    /// A Finite State Machine Error NOTIFICATION subcode 1-3 must carry a
+    /// 1-octet Data field naming the unexpected message type (RFC 6608 §4).
+    UnexpectedMessageTypeDataLength { subcode: u8, length: usize },
+    /// An extended community of the RFC 9832 Transport Class format (type 0x0a
+    /// or 0x4a) carries a subtype other than 0x02 (Route Target). The community
+    /// stays raw, and RFC 9832 §7.14 calls for treat-as-withdraw.
+    TransportClassInvalidExtendedCommunity { subtype: u8, transitive: bool },
+    /// A Flow-Spec route carries a redirect-to-IPv4 extended community
+    /// (RFC 10085) while its AS_PATH contains an AS_SET or AS_CONFED_SET
+    /// segment; the community is invalid and ignored (RFC 10085 §2.1).
+    FlowSpecRedirectToIpv4Ignored,
+    /// A BGP CT route (SAFI 76) carries a BGP Prefix-SID SRv6 Service TLV with
+    /// a non-zero SRv6 Transposition Offset or Length (RFC 9832 §11.3.2.1:
+    /// the transposition scheme MUST NOT be used with BGP CT towards MPLS-only
+    /// devices).
+    ClassfulTransportPrefixSidTransposition,
+    /// A BMP Statistics Report TLV carries a Stat Len that disagrees with the
+    /// RFC 9972 §3.1 layout (8 octets for a global statistic, 11 octets for a
+    /// per-AFI/SAFI statistic).
+    BmpStatsInvalidLength {
+        stat_type: u16,
+        stat_len: u16,
+        expected: u16,
+    },
+    /// A global BMP statistic appears more than once in one Statistics Report
+    /// (RFC 9972 §3.1).
+    BmpStatsDuplicateGlobal { stat_type: u16 },
+    /// A per-AFI/SAFI BMP statistic repeats the same (AFI, SAFI) pair in one
+    /// Statistics Report (RFC 9972 §3.1).
+    BmpStatsDuplicateAfiSafi { stat_type: u16, afi: u16, safi: u8 },
+    /// A BMP Statistics Report carries a Loc-RIB statistic without Peer Type 3,
+    /// or a Loc-RIB Peer Type with a statistic that only applies to a per-peer
+    /// view (RFC 9972 §3.1, §5).
+    BmpStatsPeerTypeMismatch { stat_type: u16 },
+    /// The sum of per-AFI/SAFI BMP statistics disagrees with the corresponding
+    /// global statistic in one Statistics Report (RFC 9972 §5 SHOULD log, MUST
+    /// NOT disrupt the message).
+    BmpStatsCountDiscrepancy {
+        global_stat_type: u16,
+        global_value: u64,
+        per_afi_sum: u64,
+    },
+    /// A BMP Peer Up VRF/Table Name TLV (type 3) length is outside the RFC 9736
+    /// §3.3 / RFC 9069 §5.2.1 range of 1 to 255 bytes.
+    BmpPeerUpInvalidVrTableNameLength { info_len: u16 },
+    /// A BMP Peer Up VRF/Table Name TLV (type 3) value is not valid UTF-8
+    /// (RFC 9736 §3.3).
+    BmpPeerUpInvalidVrTableNameUtf8 { info_len: u16 },
+    /// A BMP Loc-RIB Peer Up Sent OPEN omits the 4-octet ASN capability
+    /// (code 65) required by RFC 9069 §5.2.
+    BmpLocalRibPeerUpMissingFourOctetAs,
+    /// A BMP Loc-RIB Peer Up OPEN message does not indicate the address family
+    /// capabilities (RFC 9069 §6.1.1).
+    BmpLocalRibPeerUpMissingAddressFamily,
+    /// A BMP Loc-RIB Peer Down Notification does not use reason code 6
+    /// (RFC 9069 §5.3).
+    BmpLocalRibPeerDownInvalidReason { reason: u8 },
+    /// A BMP Route Monitoring message conveys a locally sourced route (empty
+    /// AS_PATH) with a Peer Type other than the Loc-RIB Instance Peer Type
+    /// (RFC 9069 §4.2).
+    BmpLocallySourcedRouteNotLocalRib,
+    /// An Address Prefix ORF entry (ROUTE-REFRESH, ORF-Type 64) carries a
+    /// Maxlen greater than the maximum host address length of the message's
+    /// address family (RFC 5292 §2).
+    RouteRefreshOrfInvalidMaxLen {
+        orf_type: u8,
+        max_len: u8,
+        max_afi_len: u8,
+    },
+    /// A GEO_PEER_TABLE collector or peer coordinate pair mixes WGS84
+    /// coordinates with NAN values (RFC 6397 §4.1). `peer_index` is `None`
+    /// for the Collector coordinates and `Some(index)` for a Peer entry.
+    GeoPeerTableMixedNanCoordinates { peer_index: Option<usize> },
 }
 
 /// Requirement level of an RFC clause behind a validation rule.
@@ -929,13 +1017,34 @@ enum RuleId {
     BgpsecPrefixNotInMpReach,
     BgpsecSignatureSegmentCountMismatch,
     BgpsecSecurePathUnassignedFlags,
+    LlgrWithoutGracefulRestart,
+    InvalidShutdownCommunicationSubcode,
+    ShutdownCommunicationMalformedLength,
+    ShutdownCommunicationInvalidUtf8,
+    UnexpectedMessageTypeDataLength,
+    TransportClassInvalidExtendedCommunity,
+    FlowSpecRedirectToIpv4Ignored,
+    ClassfulTransportPrefixSidTransposition,
+    BmpStatsInvalidLength,
+    BmpStatsDuplicateGlobal,
+    BmpStatsDuplicateAfiSafi,
+    BmpStatsPeerTypeMismatch,
+    BmpStatsCountDiscrepancy,
+    BmpPeerUpInvalidVrTableNameLength,
+    BmpPeerUpInvalidVrTableNameUtf8,
+    BmpLocalRibPeerUpMissingFourOctetAs,
+    BmpLocalRibPeerUpMissingAddressFamily,
+    BmpLocalRibPeerDownInvalidReason,
+    BmpLocallySourcedRouteNotLocalRib,
+    RouteRefreshOrfInvalidMaxLen,
+    GeoPeerTableMixedNanCoordinates,
 }
 
 use RequirementLevel::{Must, MustNot, Should, ShouldNot};
 use RuleSide::{Both, Receiver, Sender};
 use ValidationAction::{AfiSafiDisable, AttributeDiscard, SessionReset, TreatAsWithdraw};
 
-static VALIDATION_RULES: [ValidationRule; 86] = [
+static VALIDATION_RULES: [ValidationRule; 107] = [
     ValidationRule {
         code: "attribute_flags_error",
         rfc_refs: &[
@@ -1595,6 +1704,133 @@ static VALIDATION_RULES: [ValidationRule; 86] = [
         rfc_refs: &[rfc_ref("RFC 8205", "3.1", Must, Sender)],
         action: RuleAction::Fixed(ValidationAction::None),
     },
+    ValidationRule {
+        code: "llgr_without_graceful_restart",
+        rfc_refs: &[
+            rfc_ref("RFC 9494", "3.1", Must, Sender),
+            rfc_ref("RFC 9494", "4.1", Must, Receiver),
+            rfc_ref("RFC 9494", "4.5", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "invalid_shutdown_communication_subcode",
+        rfc_refs: &[rfc_ref("RFC 9003", "2", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "shutdown_communication_malformed_length",
+        rfc_refs: &[
+            rfc_ref("RFC 9003", "2", Must, Sender),
+            rfc_ref("RFC 9003", "4", Should, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "shutdown_communication_invalid_utf8",
+        rfc_refs: &[
+            rfc_ref("RFC 9003", "2", Must, Receiver),
+            rfc_ref("RFC 9003", "4", Should, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "unexpected_message_type_data_length",
+        rfc_refs: &[rfc_ref("RFC 6608", "4", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "transport_class_invalid_extended_community",
+        rfc_refs: &[
+            rfc_ref("RFC 9832", "4.3", Must, Sender),
+            rfc_ref("RFC 9832", "7.14", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "flowspec_redirect_to_ipv4_ignored",
+        rfc_refs: &[rfc_ref("RFC 10085", "2.1", Must, Receiver)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "classful_transport_prefix_sid_transposition",
+        rfc_refs: &[rfc_ref("RFC 9832", "11.3.2.1", MustNot, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_stats_invalid_length",
+        rfc_refs: &[rfc_ref("RFC 9972", "3.1", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_stats_duplicate_global",
+        rfc_refs: &[rfc_ref("RFC 9972", "3.1", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_stats_duplicate_afi_safi",
+        rfc_refs: &[rfc_ref("RFC 9972", "3.1", MustNot, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_stats_peer_type_mismatch",
+        rfc_refs: &[
+            rfc_ref("RFC 9972", "3.1", Must, Sender),
+            rfc_ref("RFC 9972", "5", Must, Sender),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_stats_count_discrepancy",
+        rfc_refs: &[rfc_ref("RFC 9972", "5", Should, Receiver)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_peer_up_invalid_vr_table_name_length",
+        rfc_refs: &[
+            rfc_ref("RFC 9069", "5.2.1", Must, Sender),
+            rfc_ref("RFC 9736", "3.3", Must, Sender),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_peer_up_invalid_vr_table_name_utf8",
+        rfc_refs: &[
+            rfc_ref("RFC 9736", "3.3", Must, Sender),
+            rfc_ref("RFC 9069", "5.2.1", Must, Sender),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_local_rib_peer_up_missing_four_octet_as",
+        rfc_refs: &[rfc_ref("RFC 9069", "5.2", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_local_rib_peer_up_missing_address_family",
+        rfc_refs: &[rfc_ref("RFC 9069", "6.1.1", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_local_rib_peer_down_invalid_reason",
+        rfc_refs: &[rfc_ref("RFC 9069", "5.3", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "bmp_locally_sourced_route_not_local_rib",
+        rfc_refs: &[rfc_ref("RFC 9069", "4.2", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "route_refresh_orf_invalid_max_len",
+        rfc_refs: &[rfc_ref("RFC 5292", "2", Must, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "geo_peer_table_mixed_nan_coordinates",
+        rfc_refs: &[rfc_ref("RFC 6397", "4.1", MustNot, Sender)],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
 ];
 
 /// All validation rules with their RFC references, in enum declaration order.
@@ -1797,6 +2033,31 @@ impl BgpValidationWarning {
             // link-local-only next hop without a BGPID, discards the NHC.
             BgpValidationWarning::NhcLinkLocalNextHopWithoutBgpId
             | BgpValidationWarning::NhcNextHopMismatch { .. } => ValidationAction::AttributeDiscard,
+            BgpValidationWarning::LlgrWithoutGracefulRestart
+            | BgpValidationWarning::InvalidShutdownCommunicationSubcode { .. }
+            | BgpValidationWarning::ShutdownCommunicationMalformedLength { .. }
+            | BgpValidationWarning::ShutdownCommunicationInvalidUtf8 { .. }
+            | BgpValidationWarning::UnexpectedMessageTypeDataLength { .. }
+            | BgpValidationWarning::FlowSpecRedirectToIpv4Ignored
+            | BgpValidationWarning::ClassfulTransportPrefixSidTransposition
+            | BgpValidationWarning::BmpStatsInvalidLength { .. }
+            | BgpValidationWarning::BmpStatsDuplicateGlobal { .. }
+            | BgpValidationWarning::BmpStatsDuplicateAfiSafi { .. }
+            | BgpValidationWarning::BmpStatsPeerTypeMismatch { .. }
+            | BgpValidationWarning::BmpStatsCountDiscrepancy { .. }
+            | BgpValidationWarning::BmpPeerUpInvalidVrTableNameLength { .. }
+            | BgpValidationWarning::BmpPeerUpInvalidVrTableNameUtf8 { .. }
+            | BgpValidationWarning::BmpLocalRibPeerUpMissingFourOctetAs
+            | BgpValidationWarning::BmpLocalRibPeerUpMissingAddressFamily
+            | BgpValidationWarning::BmpLocalRibPeerDownInvalidReason { .. }
+            | BgpValidationWarning::BmpLocallySourcedRouteNotLocalRib
+            | BgpValidationWarning::RouteRefreshOrfInvalidMaxLen { .. }
+            | BgpValidationWarning::GeoPeerTableMixedNanCoordinates { .. } => {
+                ValidationAction::None
+            }
+            BgpValidationWarning::TransportClassInvalidExtendedCommunity { .. } => {
+                ValidationAction::TreatAsWithdraw
+            }
             // RFC 7606 §7.11: a malformed MP_REACH_NLRI next hop whose length
             // still decodes (an encoding the family does not allow) requires
             // session reset or AFI/SAFI disable; classify as the weaker
@@ -1996,6 +2257,63 @@ impl BgpValidationWarning {
             }
             BgpValidationWarning::BgpsecSecurePathUnassignedFlags { .. } => {
                 RuleId::BgpsecSecurePathUnassignedFlags
+            }
+            BgpValidationWarning::LlgrWithoutGracefulRestart => RuleId::LlgrWithoutGracefulRestart,
+            BgpValidationWarning::InvalidShutdownCommunicationSubcode { .. } => {
+                RuleId::InvalidShutdownCommunicationSubcode
+            }
+            BgpValidationWarning::ShutdownCommunicationMalformedLength { .. } => {
+                RuleId::ShutdownCommunicationMalformedLength
+            }
+            BgpValidationWarning::ShutdownCommunicationInvalidUtf8 { .. } => {
+                RuleId::ShutdownCommunicationInvalidUtf8
+            }
+            BgpValidationWarning::UnexpectedMessageTypeDataLength { .. } => {
+                RuleId::UnexpectedMessageTypeDataLength
+            }
+            BgpValidationWarning::TransportClassInvalidExtendedCommunity { .. } => {
+                RuleId::TransportClassInvalidExtendedCommunity
+            }
+            BgpValidationWarning::FlowSpecRedirectToIpv4Ignored => {
+                RuleId::FlowSpecRedirectToIpv4Ignored
+            }
+            BgpValidationWarning::ClassfulTransportPrefixSidTransposition => {
+                RuleId::ClassfulTransportPrefixSidTransposition
+            }
+            BgpValidationWarning::BmpStatsInvalidLength { .. } => RuleId::BmpStatsInvalidLength,
+            BgpValidationWarning::BmpStatsDuplicateGlobal { .. } => RuleId::BmpStatsDuplicateGlobal,
+            BgpValidationWarning::BmpStatsDuplicateAfiSafi { .. } => {
+                RuleId::BmpStatsDuplicateAfiSafi
+            }
+            BgpValidationWarning::BmpStatsPeerTypeMismatch { .. } => {
+                RuleId::BmpStatsPeerTypeMismatch
+            }
+            BgpValidationWarning::BmpStatsCountDiscrepancy { .. } => {
+                RuleId::BmpStatsCountDiscrepancy
+            }
+            BgpValidationWarning::BmpPeerUpInvalidVrTableNameLength { .. } => {
+                RuleId::BmpPeerUpInvalidVrTableNameLength
+            }
+            BgpValidationWarning::BmpPeerUpInvalidVrTableNameUtf8 { .. } => {
+                RuleId::BmpPeerUpInvalidVrTableNameUtf8
+            }
+            BgpValidationWarning::BmpLocalRibPeerUpMissingFourOctetAs => {
+                RuleId::BmpLocalRibPeerUpMissingFourOctetAs
+            }
+            BgpValidationWarning::BmpLocalRibPeerUpMissingAddressFamily => {
+                RuleId::BmpLocalRibPeerUpMissingAddressFamily
+            }
+            BgpValidationWarning::BmpLocalRibPeerDownInvalidReason { .. } => {
+                RuleId::BmpLocalRibPeerDownInvalidReason
+            }
+            BgpValidationWarning::BmpLocallySourcedRouteNotLocalRib => {
+                RuleId::BmpLocallySourcedRouteNotLocalRib
+            }
+            BgpValidationWarning::RouteRefreshOrfInvalidMaxLen { .. } => {
+                RuleId::RouteRefreshOrfInvalidMaxLen
+            }
+            BgpValidationWarning::GeoPeerTableMixedNanCoordinates { .. } => {
+                RuleId::GeoPeerTableMixedNanCoordinates
             }
         };
         &VALIDATION_RULES[id as usize]
@@ -2456,6 +2774,125 @@ impl Display for BgpValidationWarning {
                 f,
                 "BGPsec Secure_Path Segment Flags 0x{flags:02x} has unassigned bits set; the sender must set them to zero and the receiver ignores them (RFC 8205 §3.1)"
             ),
+            BgpValidationWarning::LlgrWithoutGracefulRestart => write!(
+                f,
+                "OPEN carries a Long-Lived Graceful Restart capability without a Graceful Restart capability; the LLGR capability is disregarded (RFC 9494 §3.1, §4.1, §4.5)"
+            ),
+            BgpValidationWarning::InvalidShutdownCommunicationSubcode { subcode } => write!(
+                f,
+                "Cease NOTIFICATION subcode {subcode} carries Data but a Shutdown Communication is only defined for subcodes 2 and 4 (RFC 9003 §2)"
+            ),
+            BgpValidationWarning::ShutdownCommunicationMalformedLength { declared, actual } => {
+                write!(
+                    f,
+                    "Shutdown Communication Length octet is {declared} but {actual} octet(s) follow (RFC 9003 §2)"
+                )
+            }
+            BgpValidationWarning::ShutdownCommunicationInvalidUtf8 { reason } => write!(
+                f,
+                "Shutdown Communication is not valid UTF-8: {reason} (RFC 9003 §2, §4)"
+            ),
+            BgpValidationWarning::UnexpectedMessageTypeDataLength { subcode, length } => write!(
+                f,
+                "Finite State Machine Error NOTIFICATION subcode {subcode} carries {length} Data octet(s); the unexpected message type is 1 octet (RFC 6608 §4)"
+            ),
+            BgpValidationWarning::TransportClassInvalidExtendedCommunity {
+                subtype,
+                transitive,
+            } => {
+                let kind = if *transitive {
+                    "transitive (0x0a)"
+                } else {
+                    "non-transitive (0x4a)"
+                };
+                write!(
+                    f,
+                    "Invalid {kind} Transport Class extended community with subtype 0x{subtype:02x}; only subtype 0x02 (Route Target) is defined (RFC 9832 §4.3, §7.14)"
+                )
+            }
+            BgpValidationWarning::FlowSpecRedirectToIpv4Ignored => write!(
+                f,
+                "Flow-Spec redirect-to-IPv4 extended community is invalid and ignored because AS_PATH contains an AS_SET or AS_CONFED_SET segment (RFC 10085 §2.1)"
+            ),
+            BgpValidationWarning::ClassfulTransportPrefixSidTransposition => write!(
+                f,
+                "BGP CT route carries a Prefix-SID with the SRv6 Transposition Scheme enabled (RFC 9832 §11.3.2.1)"
+            ),
+            BgpValidationWarning::BmpStatsInvalidLength {
+                stat_type,
+                stat_len,
+                expected,
+            } => write!(
+                f,
+                "BMP Statistics Report statistic type {stat_type} has Stat Len {stat_len}, expected {expected} (RFC 9972 §3.1)"
+            ),
+            BgpValidationWarning::BmpStatsDuplicateGlobal { stat_type } => write!(
+                f,
+                "BMP Statistics Report repeats global statistic type {stat_type} (RFC 9972 §3.1)"
+            ),
+            BgpValidationWarning::BmpStatsDuplicateAfiSafi {
+                stat_type,
+                afi,
+                safi,
+            } => write!(
+                f,
+                "BMP Statistics Report repeats per-AFI/SAFI statistic type {stat_type} for AFI {afi}/SAFI {safi} (RFC 9972 §3.1)"
+            ),
+            BgpValidationWarning::BmpStatsPeerTypeMismatch { stat_type } => write!(
+                f,
+                "BMP Statistics Report statistic type {stat_type} disagrees with the Per-Peer Header Peer Type (RFC 9972 §3.1, §5)"
+            ),
+            BgpValidationWarning::BmpStatsCountDiscrepancy {
+                global_stat_type,
+                global_value,
+                per_afi_sum,
+            } => write!(
+                f,
+                "BMP Statistics Report global statistic type {global_stat_type} is {global_value} but its per-AFI/SAFI counts sum to {per_afi_sum} (RFC 9972 §5)"
+            ),
+            BgpValidationWarning::BmpPeerUpInvalidVrTableNameLength { info_len } => write!(
+                f,
+                "BMP Peer Up VRF/Table Name TLV length {info_len} is outside 1-255 bytes (RFC 9736 §3.3, RFC 9069 §5.2.1)"
+            ),
+            BgpValidationWarning::BmpPeerUpInvalidVrTableNameUtf8 { info_len } => write!(
+                f,
+                "BMP Peer Up VRF/Table Name TLV ({info_len} bytes) is not valid UTF-8 (RFC 9736 §3.3)"
+            ),
+            BgpValidationWarning::BmpLocalRibPeerUpMissingFourOctetAs => write!(
+                f,
+                "BMP Loc-RIB Peer Up Sent OPEN lacks the 4-octet ASN capability (RFC 9069 §5.2)"
+            ),
+            BgpValidationWarning::BmpLocalRibPeerUpMissingAddressFamily => write!(
+                f,
+                "BMP Loc-RIB Peer Up OPEN message does not indicate the address family capabilities (RFC 9069 §6.1.1)"
+            ),
+            BgpValidationWarning::BmpLocalRibPeerDownInvalidReason { reason } => write!(
+                f,
+                "BMP Loc-RIB Peer Down Notification uses reason code {reason}, expected 6 (RFC 9069 §5.3)"
+            ),
+            BgpValidationWarning::BmpLocallySourcedRouteNotLocalRib => write!(
+                f,
+                "BMP Route Monitoring conveys a locally sourced route (empty AS_PATH) without the Loc-RIB Instance Peer Type (RFC 9069 §4.2)"
+            ),
+            BgpValidationWarning::RouteRefreshOrfInvalidMaxLen {
+                orf_type,
+                max_len,
+                max_afi_len,
+            } => write!(
+                f,
+                "ROUTE-REFRESH ORF-Type {orf_type} entry Maxlen {max_len} exceeds the AFI maximum {max_afi_len} (RFC 5292 §2)"
+            ),
+            BgpValidationWarning::GeoPeerTableMixedNanCoordinates { peer_index } => match peer_index
+            {
+                Some(index) => write!(
+                    f,
+                    "GEO_PEER_TABLE peer entry {index} mixes WGS84 coordinates and NAN values (RFC 6397 §4.1)"
+                ),
+                None => write!(
+                    f,
+                    "GEO_PEER_TABLE collector coordinates mix WGS84 coordinates and NAN values (RFC 6397 §4.1)"
+                ),
+            },
         }
     }
 }

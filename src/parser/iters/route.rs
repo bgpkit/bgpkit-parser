@@ -423,9 +423,36 @@ fn parse_table_dump_v2_routes(
             Ok(RouteRecordIter::Empty)
         }
         TableDumpV2Type::GeoPeerTable => Ok(RouteRecordIter::Empty),
-        TableDumpV2Type::RibGeneric | TableDumpV2Type::RibGenericAddPath => Err(
-            ParserError::Unsupported("TableDumpV2 RibGeneric is not currently supported".into()),
-        ),
+        TableDumpV2Type::RibGeneric | TableDumpV2Type::RibGenericAddPath => {
+            let _sequence_number = data.read_u32()?;
+            let afi_number = data.read_u16()?;
+            let safi_number = data.read_u8()?;
+            let afi = Afi::try_from(afi_number).map_err(|_| {
+                ParserError::ParseError(format!("Unknown AFI {afi_number} in RIB_GENERIC"))
+            })?;
+            let safi = Safi::try_from(safi_number).map_err(|_| {
+                ParserError::ParseError(format!("Unknown SAFI {safi_number} in RIB_GENERIC"))
+            })?;
+            let is_nlri_add_path = matches!(v2_type, TableDumpV2Type::RibGenericAddPath);
+            let prefix = data.read_nlri_prefix(&afi, is_nlri_add_path)?;
+            let entry_count = data.read_u16()?;
+            // RIB entries carry no path identifier even in RIB_GENERIC_ADDPATH.
+            validate_rib_afi_entry_frames(data.as_ref(), false, entry_count)?;
+            let Some(peer_table) = peer_table.clone() else {
+                return Err(ParserError::ParseError(
+                    "peer table not set for TableDumpV2 RIB entries".to_string(),
+                ));
+            };
+            Ok(RouteRecordIter::RibAfi(RouteRibAfiIter {
+                data,
+                peer_table,
+                afi,
+                safi,
+                is_add_path: false,
+                prefix,
+                remaining_entries: entry_count,
+            }))
+        }
         rib_type => {
             let (afi, safi, is_add_path) = crate::parser::mrt::frame::rib_afi_safi(rib_type)
                 .ok_or_else(|| {

@@ -220,6 +220,14 @@ pub fn record_validation_warnings(record: &MrtRecord) -> Vec<BgpValidationWarnin
             .iter()
             .flat_map(|entry| entry.attributes.validation_warnings().iter().cloned())
             .collect(),
+        MrtMessage::TableDumpV2Message(TableDumpV2Message::RibGeneric(rib)) => rib
+            .rib_entries
+            .iter()
+            .flat_map(|entry| entry.attributes.validation_warnings().iter().cloned())
+            .collect(),
+        MrtMessage::TableDumpV2Message(TableDumpV2Message::GeoPeerTable(table)) => {
+            table.validation_warnings()
+        }
         _ => Vec::new(),
     }
 }
@@ -229,6 +237,7 @@ fn update_warnings(message: &BgpMessage) -> Vec<BgpValidationWarning> {
         BgpMessage::Open(open) => open.validation_warnings(),
         BgpMessage::Update(update) => update.attributes.validation_warnings().to_vec(),
         BgpMessage::RouteRefresh(refresh) => refresh.validation_warnings(),
+        BgpMessage::Notification(notification) => notification.validation_warnings(),
         _ => Vec::new(),
     }
 }
@@ -441,13 +450,39 @@ fn locate_warning_span(
         | W::MultipleCapabilitiesParameters { .. }
         | W::MultipleGracefulRestartCapabilities { .. }
         | W::UnsupportedOptionalParameter { .. }
-        | W::MalformedCapabilityValue { .. } => section_span("bgp.open"),
+        | W::MalformedCapabilityValue { .. }
+        | W::LlgrWithoutGracefulRestart => section_span("bgp.open"),
         W::As4PathConfedSegmentsDiscarded { .. } => current_attr_span(17),
         W::NextHopWithMpReach | W::NextHopWithoutLegacyNlri => current_attr_span(3),
+        W::InvalidShutdownCommunicationSubcode { .. }
+        | W::ShutdownCommunicationMalformedLength { .. }
+        | W::ShutdownCommunicationInvalidUtf8 { .. }
+        | W::UnexpectedMessageTypeDataLength { .. } => {
+            section_span("bgp.notification.data").or_else(|| section_span("bgp.notification"))
+        }
+        W::TransportClassInvalidExtendedCommunity { .. } | W::FlowSpecRedirectToIpv4Ignored => {
+            current_attr_span(16).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::ClassfulTransportPrefixSidTransposition => {
+            current_attr_span(40).or_else(|| section_span("bgp.update.path_attributes"))
+        }
         W::BmpMissingRequiredTlv { .. }
         | W::BmpRouteMirroringNoTlvs
         | W::BmpRouteMirroringErroredPduWithoutBgpMessage
-        | W::BmpStatsReportEmpty => None,
+        | W::BmpStatsReportEmpty
+        | W::BmpStatsInvalidLength { .. }
+        | W::BmpStatsDuplicateGlobal { .. }
+        | W::BmpStatsDuplicateAfiSafi { .. }
+        | W::BmpStatsPeerTypeMismatch { .. }
+        | W::BmpStatsCountDiscrepancy { .. }
+        | W::BmpPeerUpInvalidVrTableNameLength { .. }
+        | W::BmpPeerUpInvalidVrTableNameUtf8 { .. }
+        | W::BmpLocalRibPeerUpMissingFourOctetAs
+        | W::BmpLocalRibPeerUpMissingAddressFamily
+        | W::BmpLocalRibPeerDownInvalidReason { .. }
+        | W::BmpLocallySourcedRouteNotLocalRib => None,
+        W::RouteRefreshOrfInvalidMaxLen { .. } => section_span("bgp.route_refresh"),
+        W::GeoPeerTableMixedNanCoordinates { .. } => None,
         W::BgpsecPathMalformed { .. }
         | W::BgpsecSecurePathUnassignedFlags { .. }
         | W::BgpsecSignatureSegmentCountMismatch { .. } => {

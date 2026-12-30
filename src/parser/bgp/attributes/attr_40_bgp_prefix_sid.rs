@@ -354,6 +354,20 @@ pub(crate) fn validate_bgp_prefix_sid_route(
                 }
             }
         }
+    } else if matches!(afi, 1 | 2) && safi == 76 {
+        // RFC 9832 §11.3.2.1: a BGP CT route must not use the SRv6
+        // Transposition Scheme for interoperability with MPLS-only devices.
+        if let Some(service) = attr.srv6_l3_service() {
+            for info in service.sid_informations() {
+                let Some(structure) = info.sid_structure() else {
+                    continue;
+                };
+                if structure.transposition_offset != 0 || structure.transposition_length != 0 {
+                    warnings.push(BgpValidationWarning::ClassfulTransportPrefixSidTransposition);
+                    break;
+                }
+            }
+        }
     } else if matches!(afi, 1 | 2) && matches!(safi, 1 | 2) {
         // Global IPv4/IPv6 service has no label field: the Transposition
         // Scheme is not applicable, so offset and length must be 0.

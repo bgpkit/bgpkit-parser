@@ -2,7 +2,8 @@ use crate::bgp::attributes::parse_attributes;
 use crate::encoder::sink::with_u16_len;
 use crate::error::{check_max, EncodingError};
 use crate::models::{
-    Afi, AsnLength, NetworkPrefix, RibAfiEntries, RibEntry, Safi, TableDumpV2Type,
+    Afi, AsnLength, NetworkPrefix, RibAfiEntries, RibEntry, RibGenericEntries, Safi,
+    TableDumpV2Type,
 };
 use crate::parser::ReadUtils;
 use crate::ParserError;
@@ -120,6 +121,76 @@ pub fn parse_rib_afi_entries(
         prefix,
         rib_entries,
     })
+}
+
+/// Parse a RIB_GENERIC (subtype 6) or RIB_GENERIC_ADDPATH (subtype 12) body.
+///
+/// RFC 6396 §4.3.3 defines the RIB_GENERIC header: Sequence Number, AFI,
+/// SAFI, one NLRI specific to the AFI/SAFI, Entry Count and RIB entries.
+/// RFC 8050 §4.2 adds RIB_GENERIC_ADDPATH: the single NLRI carries a 4-octet
+/// Path Identifier before it, while the RIB Entries are not redefined and
+/// carry no path identifier.
+pub fn parse_rib_generic_entries(
+    data: &mut Bytes,
+    rib_type: TableDumpV2Type,
+) -> Result<RibGenericEntries, ParserError> {
+    let sequence_number = data.read_u32()?;
+    let afi_number = data.read_u16()?;
+    let safi_number = data.read_u8()?;
+    let afi = Afi::try_from(afi_number)
+        .map_err(|_| ParserError::ParseError(format!("Unknown AFI {afi_number} in RIB_GENERIC")))?;
+    let safi = Safi::try_from(safi_number).map_err(|_| {
+        ParserError::ParseError(format!("Unknown SAFI {safi_number} in RIB_GENERIC"))
+    })?;
+    let is_add_path = matches!(rib_type, TableDumpV2Type::RibGenericAddPath);
+    let nlri = data.read_nlri_prefix(&afi, is_add_path)?;
+    let path_id = nlri.path_id;
+    let entry_count = data.read_u16()?;
+
+    // RIB entries follow the common RIB entry layout with no path identifier
+    // (RFC 8050 §4.2).
+    validate_rib_afi_entry_frames(data.as_ref(), false, entry_count)?;
+    let max_possible = data.remaining() / rib_entry_min_len(false);
+    let mut rib_entries = Vec::with_capacity((entry_count as usize).min(max_possible));
+    for _ in 0..entry_count {
+        let entry = parse_rib_entry(data, false, &afi, &safi, nlri)?;
+        rib_entries.push(entry);
+    }
+
+    Ok(RibGenericEntries {
+        sequence_number,
+        afi,
+        safi,
+        nlri,
+        path_id,
+        rib_entries,
+    })
+}
+
+impl RibGenericEntries {
+    /// Encode a RIB_GENERIC or RIB_GENERIC_ADDPATH body (RFC 6396 §4.3.3,
+    /// RFC 8050 §4.2). The NLRI carries the path identifier when present; RIB
+    /// entries never carry one in these subtypes.
+    pub fn encode(&self) -> Result<Bytes, EncodingError> {
+        if self.path_id != self.nlri.path_id {
+            return Err(EncodingError::unencodable(
+                "TABLE_DUMP_V2 RIB_GENERIC NLRI",
+                "the record path identifier disagrees with the NLRI path identifier",
+            ));
+        }
+        let mut bytes = BytesMut::new();
+        bytes.put_u32(self.sequence_number);
+        bytes.put_u16(self.afi as u16);
+        bytes.put_u8(self.safi as u8);
+        bytes.extend(self.nlri.encode());
+        let entry_count = self.rib_entries.len();
+        check_max("RIB entry count", entry_count, u16::MAX as usize)?;
+        bytes.put_u16(entry_count as u16);
+        for entry in &self.rib_entries {
+            entry.encode_for_rib_type(false, &mut bytes)?;
+        }
+        Ok(bytes.freeze())
+    }
 }
 
 /// RIB entry: one prefix per entry

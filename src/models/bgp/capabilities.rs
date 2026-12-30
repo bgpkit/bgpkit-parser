@@ -228,6 +228,9 @@ impl MultiprotocolExtensionsCapability {
 pub struct GracefulRestartCapability {
     /// Restart state flag - indicates BGP speaker has restarted
     pub restart_state: bool,
+    /// Notification flag (N bit) - RFC 8538 §4.2: the speaker is willing to
+    /// receive and send NOTIFICATION messages with the Hard Reset subcode.
+    pub n_bit: bool,
     /// Restart time in seconds
     pub restart_time: u16,
     /// List of address families that support Graceful Restart
@@ -247,7 +250,7 @@ pub struct GracefulRestartAddressFamily {
 }
 
 impl GracefulRestartCapability {
-    /// Create a new Graceful Restart capability
+    /// Create a new Graceful Restart capability with the N bit cleared.
     pub fn new(
         restart_state: bool,
         restart_time: u16,
@@ -255,9 +258,16 @@ impl GracefulRestartCapability {
     ) -> Self {
         Self {
             restart_state,
+            n_bit: false,
             restart_time,
             address_families,
         }
+    }
+
+    /// Set the RFC 8538 Notification (N) flag on this capability.
+    pub fn with_n_bit(mut self, n_bit: bool) -> Self {
+        self.n_bit = n_bit;
+        self
     }
 
     /// Parse Graceful Restart capability from raw bytes - RFC 4724
@@ -274,9 +284,12 @@ impl GracefulRestartCapability {
             )));
         }
 
-        // Parse restart flags and time (16 bits total)
+        // Parse restart flags and time (16 bits total): bit 0 (0x8000) is the
+        // R flag, bit 1 (0x4000) is the RFC 8538 N flag, bits 2-3 are unassigned
+        // and ignored, and the low 12 bits hold the Restart Time.
         let restart_flags_and_time = data.read_u16()?;
-        let restart_state = (restart_flags_and_time & 0x8000) != 0; // Most significant bit
+        let restart_state = (restart_flags_and_time & 0x8000) != 0;
+        let n_bit = (restart_flags_and_time & 0x4000) != 0;
         let restart_time = restart_flags_and_time & 0x0FFF; // Lower 12 bits
 
         let mut address_families = Vec::new();
@@ -304,11 +317,10 @@ impl GracefulRestartCapability {
             });
         }
 
-        Ok(GracefulRestartCapability::new(
-            restart_state,
-            restart_time,
-            address_families,
-        ))
+        Ok(
+            GracefulRestartCapability::new(restart_state, restart_time, address_families)
+                .with_n_bit(n_bit),
+        )
     }
 
     /// Encode Graceful Restart capability to raw bytes - RFC 4724
@@ -317,11 +329,13 @@ impl GracefulRestartCapability {
         let mut bytes = BytesMut::with_capacity(2 + self.address_families.len() * 4);
 
         // Encode restart flags and time
-        let restart_flags_and_time = if self.restart_state {
-            0x8000 | (self.restart_time & 0x0FFF)
-        } else {
-            self.restart_time & 0x0FFF
-        };
+        let mut restart_flags_and_time = self.restart_time & 0x0FFF;
+        if self.restart_state {
+            restart_flags_and_time |= 0x8000;
+        }
+        if self.n_bit {
+            restart_flags_and_time |= 0x4000;
+        }
         bytes.put_u16(restart_flags_and_time);
 
         // Encode address family entries
@@ -332,6 +346,88 @@ impl GracefulRestartCapability {
             bytes.put_u8(flags); // Flags (1 byte)
         }
 
+        bytes.freeze()
+    }
+}
+
+/// Long-Lived Graceful Restart capability - RFC 9494 §3.1
+///
+/// The capability value is a sequence of zero or more 7-octet tuples:
+/// `<AFI, SAFI, Flags, LLST>` where LLST is a 24-bit Long-Lived Stale Time in
+/// seconds and only the most significant Flags bit (the F bit) is defined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LongLivedGracefulRestartCapability {
+    /// Per-family LLGR tuples in wire order
+    pub address_families: Vec<LongLivedGracefulRestartAddressFamily>,
+}
+
+/// One `<AFI, SAFI, Flags, LLST>` tuple of the Long-Lived Graceful Restart
+/// capability - RFC 9494 §3.1
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LongLivedGracefulRestartAddressFamily {
+    /// Address Family Identifier
+    pub afi: Afi,
+    /// Subsequent Address Family Identifier
+    pub safi: Safi,
+    /// F bit: state for this family was preserved during the previous restart
+    pub forwarding_preserved: bool,
+    /// Long-Lived Stale Time in seconds (24-bit)
+    pub llst: u32,
+}
+
+impl LongLivedGracefulRestartCapability {
+    /// Create a new Long-Lived Graceful Restart capability.
+    pub fn new(address_families: Vec<LongLivedGracefulRestartAddressFamily>) -> Self {
+        Self { address_families }
+    }
+
+    /// Parse the LLGR capability value - RFC 9494 §3.1.
+    ///
+    /// Each tuple is 7 octets: AFI (2), SAFI (1), Flags (1), LLST (3). The
+    /// reserved Flags bits are ignored on receipt (RFC 9494 §3.1).
+    #[cfg(feature = "parser")]
+    pub fn parse(mut data: Bytes) -> Result<Self, ParserError> {
+        if !data.len().is_multiple_of(7) {
+            return Err(ParserError::ParseError(format!(
+                "Long-Lived Graceful Restart capability length {} is not divisible by 7",
+                data.len()
+            )));
+        }
+        let mut address_families = Vec::with_capacity(data.len() / 7);
+        while data.len() >= 7 {
+            let afi = data.read_afi()?;
+            let safi_u8 = data.read_u8()?;
+            let safi = Safi::try_from(safi_u8)
+                .map_err(|_| ParserError::ParseError(format!("Unknown SAFI type: {}", safi_u8)))?;
+            let flags = data.read_u8()?;
+            let llst = data.read_u24()?;
+            address_families.push(LongLivedGracefulRestartAddressFamily {
+                afi,
+                safi,
+                forwarding_preserved: (flags & 0x80) != 0,
+                llst,
+            });
+        }
+        Ok(Self::new(address_families))
+    }
+
+    /// Encode the LLGR capability value - RFC 9494 §3.1.
+    ///
+    /// Reserved Flags bits are written as zero.
+    #[cfg(feature = "parser")]
+    pub fn encode(&self) -> Bytes {
+        let mut bytes = BytesMut::with_capacity(self.address_families.len() * 7);
+        for af in &self.address_families {
+            bytes.put_u16(af.afi as u16);
+            bytes.put_u8(af.safi as u8);
+            bytes.put_u8(if af.forwarding_preserved { 0x80 } else { 0 });
+            let llst = af.llst & 0x00FF_FFFF;
+            bytes.put_u8((llst >> 16) as u8);
+            bytes.put_u8((llst >> 8) as u8);
+            bytes.put_u8(llst as u8);
+        }
         bytes.freeze()
     }
 }

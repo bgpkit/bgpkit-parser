@@ -128,12 +128,48 @@ pub(crate) fn parse_extended_community_one<R: crate::parser::ReadUtils>(
 
         ExtendedCommunityType::TransitiveOpaque => {
             let sub_type = input.read_u8()?;
-            let mut value: [u8; 6] = [0; 6];
-            input.read_exact(&mut value)?;
-            ExtendedCommunity::TransitiveOpaque(OpaqueExtCommunity {
-                subtype: sub_type,
-                value,
-            })
+            match sub_type {
+                // Color Extended Community - RFC 9012 §4.5 (2-octet Flags + 4-octet Color)
+                0x0b => {
+                    let flags = input.read_u16()?;
+                    let color = input.read_u32()?;
+                    ExtendedCommunity::Color(ColorExtCommunity { flags, color })
+                }
+                _ => {
+                    let mut value: [u8; 6] = [0; 6];
+                    input.read_exact(&mut value)?;
+                    ExtendedCommunity::TransitiveOpaque(OpaqueExtCommunity {
+                        subtype: sub_type,
+                        value,
+                    })
+                }
+            }
+        }
+        ExtendedCommunityType::TransportClass
+        | ExtendedCommunityType::NonTransitiveTransportClass => {
+            // Transport Class extended community - RFC 9832 §4.3. Only subtype
+            // 0x02 (Route Target) is defined; other subtypes keep the octets
+            // verbatim so a receiver can report them as invalid.
+            let transitive = ec_type_u8 == 0x0a;
+            let sub_type = input.read_u8()?;
+            match sub_type {
+                0x02 => {
+                    let reserved = input.read_u16()?;
+                    let tc_id = input.read_u32()?;
+                    ExtendedCommunity::TransportClassRouteTarget(TransportClassRouteTarget {
+                        reserved,
+                        tc_id,
+                        transitive,
+                    })
+                }
+                _ => {
+                    let mut buffer: [u8; 8] = [0; 8];
+                    buffer[0] = ec_type_u8;
+                    buffer[1] = sub_type;
+                    input.read_exact(&mut buffer[2..])?;
+                    ExtendedCommunity::Raw(buffer)
+                }
+            }
         }
         ExtendedCommunityType::NonTransitiveOpaque => {
             let sub_type = input.read_u8()?;
@@ -492,6 +528,20 @@ pub fn encode_extended_communities(
                 bytes.put_u8(u8::from(mobility.sticky));
                 bytes.put_u8(0); // reserved
                 bytes.put_u32(mobility.sequence);
+            }
+            ExtendedCommunity::TransportClassRouteTarget(tc) => {
+                // RFC 9832 §4.3: subtype 0x02, the Reserved field is preserved
+                // unaltered on receipt (a freshly constructed value carries 0).
+                bytes.put_u8(ec_type);
+                bytes.put_u8(0x02);
+                bytes.put_u16(tc.reserved);
+                bytes.put_u32(tc.tc_id);
+            }
+            ExtendedCommunity::Color(color) => {
+                bytes.put_u8(ec_type);
+                bytes.put_u8(0x0b);
+                bytes.put_u16(color.flags);
+                bytes.put_u32(color.color);
             }
             ExtendedCommunity::Raw(raw) => {
                 bytes.put_slice(raw);

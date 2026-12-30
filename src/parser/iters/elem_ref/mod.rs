@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 /*!
-Borrowed element views over the records this path serves: `TABLE_DUMP_V2` `RIB_AFI` entries and
-`BGP4MP_AS4` updates.
+Borrowed element views over the records this path serves: `TABLE_DUMP_V2` `RIB_AFI` and
+IPv4/IPv6 `RIB_GENERIC` entries and `BGP4MP_AS4` updates.
 
 [`BgpkitParser::next_record_elems`](crate::BgpkitParser::next_record_elems) reads one record body
 into a reusable buffer owned by the parser and lends a [`RecordElems`] batch over its RIB entries.
@@ -332,7 +332,7 @@ pub(crate) fn next_batch<R: Read>(parser: &mut BgpkitParser<R>) -> NextBatch<'_>
                     header,
                     entries_bytes,
                     peers,
-                    prefix.prefix,
+                    prefix,
                     entry_count,
                     flags,
                 ));
@@ -367,7 +367,7 @@ pub(crate) fn next_record_elems_impl<R: Read>(
     enum Framed {
         Rib {
             header: CommonHeader,
-            prefix: IpNet,
+            prefix: NetworkPrefix,
             entry_count: u16,
             flags: u8,
             entries_offset: usize,
@@ -422,7 +422,7 @@ pub(crate) fn next_record_elems_impl<R: Read>(
                 }
                 break Framed::Rib {
                     header: common_header,
-                    prefix: prefix.prefix,
+                    prefix,
                     entry_count,
                     flags,
                     entries_offset,
@@ -587,11 +587,12 @@ pub struct RecordElems<'a> {
 
 /// Where a [`RecordElems`] batch takes its elements from.
 enum RecordSource<'a> {
-    /// `TABLE_DUMP_V2` `RIB_AFI`: one prefix, and entries that name a peer and carry attributes.
+    /// `TABLE_DUMP_V2` RIB record (`RIB_AFI` or `RIB_GENERIC`): one prefix, and entries that name
+    /// a peer and carry attributes.
     Rib {
         entries_bytes: &'a [u8],
         peers: &'a [Peer],
-        prefix: IpNet,
+        prefix: NetworkPrefix,
         entry_count: u16,
         flags: u8,
     },
@@ -613,7 +614,7 @@ impl<'a> RecordElems<'a> {
         header: CommonHeader,
         entries_bytes: &'a [u8],
         peers: &'a [Peer],
-        prefix: IpNet,
+        prefix: NetworkPrefix,
         entry_count: u16,
         flags: u8,
     ) -> Self {
@@ -743,7 +744,7 @@ enum IterSource<'a> {
     Rib {
         data: &'a [u8],
         peers: &'a [Peer],
-        prefix: IpNet,
+        prefix: NetworkPrefix,
         remaining: u16,
         flags: u8,
     },

@@ -531,7 +531,7 @@ pub fn parse_labeled_nlri(
 /// Parse prefix with trailing bit masking per RFC 4760.
 ///
 /// Uses stack-allocated arrays to avoid heap allocations on the hot path.
-fn parse_prefix_with_masking(
+pub(crate) fn parse_prefix_with_masking(
     afi: Afi,
     data: &[u8],
     prefix_bits: u8,

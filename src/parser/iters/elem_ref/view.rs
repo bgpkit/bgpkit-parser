@@ -666,6 +666,7 @@ impl<'a> CommunitiesView<'a> {
         CommunitiesIter {
             rest_attrs: self.attr_bytes,
             cur_kind: ActiveCommunityAttr::None,
+            seen_large: Vec::new(),
         }
     }
 }
@@ -833,6 +834,9 @@ enum ActiveCommunityAttr<'a> {
 pub struct CommunitiesIter<'a> {
     rest_attrs: &'a [u8],
     cur_kind: ActiveCommunityAttr<'a>,
+    /// Large communities already yielded from the current attribute, so
+    /// RFC 8092 §3 duplicates are silently removed as the owned decoder does.
+    seen_large: Vec<LargeCommunity>,
 }
 
 impl Iterator for CommunitiesIter<'_> {
@@ -889,13 +893,19 @@ impl Iterator for CommunitiesIter<'_> {
                         let d0 = words[1].get();
                         let d1 = words[2].get();
                         *words = &words[3..];
-                        return Some(MetaCommunity::Large(LargeCommunity::new(ga, [d0, d1])));
+                        let community = LargeCommunity::new(ga, [d0, d1]);
+                        if self.seen_large.contains(&community) {
+                            continue;
+                        }
+                        self.seen_large.push(community);
+                        return Some(MetaCommunity::Large(community));
                     }
                 }
                 ActiveCommunityAttr::None => {}
             }
 
             self.cur_kind = ActiveCommunityAttr::None;
+            self.seen_large.clear();
             let (code, val, next_rest) = next_attr_tlv(self.rest_attrs)?;
             self.rest_attrs = next_rest;
             match AttrType::from(code) {

@@ -19,12 +19,7 @@ impl MrtMessage {
             MrtMessage::TableDumpV2Message(m) => match m {
                 TableDumpV2Message::PeerIndexTable(p) => p.encode()?,
                 TableDumpV2Message::RibAfi(r) => r.encode()?,
-                TableDumpV2Message::RibGeneric(_) => {
-                    return Err(EncodingError::unencodable(
-                        "MRT TABLE_DUMP_V2 RIB_GENERIC message",
-                        "encoding not implemented",
-                    ));
-                }
+                TableDumpV2Message::RibGeneric(rib) => rib.encode()?,
                 TableDumpV2Message::GeoPeerTable(g) => g.encode()?,
             },
             MrtMessage::Bgp4Mp(m) => {

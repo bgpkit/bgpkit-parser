@@ -1701,6 +1701,140 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             "bgpsec_secure_path_unassigned_flags",
             ValidationAction::None,
         ),
+        (
+            BgpValidationWarning::LlgrWithoutGracefulRestart,
+            "llgr_without_graceful_restart",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::InvalidShutdownCommunicationSubcode { subcode: 3 },
+            "invalid_shutdown_communication_subcode",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::ShutdownCommunicationMalformedLength {
+                declared: 4,
+                actual: 2,
+            },
+            "shutdown_communication_malformed_length",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::ShutdownCommunicationInvalidUtf8 {
+                reason: "invalid".into(),
+            },
+            "shutdown_communication_invalid_utf8",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::UnexpectedMessageTypeDataLength {
+                subcode: 3,
+                length: 0,
+            },
+            "unexpected_message_type_data_length",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::TransportClassInvalidExtendedCommunity {
+                subtype: 3,
+                transitive: true,
+            },
+            "transport_class_invalid_extended_community",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::FlowSpecRedirectToIpv4Ignored,
+            "flowspec_redirect_to_ipv4_ignored",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::ClassfulTransportPrefixSidTransposition,
+            "classful_transport_prefix_sid_transposition",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpStatsInvalidLength {
+                stat_type: 18,
+                stat_len: 4,
+                expected: 8,
+            },
+            "bmp_stats_invalid_length",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpStatsDuplicateGlobal { stat_type: 20 },
+            "bmp_stats_duplicate_global",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpStatsDuplicateAfiSafi {
+                stat_type: 21,
+                afi: 1,
+                safi: 1,
+            },
+            "bmp_stats_duplicate_afi_safi",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpStatsPeerTypeMismatch { stat_type: 18 },
+            "bmp_stats_peer_type_mismatch",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpStatsCountDiscrepancy {
+                global_stat_type: 18,
+                global_value: 100,
+                per_afi_sum: 50,
+            },
+            "bmp_stats_count_discrepancy",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpPeerUpInvalidVrTableNameLength { info_len: 0 },
+            "bmp_peer_up_invalid_vr_table_name_length",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpPeerUpInvalidVrTableNameUtf8 { info_len: 1 },
+            "bmp_peer_up_invalid_vr_table_name_utf8",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpLocalRibPeerUpMissingFourOctetAs,
+            "bmp_local_rib_peer_up_missing_four_octet_as",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpLocalRibPeerUpMissingAddressFamily,
+            "bmp_local_rib_peer_up_missing_address_family",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpLocalRibPeerDownInvalidReason { reason: 1 },
+            "bmp_local_rib_peer_down_invalid_reason",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpLocallySourcedRouteNotLocalRib,
+            "bmp_locally_sourced_route_not_local_rib",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::RouteRefreshOrfInvalidMaxLen {
+                orf_type: 64,
+                max_len: 33,
+                max_afi_len: 32,
+            },
+            "route_refresh_orf_invalid_max_len",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::GeoPeerTableMixedNanCoordinates {
+                peer_index: Some(0),
+            },
+            "geo_peer_table_mixed_nan_coordinates",
+            ValidationAction::None,
+        ),
     ];
 
     let mut seen_codes = HashSet::new();
@@ -1710,13 +1844,13 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         assert!(!warning.to_string().is_empty());
         seen_codes.insert(warning.code());
     }
-    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012/8669/9252/9793/7311/10093/4271/6793/4724/5492/7313/7854/8205).
-    assert_eq!(seen_codes.len(), 86);
+    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012/8669/9252/9793/7311/10093/8205/9832/9494/9003/9972/9069/8050).
+    assert_eq!(seen_codes.len(), 107);
 
     // Every rule carries unique code and at least one RFC reference; the
     // warning's own code()/action() must agree with its static metadata.
     let rules = validation_rules();
-    assert_eq!(rules.len(), 86);
+    assert_eq!(rules.len(), 107);
     let mut rule_codes = HashSet::new();
     for rule in rules {
         assert!(
