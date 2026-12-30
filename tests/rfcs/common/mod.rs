@@ -182,3 +182,32 @@ pub fn parse_update_attrs(attrs: &[u8]) -> BgpUpdateMessage {
     )
     .expect("UPDATE parses")
 }
+
+/// A BMP version 3 message with a 42-octet Per-Peer Header and the given body.
+///
+/// `peer_type` uses the RFC 7854 §4.2 values (0 Global, 1 RD, 2 Local,
+/// 3 Loc-RIB); the peer flags octet is zero (IPv4, 4-octet ASN). Loc-RIB
+/// messages carry the zero-filled Peer Address RFC 9069 requires.
+pub fn bmp_v3_message(msg_type: u8, peer_type: u8, body: &[u8]) -> Bytes {
+    let mut content = Vec::new();
+    content.push(peer_type);
+    content.push(0); // Peer Flags (or Loc-RIB Instance Peer Flags)
+    content.extend_from_slice(&0u64.to_be_bytes()); // Peer Distinguisher
+    let mut peer_addr = [0u8; 16];
+    if peer_type != 3 {
+        peer_addr[12..16].copy_from_slice(&[192, 0, 2, 1]);
+    }
+    content.extend_from_slice(&peer_addr);
+    content.extend_from_slice(&65000u32.to_be_bytes()); // Peer AS
+    content.extend_from_slice(&[192, 0, 2, 1]); // Peer BGP ID
+    content.extend_from_slice(&0u32.to_be_bytes()); // Timestamp seconds
+    content.extend_from_slice(&0u32.to_be_bytes()); // Timestamp microseconds
+    content.extend_from_slice(body);
+
+    let length = 6 + content.len();
+    let mut wire = vec![3u8];
+    wire.extend_from_slice(&(length as u32).to_be_bytes());
+    wire.push(msg_type);
+    wire.extend_from_slice(&content);
+    Bytes::from(wire)
+}
