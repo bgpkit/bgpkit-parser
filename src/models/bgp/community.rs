@@ -185,6 +185,23 @@ impl ExtendedCommunity {
             ExtendedCommunity::Raw(buffer) => ExtendedCommunityType::from_byte(buffer[0]),
         }
     }
+
+    /// The MAC address carried by an EVPN Router's MAC Extended Community
+    /// (type 0x06, subtype 0x03; RFC 9135 §8.1).
+    ///
+    /// The EVPN sub-types other than MAC Mobility are kept in the
+    /// wire-preserving [`ExtendedCommunity::Raw`] form; this accessor decodes
+    /// the Router's MAC from that form. RFC 9012 §4.2 requires this MAC to
+    /// take precedence over the MAC carried in a VXLAN or NVGRE Encapsulation
+    /// sub-TLV when both are present.
+    pub fn router_mac(&self) -> Option<[u8; 6]> {
+        match self {
+            ExtendedCommunity::Raw(bytes) if bytes[0] == 0x06 && bytes[1] == 0x03 => {
+                Some([bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, Copy, Eq)]

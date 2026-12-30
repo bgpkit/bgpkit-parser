@@ -471,6 +471,45 @@ pub enum BgpValidationWarning {
         /// 48-octet next hop.
         link_local: bool,
     },
+    /// Tunnel Encapsulation attribute value has trailing octets that do not
+    /// form a Tunnel TLV header (RFC 9012 §13). Treat-as-withdraw.
+    TunnelEncapMalformedAttribute { reason: String },
+    /// A Tunnel TLV's sub-TLV sequence does not end on the TLV boundary: a
+    /// dangling header octet or a sub-TLV length that overruns the TLV
+    /// (RFC 9012 §13: the final octet of a TLV must be the final octet of its
+    /// final sub-TLV). Treat-as-withdraw.
+    TunnelEncapMalformedTlv { tunnel_type: u16, reason: String },
+    /// A non-empty Tunnel Encapsulation attribute contains no valid TLV
+    /// (RFC 9012 §13). Treat-as-withdraw.
+    TunnelEncapNoValidTlvs { reason: String },
+    /// A Tunnel Egress Endpoint sub-TLV is malformed (length/Address Family
+    /// mismatch), or a Tunnel TLV on a listed AFI/SAFI does not carry exactly
+    /// one Tunnel Egress Endpoint sub-TLV (RFC 9012 §3.1, §13). The receiver
+    /// ignores and removes the TLV; when no valid TLV remains, a
+    /// [`BgpValidationWarning::TunnelEncapNoValidTlvs`] finding carries the
+    /// treat-as-withdraw action.
+    TunnelEncapMalformedEgressEndpoint { tunnel_type: u16, reason: String },
+    /// A recognized Tunnel sub-TLV carries a malformed value (UDP destination
+    /// port 0, Protocol Type 0xFFFF, Embedded Label Handling other than 1/2,
+    /// or an unparseable Prefix-SID value). RFC 9012 §13 treats a malformed
+    /// sub-TLV as unrecognized: the sub-TLV is disregarded and the TLV kept.
+    TunnelEncapMalformedSubTlv {
+        tunnel_type: u16,
+        sub_tlv_type: u8,
+        reason: String,
+    },
+    /// A sub-TLV that RFC 9012 §13 permits only once occurs more than once in
+    /// a Tunnel TLV. The TLV is not malformed and all occurrences are
+    /// propagated; accessors use the first occurrence.
+    TunnelEncapDuplicateSubTlv { tunnel_type: u16, sub_tlv_type: u8 },
+    /// A sub-TLV is meaningless for the tunnel type or address family that
+    /// carries it (RFC 9012 §3.3, §3.4.1, §3.5, §3.7, §13). The sub-TLV is
+    /// disregarded but retained in the attribute.
+    TunnelEncapDisregardedSubTlv {
+        tunnel_type: u16,
+        sub_tlv_type: u8,
+        reason: String,
+    },
 }
 
 /// Requirement level of an RFC clause behind a validation rule.
@@ -580,13 +619,20 @@ enum RuleId {
     InvalidMpReachNextHop,
     MpReachNextHopLengthMismatch,
     VpnNextHopNonZeroRd,
+    TunnelEncapMalformedAttribute,
+    TunnelEncapMalformedTlv,
+    TunnelEncapNoValidTlvs,
+    TunnelEncapMalformedEgressEndpoint,
+    TunnelEncapMalformedSubTlv,
+    TunnelEncapDuplicateSubTlv,
+    TunnelEncapDisregardedSubTlv,
 }
 
 use RequirementLevel::{Must, MustNot, Should, ShouldNot};
 use RuleSide::{Both, Receiver, Sender};
 use ValidationAction::{AfiSafiDisable, AttributeDiscard, SessionReset, TreatAsWithdraw};
 
-static VALIDATION_RULES: [ValidationRule; 35] = [
+static VALIDATION_RULES: [ValidationRule; 42] = [
     ValidationRule {
         code: "attribute_flags_error",
         rfc_refs: &[
@@ -848,6 +894,58 @@ static VALIDATION_RULES: [ValidationRule; 35] = [
         ],
         action: RuleAction::Fixed(AfiSafiDisable),
     },
+    ValidationRule {
+        code: "tunnel_encap_malformed_attribute",
+        rfc_refs: &[rfc_ref("RFC 9012", "13", Must, Receiver)],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "tunnel_encap_malformed_tlv",
+        rfc_refs: &[rfc_ref("RFC 9012", "13", Must, Receiver)],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "tunnel_encap_no_valid_tlvs",
+        rfc_refs: &[rfc_ref("RFC 9012", "13", Must, Receiver)],
+        action: RuleAction::Fixed(TreatAsWithdraw),
+    },
+    ValidationRule {
+        code: "tunnel_encap_malformed_egress_endpoint",
+        rfc_refs: &[
+            rfc_ref("RFC 9012", "3.1", Must, Receiver),
+            rfc_ref("RFC 9012", "13", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "tunnel_encap_malformed_sub_tlv",
+        rfc_refs: &[
+            rfc_ref("RFC 9012", "3.3.2", Must, Receiver),
+            rfc_ref("RFC 9012", "3.4.1", Must, Receiver),
+            rfc_ref("RFC 9012", "3.5", Must, Receiver),
+            rfc_ref("RFC 9012", "13", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "tunnel_encap_duplicate_sub_tlv",
+        rfc_refs: &[
+            rfc_ref("RFC 9012", "13", MustNot, Sender),
+            rfc_ref("RFC 9012", "13", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
+    ValidationRule {
+        code: "tunnel_encap_disregarded_sub_tlv",
+        rfc_refs: &[
+            rfc_ref("RFC 9012", "3.3", Must, Receiver),
+            rfc_ref("RFC 9012", "3.4.1", Must, Receiver),
+            rfc_ref("RFC 9012", "3.5", Must, Receiver),
+            rfc_ref("RFC 9012", "3.7", Must, Receiver),
+            rfc_ref("RFC 9012", "13", Must, Receiver),
+        ],
+        action: RuleAction::Fixed(ValidationAction::None),
+    },
 ];
 
 /// All validation rules with their RFC references, in enum declaration order.
@@ -959,7 +1057,11 @@ impl BgpValidationWarning {
             | BgpValidationWarning::MultipleAddPathCapabilities { .. }
             | BgpValidationWarning::ReservedAttributeFlags { .. }
             | BgpValidationWarning::TrailingBitsNonZero { .. }
-            | BgpValidationWarning::NextHopWithOnlyMpReach => ValidationAction::None,
+            | BgpValidationWarning::NextHopWithOnlyMpReach
+            | BgpValidationWarning::TunnelEncapMalformedEgressEndpoint { .. }
+            | BgpValidationWarning::TunnelEncapMalformedSubTlv { .. }
+            | BgpValidationWarning::TunnelEncapDuplicateSubTlv { .. }
+            | BgpValidationWarning::TunnelEncapDisregardedSubTlv { .. } => ValidationAction::None,
             // RFC 7606 §7.11: a malformed MP_REACH_NLRI next hop whose length
             // still decodes (an encoding the family does not allow) requires
             // session reset or AFI/SAFI disable; classify as the weaker
@@ -971,6 +1073,11 @@ impl BgpValidationWarning {
             // is malformed and the session reset approach MUST be used.
             BgpValidationWarning::MpReachNextHopLengthMismatch { .. } => {
                 ValidationAction::SessionReset
+            }
+            BgpValidationWarning::TunnelEncapMalformedAttribute { .. }
+            | BgpValidationWarning::TunnelEncapMalformedTlv { .. }
+            | BgpValidationWarning::TunnelEncapNoValidTlvs { .. } => {
+                ValidationAction::TreatAsWithdraw
             }
         }
     }
@@ -1029,6 +1136,23 @@ impl BgpValidationWarning {
                 RuleId::MpReachNextHopLengthMismatch
             }
             BgpValidationWarning::VpnNextHopNonZeroRd { .. } => RuleId::VpnNextHopNonZeroRd,
+            BgpValidationWarning::TunnelEncapMalformedAttribute { .. } => {
+                RuleId::TunnelEncapMalformedAttribute
+            }
+            BgpValidationWarning::TunnelEncapMalformedTlv { .. } => RuleId::TunnelEncapMalformedTlv,
+            BgpValidationWarning::TunnelEncapNoValidTlvs { .. } => RuleId::TunnelEncapNoValidTlvs,
+            BgpValidationWarning::TunnelEncapMalformedEgressEndpoint { .. } => {
+                RuleId::TunnelEncapMalformedEgressEndpoint
+            }
+            BgpValidationWarning::TunnelEncapMalformedSubTlv { .. } => {
+                RuleId::TunnelEncapMalformedSubTlv
+            }
+            BgpValidationWarning::TunnelEncapDuplicateSubTlv { .. } => {
+                RuleId::TunnelEncapDuplicateSubTlv
+            }
+            BgpValidationWarning::TunnelEncapDisregardedSubTlv { .. } => {
+                RuleId::TunnelEncapDisregardedSubTlv
+            }
         };
         &VALIDATION_RULES[id as usize]
     }
@@ -1193,6 +1317,65 @@ impl Display for BgpValidationWarning {
                 write!(
                     f,
                     "Non-zero Route Distinguisher in VPN-IPv6 next hop{scope} for AFI {afi:?}/SAFI {safi:?} (RFC 8950 §3)"
+                )
+            }
+            BgpValidationWarning::TunnelEncapMalformedAttribute { reason } => {
+                write!(
+                    f,
+                    "Malformed Tunnel Encapsulation attribute: {reason} (RFC 9012 §13)"
+                )
+            }
+            BgpValidationWarning::TunnelEncapMalformedTlv {
+                tunnel_type,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "Malformed Tunnel TLV type {tunnel_type}: {reason} (RFC 9012 §13)"
+                )
+            }
+            BgpValidationWarning::TunnelEncapNoValidTlvs { reason } => {
+                write!(
+                    f,
+                    "Tunnel Encapsulation attribute has no valid TLVs: {reason} (RFC 9012 §13)"
+                )
+            }
+            BgpValidationWarning::TunnelEncapMalformedEgressEndpoint {
+                tunnel_type,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "Malformed Tunnel Egress Endpoint for tunnel type {tunnel_type}: {reason} (RFC 9012 §3.1, §13)"
+                )
+            }
+            BgpValidationWarning::TunnelEncapMalformedSubTlv {
+                tunnel_type,
+                sub_tlv_type,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "Malformed Tunnel sub-TLV {sub_tlv_type} for tunnel type {tunnel_type}: {reason} (RFC 9012 §13)"
+                )
+            }
+            BgpValidationWarning::TunnelEncapDuplicateSubTlv {
+                tunnel_type,
+                sub_tlv_type,
+            } => {
+                write!(
+                    f,
+                    "Duplicate Tunnel sub-TLV {sub_tlv_type} in tunnel type {tunnel_type} (RFC 9012 §13)"
+                )
+            }
+            BgpValidationWarning::TunnelEncapDisregardedSubTlv {
+                tunnel_type,
+                sub_tlv_type,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "Tunnel sub-TLV {sub_tlv_type} disregarded for tunnel type {tunnel_type}: {reason} (RFC 9012 §13)"
                 )
             }
         }

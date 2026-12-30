@@ -42,4 +42,4 @@ attr_occurrence: number, affected_prefixes: number, } } | { "DuplicateRoleCapabi
  * True when the non-zero RD belongs to the link-local half of a
  * 48-octet next hop.
  */
-link_local: boolean, } };
+link_local: boolean, } } | { "TunnelEncapMalformedAttribute": { reason: string, } } | { "TunnelEncapMalformedTlv": { tunnel_type: number, reason: string, } } | { "TunnelEncapNoValidTlvs": { reason: string, } } | { "TunnelEncapMalformedEgressEndpoint": { tunnel_type: number, reason: string, } } | { "TunnelEncapMalformedSubTlv": { tunnel_type: number, sub_tlv_type: number, reason: string, } } | { "TunnelEncapDuplicateSubTlv": { tunnel_type: number, sub_tlv_type: number, } } | { "TunnelEncapDisregardedSubTlv": { tunnel_type: number, sub_tlv_type: number, reason: string, } };

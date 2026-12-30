@@ -64,8 +64,9 @@ pub(crate) use crate::parser::bgp::attributes::attr_16_25_extended_communities::
     parse_ipv6_extended_community as parse_ipv6_extended_communities_attribute,
     parse_ipv6_extended_community_one,
 };
+pub use crate::parser::bgp::attributes::attr_23_tunnel_encap::parse_tunnel_encapsulation_attribute;
 use crate::parser::bgp::attributes::attr_23_tunnel_encap::{
-    encode_tunnel_encapsulation_attribute, parse_tunnel_encapsulation_attribute,
+    encode_tunnel_encapsulation_attribute, parse_tunnel_encapsulation_attribute_with_context,
 };
 use crate::parser::bgp::attributes::attr_24_traffic_engineering::encode_traffic_engineering;
 pub(crate) use crate::parser::bgp::attributes::attr_24_traffic_engineering::parse_traffic_engineering;
@@ -368,6 +369,11 @@ impl AttributeValidationState {
     /// of the attribute section does not report an attribute that was never decoded.
     pub(crate) fn mark_present(&mut self, raw_attr_type: u8) {
         self.set_attr(raw_attr_type);
+    }
+
+    /// Record a finding produced by an attribute decoder.
+    pub(crate) fn add_warning(&mut self, warning: BgpValidationWarning) {
+        self.warnings.push(warning);
     }
 
     pub(crate) fn observe_parse_error(
@@ -945,7 +951,19 @@ where
                 }
                 AttrType::ONLY_TO_CUSTOMER => parse_only_to_customer(attr_data),
                 AttrType::AIGP => parse_aigp(attr_data),
-                AttrType::TUNNEL_ENCAPSULATION => parse_tunnel_encapsulation_attribute(attr_data),
+                AttrType::TUNNEL_ENCAPSULATION => {
+                    let mut tunnel_warnings = Vec::new();
+                    let parsed = parse_tunnel_encapsulation_attribute_with_context(
+                        attr_data,
+                        afi,
+                        safi,
+                        &mut tunnel_warnings,
+                    );
+                    for warning in tunnel_warnings {
+                        validation.add_warning(warning);
+                    }
+                    parsed
+                }
                 AttrType::TRAFFIC_ENGINEERING => parse_traffic_engineering(attr_data),
                 AttrType::BGP_LS_ATTRIBUTE => parse_link_state_attribute(attr_data),
                 AttrType::BGP_DOMAIN_PATH => parse_domain_path(attr_data),

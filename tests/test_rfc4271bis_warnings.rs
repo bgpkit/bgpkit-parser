@@ -1360,6 +1360,62 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             "vpn_next_hop_nonzero_rd",
             ValidationAction::AfiSafiDisable,
         ),
+        (
+            BgpValidationWarning::TunnelEncapMalformedAttribute {
+                reason: "2 trailing octets".to_string(),
+            },
+            "tunnel_encap_malformed_attribute",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::TunnelEncapMalformedTlv {
+                tunnel_type: 8,
+                reason: "dangling octet".to_string(),
+            },
+            "tunnel_encap_malformed_tlv",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::TunnelEncapNoValidTlvs {
+                reason: "no TLV".to_string(),
+            },
+            "tunnel_encap_no_valid_tlvs",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::TunnelEncapMalformedEgressEndpoint {
+                tunnel_type: 8,
+                reason: "length 8".to_string(),
+            },
+            "tunnel_encap_malformed_egress_endpoint",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::TunnelEncapMalformedSubTlv {
+                tunnel_type: 8,
+                sub_tlv_type: 8,
+                reason: "port 0".to_string(),
+            },
+            "tunnel_encap_malformed_sub_tlv",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::TunnelEncapDuplicateSubTlv {
+                tunnel_type: 8,
+                sub_tlv_type: 7,
+            },
+            "tunnel_encap_duplicate_sub_tlv",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::TunnelEncapDisregardedSubTlv {
+                tunnel_type: 2,
+                sub_tlv_type: 8,
+                reason: "no outer UDP".to_string(),
+            },
+            "tunnel_encap_disregarded_sub_tlv",
+            ValidationAction::None,
+        ),
     ];
 
     let mut seen_codes = HashSet::new();
@@ -1369,13 +1425,13 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         assert!(!warning.to_string().is_empty());
         seen_codes.insert(warning.code());
     }
-    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis).
-    assert_eq!(seen_codes.len(), 35);
+    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/9012).
+    assert_eq!(seen_codes.len(), 42);
 
     // Every rule carries unique code and at least one RFC reference; the
     // warning's own code()/action() must agree with its static metadata.
     let rules = validation_rules();
-    assert_eq!(rules.len(), 35);
+    assert_eq!(rules.len(), 42);
     let mut rule_codes = HashSet::new();
     for rule in rules {
         assert!(
