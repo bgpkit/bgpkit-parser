@@ -131,7 +131,7 @@ pub fn parse_nhc(
 
     // RFC 10093 §2.2.1 / §3.3.1: a next hop with no global part requires a
     // BGPID TLV; without one the next-hop match must be considered failed.
-    if afi == 2 && has_no_global_ipv6(&next_hop) && !seen_bgp_id {
+    if has_no_global_ipv6(&next_hop) && !seen_bgp_id {
         warnings.push(BgpValidationWarning::NhcLinkLocalNextHopWithoutBgpId);
     }
 

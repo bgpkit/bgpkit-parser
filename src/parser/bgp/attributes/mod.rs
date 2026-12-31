@@ -903,13 +903,13 @@ fn resolve_nhc_pair<'a>(first: &'a [u8], second: &'a [u8]) -> &'a [u8] {
 
 fn nhc_next_hop_global(nhc: &NhcAttribute) -> Option<(u16, &[u8])> {
     let bytes = nhc.next_hop.as_slice();
-    match (nhc.afi, bytes.len()) {
-        (1, 4) => Some((1, &bytes[..4])),
-        (1, 12) => Some((1, &bytes[8..12])),
-        (2, 16) => Some((2, &bytes[..16])),
-        (2, 24) => Some((2, &bytes[8..24])),
-        (2, 32) => Some((2, resolve_nhc_pair(&bytes[..16], &bytes[16..32]))),
-        (2, 48) => Some((2, resolve_nhc_pair(&bytes[8..24], &bytes[32..48]))),
+    match bytes.len() {
+        4 => Some((1, &bytes[..4])),
+        12 => Some((1, &bytes[8..12])),
+        16 => Some((2, &bytes[..16])),
+        24 => Some((2, &bytes[8..24])),
+        32 => Some((2, resolve_nhc_pair(&bytes[..16], &bytes[16..32]))),
+        48 => Some((2, resolve_nhc_pair(&bytes[8..24], &bytes[32..48]))),
         _ => None,
     }
 }
@@ -1065,6 +1065,18 @@ fn nhc_attribute_warnings(
         let Some(route_next_hop) = &route_next_hop else {
             continue;
         };
+        let route_family = mp_reach
+            .map(|nlri| (nlri.afi as u16, nlri.safi as u8))
+            .or(declared);
+        if let Some((afi, safi)) = route_family {
+            if (nhc.afi, nhc.safi) != (afi, safi) {
+                warnings.push(BgpValidationWarning::NhcNextHopMismatch {
+                    update_next_hop: route_next_hop_bytes(route_next_hop),
+                    nhc_next_hop: nhc.next_hop.clone(),
+                });
+                continue;
+            }
+        }
         // A link-local-only NHC next hop is judged during decoding (§2.2.1,
         // §3.3.1); when a BGPID is present, matching needs the peer's OPEN
         // identity, which the offline parser does not see. It still mismatches
