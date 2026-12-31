@@ -775,3 +775,26 @@ fn rfc10093_2_3_first_slot_link_local_route_matches_link_local_nhc() {
         attributes.validation_warnings()
     );
 }
+
+#[test]
+fn rfc10093_2_3_reversed_unspecified_link_local_pair_matches() {
+    let mut ll = vec![0u8; 16];
+    ll[0] = 0xfe;
+    ll[1] = 0x80;
+    ll[15] = 1;
+    let mut pair = ll.clone();
+    pair.extend_from_slice(&[0u8; 16]);
+    let mut wire = nhc_attr(&nhc_value(
+        2,
+        1,
+        &pair,
+        &[bgp_id_tlv([192, 0, 2, 1], 65000)],
+    ));
+    wire.extend_from_slice(&mp_reach_attr(2, 1, &pair, &[]));
+    let attributes = parse_attrs(&wire, Some(Afi::Ipv6), Some(Safi::Unicast));
+    assert!(
+        attributes.validation_warnings().is_empty(),
+        "unexpected warnings: {:?}",
+        attributes.validation_warnings()
+    );
+}

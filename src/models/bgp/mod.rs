@@ -251,6 +251,17 @@ impl BgpRouteRefreshMessage {
 ///  |                                                               |
 ///  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
+/// A Graceful Restart capability is valid when decoded, or when it is a Raw
+/// capability with the RFC 4724 2-octet header plus 4-octet AFI/SAFI entries
+/// (unmodeled AFI/SAFI values stay Raw but are valid).
+fn capability_is_valid_graceful_restart(value: &CapabilityValue) -> bool {
+    match value {
+        CapabilityValue::GracefulRestart(_) => true,
+        CapabilityValue::Raw(data) => data.len() >= 2 && (data.len() - 2).is_multiple_of(4),
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BgpOpenMessage {
@@ -389,7 +400,7 @@ impl BgpOpenMessage {
             .iter()
             .filter(|(code, capability)| {
                 *code == u8::from(BgpCapabilityType::GRACEFUL_RESTART_CAPABILITY)
-                    && matches!(capability.value, CapabilityValue::GracefulRestart(_))
+                    && capability_is_valid_graceful_restart(&capability.value)
             })
             .count();
         if graceful_restart_count > 1 {
@@ -469,7 +480,7 @@ impl BgpOpenMessage {
     ) -> Option<&LongLivedGracefulRestartCapability> {
         let has_graceful_restart = self.capabilities().any(|cap| {
             cap.ty == BgpCapabilityType::GRACEFUL_RESTART_CAPABILITY
-                && matches!(cap.value, CapabilityValue::GracefulRestart(_))
+                && capability_is_valid_graceful_restart(&cap.value)
         });
         if !has_graceful_restart {
             return None;

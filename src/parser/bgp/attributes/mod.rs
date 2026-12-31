@@ -858,12 +858,22 @@ fn mp_next_hop_global(next_hop: &NextHopAddress) -> RouteNextHopGlobal {
 }
 
 /// The link-local address slot of a link-local-only NHC header next hop.
+fn pick_link_local<'a>(first: &'a [u8], second: &'a [u8]) -> Option<&'a [u8]> {
+    if attr_39_nhc::is_ipv6_link_local(first) {
+        Some(first)
+    } else if attr_39_nhc::is_ipv6_link_local(second) {
+        Some(second)
+    } else {
+        None
+    }
+}
+
 fn nhc_link_local(next_hop: &[u8]) -> Option<&[u8]> {
     match next_hop.len() {
         16 => Some(&next_hop[..16]),
         24 => Some(&next_hop[8..24]),
-        32 => Some(&next_hop[16..32]),
-        48 => Some(&next_hop[32..48]),
+        32 => pick_link_local(&next_hop[..16], &next_hop[16..32]),
+        48 => pick_link_local(&next_hop[8..24], &next_hop[32..48]),
         _ => None,
     }
 }

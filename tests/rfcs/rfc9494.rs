@@ -160,3 +160,20 @@ fn rfc9494_4_5_24_llgr_without_gr_reports_no_llgr_support() {
     assert!(open.long_lived_graceful_restart_capability().is_some());
     assert!(open.validation_warnings().is_empty());
 }
+
+#[test]
+fn rfc9494_4_1_valid_gr_with_unmodeled_afi_safi_counts_as_gr() {
+    // GR capability with AFI 1 / SAFI 132 (RTC, unmodeled): stays Raw but is
+    // a valid RFC 4724 Graceful Restart capability.
+    let gr = cap(64, &[0x00, 0x00, 0x00, 0x01, 132, 0x00]);
+    let llgr = llgr_capability(0x80, 3600);
+    let open = open_with_caps(&[&gr, &llgr]);
+    assert!(
+        !open
+            .validation_warnings()
+            .contains(&BgpValidationWarning::LlgrWithoutGracefulRestart),
+        "valid GR with unmodeled AFI/SAFI must suppress LLGR-without-GR: {:?}",
+        open.validation_warnings()
+    );
+    assert!(open.long_lived_graceful_restart_capability().is_some());
+}

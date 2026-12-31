@@ -365,11 +365,7 @@ impl RibEntry {
                             && nlri.ct_nlris.as_ref().is_none_or(Vec::is_empty) =>
                     {
                         let prefix = &nlri.prefixes[0];
-                        if prefix.path_id.is_none() || self.path_id.is_none() {
-                            Some((nlri.afi, nlri.safi, prefix))
-                        } else {
-                            None
-                        }
+                        Some((nlri.afi, nlri.safi, prefix))
                     }
                     _ => None,
                 })

@@ -95,7 +95,10 @@ impl NextHopAddress {
     pub const fn global_addr(&self) -> IpAddr {
         match self.pair() {
             Some((first, second)) => {
-                if first.is_unicast_link_local() && !second.is_unicast_link_local() {
+                if (first.is_unicast_link_local() || first.is_unspecified())
+                    && !second.is_unicast_link_local()
+                    && !second.is_unspecified()
+                {
                     IpAddr::V6(second)
                 } else {
                     IpAddr::V6(first)

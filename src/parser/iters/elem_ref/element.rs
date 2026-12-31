@@ -711,17 +711,19 @@ impl<'a> ElemRef<'a> {
                             )
                         }
                         AttrType::EXTENDED_COMMUNITIES => {
-                            crate::parser::bgp::attributes::parse_extended_communities_attribute(
-                                input,
-                            )
-                            .map(|value| match value {
-                                crate::models::AttributeValue::ExtendedCommunities(v) => {
-                                    communities
-                                        .extend(v.into_iter().map(MetaCommunity::Extended));
-                                    true
-                                }
-                                _ => false,
-                            })
+                            if val.is_empty() {
+                                Ok(false)
+                            } else {
+                                crate::parser::bgp::attributes::parse_extended_communities_attribute(input)
+                                    .map(|value| match value {
+                                        crate::models::AttributeValue::ExtendedCommunities(v) => {
+                                            communities
+                                                .extend(v.into_iter().map(MetaCommunity::Extended));
+                                            true
+                                        }
+                                        _ => false,
+                                    })
+                            }
                         }
                         AttrType::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES => crate::parser::bgp::attributes::parse_ipv6_extended_communities_attribute(input)
                             .map(|value| match value {
