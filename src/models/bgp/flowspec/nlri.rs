@@ -815,7 +815,20 @@ fn encode_numeric_operators(
             "a component must carry at least one operator",
         ));
     }
-    for operator in operators {
+    if operators[0].and_with_next {
+        return Err(EncodingError::unencodable(
+            "FlowSpec numeric operator",
+            "the first operator must not set the AND flag (RFC 8955 §4.2.1.1)",
+        ));
+    }
+    for (index, operator) in operators.iter().enumerate() {
+        let last = index + 1 == operators.len();
+        if operator.end_of_list != last {
+            return Err(EncodingError::unencodable(
+                "FlowSpec numeric operator",
+                "only the final operator may set the end-of-list flag",
+            ));
+        }
         let byte = operator.to_byte();
         let mut value = Vec::with_capacity(8);
         encode_operator_value(operator.value, operator.value_length, &mut value)?;
@@ -835,7 +848,20 @@ fn encode_bitmask_operators(
             "a component must carry at least one operator",
         ));
     }
-    for operator in operators {
+    if operators[0].and_with_next {
+        return Err(EncodingError::unencodable(
+            "FlowSpec bitmask operator",
+            "the first operator must not set the AND flag (RFC 8955 §4.2.1.2)",
+        ));
+    }
+    for (index, operator) in operators.iter().enumerate() {
+        let last = index + 1 == operators.len();
+        if operator.end_of_list != last {
+            return Err(EncodingError::unencodable(
+                "FlowSpec bitmask operator",
+                "only the final operator may set the end-of-list flag",
+            ));
+        }
         let byte = operator.to_byte();
         let mut value = Vec::with_capacity(8);
         encode_operator_value(operator.bitmask, operator.value_length, &mut value)?;

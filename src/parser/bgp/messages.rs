@@ -1004,13 +1004,14 @@ impl BgpUpdateMessage {
         ) {
             return action;
         }
-        let malformed_attr_section = self.attributes.inner.is_empty()
-            && self
-                .attributes
+        let malformed_attr_section =
+            self.attributes
                 .validation_warnings
                 .iter()
                 .any(|warning| match warning {
-                    BgpValidationWarning::MalformedAttributeList { .. } => true,
+                    BgpValidationWarning::MalformedAttributeList { reason } => {
+                        !reason.starts_with("MP_UNREACHABLE_NLRI ")
+                    }
                     BgpValidationWarning::AttributeLengthError { attr_type, .. } => {
                         *attr_type != AttrType::MP_UNREACHABLE_NLRI
                     }

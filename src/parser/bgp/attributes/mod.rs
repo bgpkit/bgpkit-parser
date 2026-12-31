@@ -791,8 +791,9 @@ struct RouteNextHopGlobal {
 
 fn v6_plain_parts(address: &std::net::Ipv6Addr) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
     let bytes = address.octets().to_vec();
-    if attr_39_nhc::is_ipv6_link_local(&bytes) {
-        (None, Some(bytes))
+    if attr_39_nhc::is_ipv6_link_local(&bytes) || address.is_unspecified() {
+        let local = attr_39_nhc::is_ipv6_link_local(&bytes).then_some(bytes);
+        (None, local)
     } else {
         (Some(bytes), None)
     }
@@ -831,8 +832,9 @@ fn mp_next_hop_global(next_hop: &NextHopAddress) -> RouteNextHopGlobal {
         NextHopAddress::VpnIpv4(_, address) => (1, Some(address.octets().to_vec()), None),
         NextHopAddress::VpnIpv6(_, address) => {
             let bytes = address.octets().to_vec();
-            if address.is_unicast_link_local() {
-                (2, None, Some(bytes))
+            if address.is_unicast_link_local() || address.is_unspecified() {
+                let local = address.is_unicast_link_local().then_some(bytes);
+                (2, None, local)
             } else {
                 (2, Some(bytes), None)
             }
@@ -859,10 +861,10 @@ fn mp_next_hop_global(next_hop: &NextHopAddress) -> RouteNextHopGlobal {
 
 /// The link-local address slot of a link-local-only NHC header next hop.
 fn pick_link_local<'a>(first: &'a [u8], second: &'a [u8]) -> Option<&'a [u8]> {
-    if attr_39_nhc::is_ipv6_link_local(first) {
-        Some(first)
-    } else if attr_39_nhc::is_ipv6_link_local(second) {
+    if attr_39_nhc::is_ipv6_link_local(second) {
         Some(second)
+    } else if attr_39_nhc::is_ipv6_link_local(first) {
+        Some(first)
     } else {
         None
     }
