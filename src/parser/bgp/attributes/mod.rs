@@ -333,7 +333,16 @@ impl AttributeValidationState {
                 }
                 AsPathSegment::AsSequence(asns) | AsPathSegment::ConfedSequence(asns) => asns,
             };
-            if !has_as0 && asns.contains(&Asn::RESERVED) {
+            // RFC 6793 §6: confederation segments in AS4_PATH are discarded
+            // before the merge, so their contents are not AS4_PATH findings.
+            let confed = matches!(
+                segment,
+                AsPathSegment::ConfedSet(_) | AsPathSegment::ConfedSequence(_)
+            );
+            if !has_as0
+                && !(confed && attr_type == AttrType::AS4_PATH)
+                && asns.contains(&Asn::RESERVED)
+            {
                 has_as0 = true;
             }
         }
@@ -480,13 +489,6 @@ impl AttributeValidationState {
                     reason: reason.clone(),
                 });
             debug!("malformed BGPsec_PATH attribute: {}", error);
-        } else if partial {
-            self.warnings
-                .push(BgpValidationWarning::PartialAttributeError {
-                    attr_type,
-                    reason: error.to_string(),
-                });
-            debug!("PARTIAL attribute error: {}", error);
         } else if attr_type == AttrType::AS_PATH {
             // RFC 4271 §6.3: Malformed AS_PATH (code 3, subcode 11).
             self.warnings.push(BgpValidationWarning::MalformedAsPath {
@@ -500,6 +502,13 @@ impl AttributeValidationState {
                     reason: error.to_string(),
                 });
             debug!("Invalid NEXT_HOP attribute: {}", error);
+        } else if partial {
+            self.warnings
+                .push(BgpValidationWarning::PartialAttributeError {
+                    attr_type,
+                    reason: error.to_string(),
+                });
+            debug!("PARTIAL attribute error: {}", error);
         } else if is_well_known(attr_type) {
             self.warnings
                 .push(BgpValidationWarning::MalformedAttributeList {

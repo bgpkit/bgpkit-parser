@@ -187,6 +187,24 @@ impl RibGenericEntries {
                 "the record path identifier disagrees with the NLRI path identifier",
             ));
         }
+        if !matches!(self.afi, Afi::Ipv4 | Afi::Ipv6)
+            || !matches!(self.safi, Safi::Unicast | Safi::Multicast)
+        {
+            return Err(EncodingError::unencodable(
+                "TABLE_DUMP_V2 RIB_GENERIC family",
+                "RIB_GENERIC only supports IPv4/IPv6 Unicast or Multicast",
+            ));
+        }
+        let prefix_afi = match self.afi {
+            Afi::Ipv4 => Afi::Ipv4,
+            _ => Afi::Ipv6,
+        };
+        if self.nlri.prefix.addr().is_ipv4() != (prefix_afi == Afi::Ipv4) {
+            return Err(EncodingError::unencodable(
+                "TABLE_DUMP_V2 RIB_GENERIC NLRI",
+                "record AFI does not match the NLRI prefix family",
+            ));
+        }
         let mut bytes = BytesMut::new();
         bytes.put_u32(self.sequence_number);
         bytes.put_u16(self.afi as u16);
