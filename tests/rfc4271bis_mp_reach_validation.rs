@@ -297,3 +297,17 @@ fn raw_nonempty_mp_reach_does_not_escalate_to_session_reset() {
         update.attributes.aggregate_validation_action()
     );
 }
+
+#[test]
+fn malformed_attribute_section_with_no_nlri_escalates_to_session_reset() {
+    let update = parse_bgp_update_message(
+        build_update(&[], &[0x40, 0x01, 0x10, 0x00], &[]),
+        false,
+        &AsnLength::Bits32,
+    )
+    .unwrap();
+    assert_eq!(
+        update.aggregate_validation_action(),
+        ValidationAction::SessionReset
+    );
+}

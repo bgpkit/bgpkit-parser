@@ -1631,3 +1631,52 @@ fn rfc9012_3_1_0_classic_and_multicast_elements_agree_on_tunnel_attribute() {
     }
     assert_eq!(checked, owned.len());
 }
+
+#[test]
+fn rfc9012_13_unknown_tunnel_type_is_preserved_without_endpoint_rule() {
+    // Unrecognized tunnel type with only a Color sub-TLV: RFC 9012 §13 leaves it
+    // intact; the §6 egress-endpoint requirement applies only to known types.
+    let tlv = tunnel_tlv(9999, &[color_sub_tlv(100)]);
+    let attrs_wire = tunnel_attr_wire(std::slice::from_ref(&tlv));
+    let attributes = parse_attrs(&attrs_wire, Some(Afi::Ipv4), Some(Safi::Unicast));
+    assert!(
+        tunnel_warnings(&attributes).is_empty(),
+        "unknown tunnel type must not warn: {:?}",
+        tunnel_warnings(&attributes)
+    );
+    assert_eq!(
+        attributes.encode(AsnLength::Bits32).unwrap(),
+        Bytes::from(attrs_wire)
+    );
+
+    // UDP Destination Port on an unknown tunnel type is likewise preserved.
+    let tlv = tunnel_tlv(9999, &[sub_tlv(8, &4789u16.to_be_bytes())]);
+    let attrs_wire = tunnel_attr_wire(&[tlv]);
+    let attributes = parse_attrs(&attrs_wire, Some(Afi::Ipv4), Some(Safi::Unicast));
+    assert!(tunnel_warnings(&attributes).is_empty());
+    assert_eq!(
+        attributes.encode(AsnLength::Bits32).unwrap(),
+        Bytes::from(attrs_wire)
+    );
+}
+
+#[test]
+fn rfc9012_3_5_embedded_label_handling_is_valid_on_evpn() {
+    let tlv = tunnel_tlv(
+        8,
+        &[
+            sub_tlv(6, &egress_value(0, 1, &[192, 0, 2, 1])),
+            sub_tlv(9, &[2]),
+        ],
+    );
+    let attributes = parse_attrs(
+        &tunnel_attr_wire(&[tlv]),
+        Some(Afi::L2vpn),
+        Some(Safi::Evpn),
+    );
+    assert!(
+        tunnel_warnings(&attributes).is_empty(),
+        "EVPN is a labeled family: {:?}",
+        tunnel_warnings(&attributes)
+    );
+}

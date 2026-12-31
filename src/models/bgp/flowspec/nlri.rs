@@ -285,8 +285,19 @@ fn encode_flowspec_nlri_impl(
     }
 
     // Encode each component
+    let mut previous_type: Option<u8> = None;
     for component in &nlri.components {
-        data.push(component.component_type());
+        let component_type = component.component_type();
+        if let Some(previous) = previous_type {
+            if component_type <= previous {
+                return Err(EncodingError::unencodable(
+                    "FlowSpec NLRI",
+                    "components must be in strictly ascending type order without duplicates (RFC 8955 §4.2)",
+                ));
+            }
+        }
+        previous_type = Some(component_type);
+        data.push(component_type);
 
         match component {
             FlowSpecComponent::DestinationPrefix(prefix)
@@ -324,11 +335,34 @@ fn encode_flowspec_nlri_impl(
             | FlowSpecComponent::SourcePort(ops)
             | FlowSpecComponent::IcmpType(ops)
             | FlowSpecComponent::IcmpCode(ops)
-            | FlowSpecComponent::PacketLength(ops)
-            | FlowSpecComponent::Dscp(ops) => {
+            | FlowSpecComponent::PacketLength(ops) => {
                 encode_numeric_operators(ops, &mut data)?;
             }
-            FlowSpecComponent::TcpFlags(ops) | FlowSpecComponent::Fragment(ops) => {
+            FlowSpecComponent::Dscp(ops) => {
+                if ops.iter().any(|op| op.value_length != 1) {
+                    return Err(EncodingError::unencodable(
+                        "FlowSpec DSCP component",
+                        "DSCP operators must use 1-octet values (RFC 8955 §4.2.2.11)",
+                    ));
+                }
+                encode_numeric_operators(ops, &mut data)?;
+            }
+            FlowSpecComponent::TcpFlags(ops) => {
+                if ops.iter().any(|op| !matches!(op.value_length, 1 | 2)) {
+                    return Err(EncodingError::unencodable(
+                        "FlowSpec TCP Flags component",
+                        "TCP Flags operators must use 1- or 2-octet values (RFC 8955 §4.2.2.9)",
+                    ));
+                }
+                encode_bitmask_operators(ops, &mut data)?;
+            }
+            FlowSpecComponent::Fragment(ops) => {
+                if ops.iter().any(|op| op.value_length != 1) {
+                    return Err(EncodingError::unencodable(
+                        "FlowSpec Fragment component",
+                        "Fragment operators must use 1-octet values (RFC 8955 §4.2.2.12)",
+                    ));
+                }
                 encode_bitmask_operators(ops, &mut data)?;
             }
         }
@@ -775,6 +809,12 @@ fn encode_numeric_operators(
     operators: &[NumericOperator],
     data: &mut Vec<u8>,
 ) -> Result<(), EncodingError> {
+    if operators.is_empty() {
+        return Err(EncodingError::unencodable(
+            "FlowSpec operator list",
+            "a component must carry at least one operator",
+        ));
+    }
     for operator in operators {
         let byte = operator.to_byte();
         let mut value = Vec::with_capacity(8);
@@ -789,6 +829,12 @@ fn encode_bitmask_operators(
     operators: &[BitmaskOperator],
     data: &mut Vec<u8>,
 ) -> Result<(), EncodingError> {
+    if operators.is_empty() {
+        return Err(EncodingError::unencodable(
+            "FlowSpec operator list",
+            "a component must carry at least one operator",
+        ));
+    }
     for operator in operators {
         let byte = operator.to_byte();
         let mut value = Vec::with_capacity(8);

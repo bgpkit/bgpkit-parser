@@ -387,7 +387,10 @@ impl BgpOpenMessage {
         // RFC 4724 §3: at most one Graceful Restart capability (code 64).
         let graceful_restart_count = capability_instances
             .iter()
-            .filter(|(code, _)| *code == u8::from(BgpCapabilityType::GRACEFUL_RESTART_CAPABILITY))
+            .filter(|(code, capability)| {
+                *code == u8::from(BgpCapabilityType::GRACEFUL_RESTART_CAPABILITY)
+                    && matches!(capability.value, CapabilityValue::GracefulRestart(_))
+            })
             .count();
         if graceful_restart_count > 1 {
             warnings.push(BgpValidationWarning::MultipleGracefulRestartCapabilities {

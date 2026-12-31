@@ -76,12 +76,21 @@ pub(crate) fn parse_bgp_prefix_sid_with_warnings(
         }
         let value = input.split_to(length);
 
+        let mut duplicate = false;
         if matches!(tlv_type, 1 | 3 | 5 | 6) {
             if seen[tlv_type as usize] {
                 warnings.push(BgpValidationWarning::PrefixSidDuplicateTlv { tlv_type });
+                duplicate = true;
             } else {
                 seen[tlv_type as usize] = true;
             }
+        }
+
+        if duplicate {
+            // RFC 9252 §7: instances beyond the first are ignored, including
+            // their semantic sub-TLV validation.
+            tlvs.push(RawTlv8Ext { tlv_type, value });
+            continue;
         }
 
         match tlv_type {

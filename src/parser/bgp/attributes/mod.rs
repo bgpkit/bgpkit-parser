@@ -217,7 +217,7 @@ fn decode_error_warning_reported(warning: &BgpValidationWarning, error: &ParserE
         // next-hop width (raw fallback); a later MalformedFlowSpecNlri error is
         // an independent finding and must still be reported.
         BgpValidationWarning::FlowSpecNextHopLengthNonZero { .. } => {
-            !matches!(error, ParserError::MalformedFlowSpecNlri { .. })
+            matches!(error, ParserError::ParseError(_))
         }
         _ => false,
     }
@@ -362,7 +362,7 @@ impl AttributeValidationState {
         self.warnings.extend(warnings);
     }
 
-    pub(crate) fn observe_mp_reach_next_hop(&mut self, nlri: &Nlri) {
+    pub(crate) fn observe_mp_reach_next_hop(&mut self, nlri: &Nlri, rib_entry: bool) {
         // RFC 8955 §4: Flow-Spec next-hop bytes are ignored (the length MUST be
         // 0; a non-zero length is reported during decoding), so no next-hop
         // syntax finding is emitted for them.
@@ -372,17 +372,18 @@ impl AttributeValidationState {
         if let Some(next_hop) = nlri.next_hop {
             self.warnings
                 .extend(validate_mp_next_hop(nlri.afi, nlri.safi, next_hop));
-        } else if (nlri.afi == Afi::Ipv4
-            && matches!(
-                nlri.safi,
-                Safi::Unicast
-                    | Safi::Multicast
-                    | Safi::MplsLabel
-                    | Safi::MplsVpn
-                    | Safi::MulticastVpn
-            ))
-            || (nlri.afi == Afi::Ipv6
-                && matches!(nlri.safi, Safi::Unicast | Safi::Multicast | Safi::MplsLabel))
+        } else if !rib_entry
+            && ((nlri.afi == Afi::Ipv4
+                && matches!(
+                    nlri.safi,
+                    Safi::Unicast
+                        | Safi::Multicast
+                        | Safi::MplsLabel
+                        | Safi::MplsVpn
+                        | Safi::MulticastVpn
+                ))
+                || (nlri.afi == Afi::Ipv6
+                    && matches!(nlri.safi, Safi::Unicast | Safi::Multicast | Safi::MplsLabel)))
         {
             // A zero-length next hop is not a valid encoding for the RFC 8950
             // families or for IPv6 NLRI (RFC 2545 §3, RFC 7606 §7.11).
@@ -798,43 +799,46 @@ fn mp_next_hop_global(next_hop: &NextHopAddress) -> RouteNextHopGlobal {
             let (global, local) = v6_plain_parts(address);
             (2, global, local)
         }
-        NextHopAddress::Ipv6LinkLocal(global_addr, local_addr) => {
-            let global_bytes = global_addr.octets().to_vec();
-            let local_bytes = local_addr.octets().to_vec();
-            let mut wire = Vec::with_capacity(32);
-            wire.extend_from_slice(&global_bytes);
-            wire.extend_from_slice(&local_bytes);
-            if has_no_global_ipv6(&wire) {
-                (2, None, Some(local_bytes))
-            } else {
-                (2, Some(global_bytes), Some(local_bytes))
+        NextHopAddress::Ipv6LinkLocal(_, _) => {
+            // RFC 2545 pairs are resolved by scope, not wire position: a
+            // reversed (link-local, global) pair still has its global address.
+            match next_hop.global_addr() {
+                std::net::IpAddr::V6(addr)
+                    if !addr.is_unicast_link_local() && !addr.is_unspecified() =>
+                {
+                    (
+                        2,
+                        Some(addr.octets().to_vec()),
+                        next_hop.link_local_addr().map(|a| a.octets().to_vec()),
+                    )
+                }
+                _ => (
+                    2,
+                    None,
+                    next_hop.link_local_addr().map(|a| a.octets().to_vec()),
+                ),
             }
         }
         NextHopAddress::VpnIpv4(_, address) => (1, Some(address.octets().to_vec()), None),
         NextHopAddress::VpnIpv6(_, address) => {
             let bytes = address.octets().to_vec();
-            let mut wire = Vec::with_capacity(24);
-            wire.extend_from_slice(&[0u8; 8]);
-            wire.extend_from_slice(&bytes);
-            if has_no_global_ipv6(&wire) {
+            if address.is_unicast_link_local() {
                 (2, None, Some(bytes))
             } else {
                 (2, Some(bytes), None)
             }
         }
-        NextHopAddress::VpnIpv6LinkLocal(rd1, global_addr, rd2, local_addr) => {
-            let global_bytes = global_addr.octets().to_vec();
-            let local_bytes = local_addr.octets().to_vec();
-            let mut wire = Vec::with_capacity(48);
-            wire.extend_from_slice(&rd1.0);
-            wire.extend_from_slice(&global_bytes);
-            wire.extend_from_slice(&rd2.0);
-            wire.extend_from_slice(&local_bytes);
-            if has_no_global_ipv6(&wire) {
-                (2, None, Some(local_bytes))
-            } else {
-                (2, Some(global_bytes), Some(local_bytes))
-            }
+        NextHopAddress::VpnIpv6LinkLocal(_, _, _, _) => {
+            let global = match next_hop.global_addr() {
+                std::net::IpAddr::V6(addr)
+                    if !addr.is_unicast_link_local() && !addr.is_unspecified() =>
+                {
+                    Some(addr.octets().to_vec())
+                }
+                _ => None,
+            };
+            let local = next_hop.link_local_addr().map(|a| a.octets().to_vec());
+            (2, global, local)
         }
     };
     RouteNextHopGlobal {
@@ -921,16 +925,38 @@ fn extended_community_attribute_warnings(attributes: &[Attribute]) -> Vec<BgpVal
         }
     }
     if redirect_to_ipv4 || redirect_to_ipv6 {
-        let has_as_set = attributes.iter().any(|attribute| match &attribute.value {
-            AttributeValue::AsPath(path) | AttributeValue::As4Path(path) => {
-                path.segments.iter().any(|segment| {
-                    matches!(
-                        segment,
-                        AsPathSegment::AsSet(_) | AsPathSegment::ConfedSet(_)
-                    )
-                })
+        let mut as_path = None;
+        let mut as4_path = None;
+        let mut aggregator_asn = None;
+        let mut as4_aggregator_present = false;
+        for attribute in attributes {
+            match &attribute.value {
+                AttributeValue::AsPath(path) => {
+                    as_path.get_or_insert(path);
+                }
+                AttributeValue::As4Path(path) => {
+                    as4_path.get_or_insert(path);
+                }
+                AttributeValue::Aggregator { asn, .. } => {
+                    aggregator_asn.get_or_insert(*asn);
+                }
+                AttributeValue::As4Aggregator { .. } => as4_aggregator_present = true,
+                _ => {}
             }
-            _ => false,
+        }
+        let has_as_set = AsPath::resolve_effective_path(
+            as_path,
+            as4_path,
+            aggregator_asn,
+            as4_aggregator_present,
+        )
+        .is_some_and(|path| {
+            path.segments.iter().any(|segment| {
+                matches!(
+                    segment,
+                    AsPathSegment::AsSet(_) | AsPathSegment::ConfedSet(_)
+                )
+            })
         });
         if has_as_set {
             if redirect_to_ipv4 {
@@ -1030,6 +1056,13 @@ fn nhc_attribute_warnings(
             continue;
         }
         let Some((nhc_afi, nhc_global)) = nhc_next_hop_global(nhc) else {
+            // An unrecognized NHC next-hop length cannot match the route's
+            // next hop (RFC 10093 §2.3): report the mismatch rather than
+            // skipping the check.
+            warnings.push(BgpValidationWarning::NhcNextHopMismatch {
+                update_next_hop: route_next_hop_bytes(route_next_hop),
+                nhc_next_hop: nhc.next_hop.clone(),
+            });
             continue;
         };
         // RFC 10093 §2.3: compare the header next hop to the route's next hop.
@@ -1098,7 +1131,10 @@ pub fn parse_attributes(
     safi: Option<Safi>,
     prefixes: Option<&[NetworkPrefix]>,
 ) -> Result<Attributes, ParserError> {
-    parse_attributes_core(data, asn_len, add_path, afi, safi, prefixes, afi.zip(safi))
+    let family = afi
+        .zip(safi)
+        .or_else(|| peek_update_family(data.as_ref(), false));
+    parse_attributes_core(data, asn_len, add_path, afi, safi, prefixes, family)
 }
 
 /// Parse a BGP UPDATE attribute section with a route family hint derived from
@@ -1574,7 +1610,7 @@ where
                             validation.observe_aggregator(AttrType::AS4_AGGREGATOR, *asn);
                         }
                         AttributeValue::MpReachNlri(nlri) => {
-                            validation.observe_mp_reach_next_hop(nlri);
+                            validation.observe_mp_reach_next_hop(nlri, prefixes.is_some());
                         }
                         _ => {}
                     }
@@ -1697,8 +1733,20 @@ fn rib_mp_reach_is_abbreviated(nlri: &Nlri, outer: Option<&RibMpReachOuter<'_>>)
     let [prefix] = nlri.prefixes.as_slice() else {
         return false;
     };
-    let expected_path_id = outer.prefix.path_id.or(outer.entry_path_id);
-    prefix.prefix == outer.prefix.prefix && prefix.path_id == expected_path_id
+    // RIB_*_ADDPATH carries the path id in the RIB entry header rather than
+    // the record prefix; abbreviated MP_REACH decoding copies the record
+    // prefix with path_id None. Accept either form only when it agrees with
+    // the header path id; a differing inner id stays in full UPDATE form.
+    let path_id_matches = match outer.prefix.path_id {
+        Some(path_id) => prefix.path_id == Some(path_id),
+        None => match outer.entry_path_id {
+            Some(entry_path_id) => {
+                prefix.path_id.is_none() || prefix.path_id == Some(entry_path_id)
+            }
+            None => prefix.path_id.is_none(),
+        },
+    };
+    prefix.prefix == outer.prefix.prefix && path_id_matches
 }
 
 impl Attribute {
@@ -1842,6 +1890,12 @@ impl Attributes {
     /// [`Attributes::encode`] when an error must leave no output.
     pub fn encode_to(&self, asn_len: AsnLength, buf: &mut BytesMut) -> Result<(), EncodingError> {
         for attr in &self.inner {
+            // RFC 10005 §4: a sole negative Link Bandwidth community is
+            // ignored; omit the emptied attribute instead of emitting an
+            // invalid zero-length EXTENDED_COMMUNITIES attribute.
+            if matches!(&attr.value, AttributeValue::ExtendedCommunities(v) if v.is_empty()) {
+                continue;
+            }
             attr.encode_to(asn_len, buf)?;
         }
         Ok(())
@@ -1856,6 +1910,9 @@ impl Attributes {
         outer: Option<RibMpReachOuter<'_>>,
     ) -> Result<(), EncodingError> {
         for attr in &self.inner {
+            if matches!(&attr.value, AttributeValue::ExtendedCommunities(v) if v.is_empty()) {
+                continue;
+            }
             attr.encode_to_rib(asn_len, buf, outer)?;
         }
         Ok(())

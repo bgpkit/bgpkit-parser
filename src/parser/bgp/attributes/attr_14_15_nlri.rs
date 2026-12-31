@@ -62,11 +62,18 @@ pub fn parse_nlri_with_warnings(
     warnings: &mut Vec<BgpValidationWarning>,
 ) -> Result<AttributeValue, ParserError> {
     let first_byte_zero = input.first().map(|b| *b == 0).unwrap_or(false);
+    // RFC 6396 §4.3.4 abbreviated RIB MP_REACH has only next-hop length +
+    // next hop. An empty next hop encodes as one zero octet; it must not be
+    // mistaken for the full-form AFI high byte 0, which needs at least five
+    // octets (AFI, SAFI, length, reserved).
+    let abbreviated_empty_next_hop =
+        reachable && prefixes.is_some() && first_byte_zero && input.len() == 1;
+    let full_form = first_byte_zero && !abbreviated_empty_next_hop;
 
     // read address family
     let afi = match afi {
         Some(afi) => {
-            if first_byte_zero {
+            if full_form {
                 input.read_afi()?
             } else {
                 afi.to_owned()
@@ -76,7 +83,7 @@ pub fn parse_nlri_with_warnings(
     };
     let safi = match safi {
         Some(safi) => {
-            if first_byte_zero {
+            if full_form {
                 input.read_safi()?
             } else {
                 safi.to_owned()
@@ -251,7 +258,7 @@ pub fn parse_nlri_with_warnings(
             let prefixes = match prefixes {
                 Some(pfxs) => {
                     // skip parsing prefixes: https://datatracker.ietf.org/doc/html/rfc6396#section-4.3.4
-                    if first_byte_zero {
+                    if full_form {
                         if reachable {
                             // skip reserved byte for reachable NRLI
                             if input.read_u8()? != 0 {
@@ -884,6 +891,24 @@ pub fn encode_nlri(
         // crate round-trip an empty MP_REACH. RFC 7606 §5.2 notes such an
         // UPDATE is not a well-specified announcement, so no reachability
         // semantics are claimed for it.
+    }
+
+    if nlri.safi == Safi::ClassfulTransport {
+        match (reachable, nlri.next_hop) {
+            (true, None) => {
+                return Err(EncodingError::unencodable(
+                    "Classful Transport NLRI next hop",
+                    "a Classful Transport announcement needs a next hop",
+                ))
+            }
+            (false, Some(_)) => {
+                return Err(EncodingError::unencodable(
+                    "Classful Transport NLRI next hop",
+                    "a Classful Transport withdrawal carries no next hop",
+                ))
+            }
+            _ => {}
+        }
     }
 
     // encode address family

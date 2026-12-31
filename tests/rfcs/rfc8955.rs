@@ -1144,3 +1144,20 @@ fn rfc8955_4_2_flow_spec_bgp4mp_add_path_subtype_tracks_flow_spec_path_ids() {
         ])]
     );
 }
+
+#[test]
+fn rfc8955_4_1_encoder_rejects_invalid_component_order_and_operator_lists() {
+    use bgpkit_parser::models::flowspec::encode_flowspec_nlri_for_family;
+    use bgpkit_parser::models::flowspec::FlowSpecComponent;
+    use bgpkit_parser::models::flowspec::FlowSpecNlri;
+    use bgpkit_parser::models::flowspec::NumericOperator;
+    let base = FlowSpecNlri {
+        path_id: None,
+        route_distinguisher: None,
+        components: vec![
+            FlowSpecComponent::Port(vec![]),
+            FlowSpecComponent::IpProtocol(vec![NumericOperator::equal_to(6)]),
+        ],
+    };
+    assert!(encode_flowspec_nlri_for_family(&base, Afi::Ipv4, Safi::FlowSpec).is_err());
+}

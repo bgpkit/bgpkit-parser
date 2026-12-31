@@ -17,7 +17,10 @@ fn family_requires_egress_endpoint(afi: u16, safi: u8) -> bool {
 
 /// Families with MPLS labels embedded in their NLRI (RFC 9012 §3.5).
 fn family_is_labeled(afi: u16, safi: u8) -> bool {
-    matches!((afi, safi), (1, 4) | (2, 4) | (1, 128) | (2, 128))
+    matches!(
+        (afi, safi),
+        (1, 4) | (2, 4) | (1, 128) | (2, 128) | (25, 70) | (1, 76) | (2, 76)
+    )
 }
 
 /// Families for which RFC 8669 defines BGP Prefix-SID behavior (RFC 9012 §3.7).
@@ -166,6 +169,7 @@ fn parse_tunnel_tlv(
     warnings: &mut Vec<BgpValidationWarning>,
 ) -> Result<Option<TunnelEncapTlv>, ParserError> {
     let tunnel_type = TunnelType::from(tunnel_type_code);
+    let unknown_tunnel_type = matches!(tunnel_type, TunnelType::Unknown(_));
     let mut tunnel_tlv = TunnelEncapTlv::new(tunnel_type);
     let mut duplicate_seen = [false; 256];
     let mut endpoint_count = 0usize;
@@ -230,7 +234,15 @@ fn parse_tunnel_tlv(
         let sub_tlv_data = data.read_n_bytes(sub_tlv_length as usize)?.to_vec();
         let sub_tlv_type = SubTlvType::from(raw_sub_tlv_type);
 
-        if is_single_occurrence_sub_tlv(sub_tlv_type) {
+        if unknown_tunnel_type {
+            // RFC 9012 §13: unrecognized tunnel types are preserved intact
+            // and must not be validated or discarded for sub-TLV semantics.
+            tunnel_tlv.add_sub_tlv(SubTlv::new(sub_tlv_type, sub_tlv_data));
+            continue;
+        }
+
+        if is_single_occurrence_sub_tlv(sub_tlv_type) && is_single_occurrence_sub_tlv(sub_tlv_type)
+        {
             if duplicate_seen[raw_sub_tlv_type as usize] {
                 // A duplicated Tunnel Egress Endpoint on a listed family is
                 // handled as a malformed endpoint below (RFC 9012 §13), not
@@ -374,7 +386,11 @@ fn parse_tunnel_tlv(
         tunnel_tlv.add_sub_tlv(SubTlv::new(sub_tlv_type, sub_tlv_data));
     }
 
-    if ctx.requires_egress_endpoint() && !endpoint_malformed && endpoint_count != 1 {
+    if !unknown_tunnel_type
+        && ctx.requires_egress_endpoint()
+        && !endpoint_malformed
+        && endpoint_count != 1
+    {
         warnings.push(BgpValidationWarning::TunnelEncapMalformedEgressEndpoint {
             tunnel_type: tunnel_type_code,
             reason: format!(

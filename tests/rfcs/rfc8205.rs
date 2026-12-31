@@ -841,3 +841,19 @@ fn rfc8205_5_2_52_duplicate_algorithm_suite_rejected() {
         Bytes::from(attrs)
     );
 }
+
+#[test]
+fn rfc8205_4_1_empty_mp_reach_is_not_a_single_prefix() {
+    let mut attrs = mp_reach_ipv4_unicast(&[]);
+    attrs.extend_from_slice(&origin_attr());
+    attrs.extend_from_slice(&bgpsec_path_attr(&valid_bgpsec_path_value()));
+    let update = parse_update(&attrs, &[]);
+    assert_eq!(
+        update.attributes.validation_warnings(),
+        &[BgpValidationWarning::BgpsecUpdateMultiplePrefixes { prefix_count: 0 }]
+    );
+    assert_eq!(
+        update.attributes.aggregate_validation_action(),
+        ValidationAction::TreatAsWithdraw
+    );
+}

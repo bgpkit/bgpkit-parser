@@ -211,6 +211,14 @@ pub fn encode_bgpsec_path(
             "BGPsec_PATH must contain one or two Signature_Blocks (RFC 8205 §3)",
         ));
     }
+    if attr.signature_blocks.len() == 2
+        && attr.signature_blocks[0].algorithm_suite == attr.signature_blocks[1].algorithm_suite
+    {
+        return Err(EncodingError::unencodable(
+            "BGPsec_PATH attribute",
+            "two Signature_Blocks must use different Algorithm Suite Identifiers (RFC 8205 §3)",
+        ));
+    }
 
     let secure_path_len = 2 + attr.secure_path.len() * SECURE_PATH_SEGMENT_OCTETS;
     check_max(

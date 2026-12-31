@@ -276,7 +276,7 @@ pub(crate) fn parse_rib_entry_with(
 
     // validate mandatory attributes (RIB entry is always an announcement);
     // NEXT_HOP is required only for the classic IPv4 prefix families.
-    let has_standard_nlri = *afi == Afi::Ipv4 && matches!(safi, Safi::Unicast | Safi::Multicast);
+    let has_standard_nlri = *afi == Afi::Ipv4 && *safi == Safi::Unicast;
     attributes.check_mandatory_attributes(true, has_standard_nlri);
 
     Ok(RibEntry {

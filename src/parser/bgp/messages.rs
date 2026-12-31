@@ -452,11 +452,11 @@ pub fn parse_bgp_open_message(input: &mut Bytes) -> Result<BgpOpenMessage, Parse
                 }
                 // let pos_end = input.position() + opt_params_len as u64;
                 if input.remaining() != opt_params_len as usize {
-                    warn!(
-                    "BGP open message length {} does not match the actual length {} (parsing BGP OPEN message)",
-                    opt_params_len,
-                    input.remaining()
-                );
+                    return Err(ParserError::ParseError(format!(
+                        "BGP OPEN Extended Optional Parameters Length {} does not match the remaining {} octets (RFC 9072 §3)",
+                        opt_params_len,
+                        input.remaining()
+                    )));
                 }
 
                 param_type = input.read_u8()?;
@@ -677,12 +677,19 @@ pub fn parse_bgp_update_message(
         add_path,
         family,
     )?;
-    if announced_bytes_present
-        && !attributes
-            .inner
-            .iter()
-            .any(|attribute| matches!(attribute.value, AttributeValue::MpReachNlri(_)))
-    {
+    let mp_reach_has_family = attributes
+        .inner
+        .iter()
+        .any(|attribute| match &attribute.value {
+            AttributeValue::MpReachNlri(_) => true,
+            AttributeValue::Raw(raw) | AttributeValue::Unknown(raw)
+                if raw.code == u8::from(AttrType::MP_REACHABLE_NLRI) =>
+            {
+                raw.bytes.len() >= 3
+            }
+            _ => false,
+        });
+    if announced_bytes_present && !mp_reach_has_family {
         // Classic IPv4 unicast NLRI fixes the route family as (1, 1) when no
         // MP_REACH_NLRI decoded; a malformed MP_REACH stays Raw and does not
         // supply a family for the classic routes.
@@ -970,8 +977,16 @@ impl BgpUpdateMessage {
         ) {
             return action;
         }
-        let has_other_attributes =
-            self.attributes
+        let malformed_attr_section = self.attributes.validation_warnings.iter().any(|warning| {
+            matches!(
+                warning,
+                BgpValidationWarning::MalformedAttributeList { .. }
+                    | BgpValidationWarning::AttributeLengthError { .. }
+            )
+        });
+        let has_other_attributes = malformed_attr_section
+            || self
+                .attributes
                 .inner
                 .iter()
                 .any(|attribute| match &attribute.value {

@@ -188,7 +188,7 @@ mod tests {
         let aigp = Aigp {
             tlvs: vec![AigpTlv {
                 tlv_type: 1,
-                length: 3,
+                length: 2,
                 value: Bytes::new(),
             }],
         };

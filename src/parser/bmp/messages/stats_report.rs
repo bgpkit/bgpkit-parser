@@ -34,7 +34,7 @@ impl StatsReport {
         let mut seen_global: Vec<StatType> = Vec::new();
         let mut seen_afi_safi: Vec<(StatType, u16, u8)> = Vec::new();
         let mut global_gauges: Vec<(StatType, u64)> = Vec::new();
-        let mut per_afi_sums: Vec<(StatType, u64)> = Vec::new();
+        let mut per_afi_sums: Vec<(StatType, Option<u64>)> = Vec::new();
 
         for counter in &self.counters {
             let stat_type = counter.stat_type;
@@ -69,8 +69,10 @@ impl StatsReport {
                         seen_afi_safi.push((stat_type, afi, safi));
                         if let Some(value) = value {
                             match per_afi_sums.iter_mut().find(|(ty, _)| *ty == stat_type) {
-                                Some((_, sum)) => *sum = sum.saturating_add(value),
-                                None => per_afi_sums.push((stat_type, value)),
+                                Some((_, sum)) => {
+                                    *sum = sum.and_then(|current| current.checked_add(value));
+                                }
+                                None => per_afi_sums.push((stat_type, Some(value))),
                             }
                         }
                     }
@@ -128,11 +130,11 @@ impl StatsReport {
             let Some((_, sum)) = per_afi_sums.iter().find(|(ty, _)| *ty == per_afi_type) else {
                 continue;
             };
-            if *sum != *global_value {
+            if sum != &Some(*global_value) {
                 warnings.push(W::BmpStatsCountDiscrepancy {
                     global_stat_type: u16::from(*global_type),
                     global_value: *global_value,
-                    per_afi_sum: *sum,
+                    per_afi_sum: sum.unwrap_or(u64::MAX),
                 });
             }
         }

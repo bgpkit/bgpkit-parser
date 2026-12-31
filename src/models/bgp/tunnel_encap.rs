@@ -155,7 +155,9 @@ impl TunnelType {
     pub(crate) fn x_in_y_payload_ethertype(self) -> Option<u16> {
         match self {
             TunnelType::IpInIpWithIpsecTransport => Some(0x0800),
-            TunnelType::MplsInIpWithIpsecTransport | TunnelType::MplsInGre => Some(0x8847),
+            TunnelType::MplsInIpWithIpsecTransport
+            | TunnelType::MplsInGre
+            | TunnelType::MplsInUdp => Some(0x8847),
             _ => None,
         }
     }

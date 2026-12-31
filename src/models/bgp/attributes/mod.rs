@@ -349,7 +349,7 @@ impl Attributes {
                 prefix_count += nlri.ct_nlris.as_ref().map_or(0, Vec::len);
             }
         }
-        if prefix_count > 1 {
+        if prefix_count != 1 {
             self.add_validation_warning(BgpValidationWarning::BgpsecUpdateMultiplePrefixes {
                 prefix_count,
             });
@@ -914,8 +914,10 @@ pub struct NhcAttribute {
 pub enum NhcCharacteristic {
     /// BGP Identifier characteristic (code 3, RFC 10093 §3).
     ///
-    /// A TLV whose length is not 8 octets, or whose BGP Identifier is zero, stays
-    /// in [`NhcCharacteristic::Unknown`]: §3.4 disregards such a TLV only.
+    /// A malformed BGPID TLV (length other than 8 octets, or a zero BGP
+    /// Identifier) is dropped with a validation warning; a duplicate BGPID is
+    /// disregarded after the first (RFC 10093 §3.4), so it is not retained in
+    /// [`NhcCharacteristic::Unknown`].
     BgpId {
         /// 4-octet BGP Identifier.
         bgp_identifier: BgpIdentifier,

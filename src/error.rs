@@ -831,7 +831,9 @@ pub enum BgpValidationWarning {
     /// NOT disrupt the message).
     BmpStatsCountDiscrepancy {
         global_stat_type: u16,
+        #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
         global_value: u64,
+        #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
         per_afi_sum: u64,
     },
     /// A BMP Peer Up VRF/Table Name TLV (type 3) length is outside the RFC 9736

@@ -82,7 +82,10 @@ fn parse_route_peer_table(mut data: Bytes) -> Result<RoutePeerTable, ParserError
     let _collector_bgp_id = data.read_u32()?;
     let view_name_length = data.read_u16()? as usize;
     data.has_n_remaining(view_name_length)?;
-    data.advance(view_name_length);
+    let view_name = data.split_to(view_name_length);
+    std::str::from_utf8(&view_name).map_err(|_| {
+        ParserError::ParseError("PEER_INDEX_TABLE view name is not valid UTF-8".to_string())
+    })?;
 
     let peer_count = data.read_u16()? as usize;
     let mut peers = Vec::with_capacity(peer_count);
