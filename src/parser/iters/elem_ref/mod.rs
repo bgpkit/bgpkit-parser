@@ -55,10 +55,22 @@ use crate::parser::mrt::frame::{
 const FLAG_UPDATE: u8 = 1 << 3;
 /// Set for an element whose prefix came from `MP_REACH_NLRI` or `MP_UNREACH_NLRI`.
 const FLAG_MP_NLRI: u8 = 1 << 4;
+/// Set on every element of an UPDATE that carried classic IPv4 announced NLRI bytes.
+const FLAG_CLASSIC_ANNOUNCED: u8 = 1 << 6;
 
 // One `u8` carries the frame bits and the element-kind bits, so they must not overlap.
 const _: () = assert!(
-    FLAG_UPDATE & (FLAG_AFI_IPV6 | FLAG_SAFI_MULTICAST | FLAG_ADD_PATH | FLAG_MP_NLRI) == 0
+    FLAG_UPDATE
+        & (FLAG_AFI_IPV6
+            | FLAG_SAFI_MULTICAST
+            | FLAG_ADD_PATH
+            | FLAG_MP_NLRI
+            | FLAG_CLASSIC_ANNOUNCED)
+        == 0
+);
+const _: () = assert!(
+    FLAG_CLASSIC_ANNOUNCED & (FLAG_AFI_IPV6 | FLAG_SAFI_MULTICAST | FLAG_ADD_PATH | FLAG_MP_NLRI)
+        == 0
 );
 const _: () = assert!(FLAG_MP_NLRI & (FLAG_AFI_IPV6 | FLAG_SAFI_MULTICAST | FLAG_ADD_PATH) == 0);
 
@@ -455,6 +467,11 @@ pub(crate) fn next_record_elems_impl<R: Read>(
                     // Every record this walk serves overwrites the field before it is read, and the
                     // read takes it, so a value cannot describe a later record.
                     filled.map(|filled| {
+                        if filled.classic_announced {
+                            for entry in &mut state.update_entries {
+                                entry.flags |= FLAG_CLASSIC_ANNOUNCED;
+                            }
+                        }
                         let offset =
                             filled.attrs.as_ptr() as usize - state.body_buf.as_ptr() as usize;
                         state.update_attrs = (offset, filled.attrs.len());

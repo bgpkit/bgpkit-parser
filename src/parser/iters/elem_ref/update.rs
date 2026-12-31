@@ -164,6 +164,8 @@ pub(crate) struct FilledUpdate<'a> {
     /// Reported by the caller once the record is served, for the same reason as
     /// [`Self::truncated_message`].
     pub(super) bad_marker: bool,
+    /// Whether the UPDATE carried classic IPv4 announced NLRI bytes.
+    pub(super) classic_announced: bool,
 }
 
 pub(crate) fn fill_update_entries<'a>(
@@ -294,6 +296,7 @@ pub(crate) fn fill_update_entries<'a>(
     let next_hop = plain_next_hop.or(mp_next_hop);
 
     let announced = classic_nlri(announced, add_path);
+    let classic_announced = !announced.is_empty();
     let mut withdrawn = classic_nlri(withdrawn, add_path);
     // RFC 4271 §4.3: a prefix this UPDATE also announces counts as not withdrawn, as on the owned
     // path.
@@ -313,6 +316,7 @@ pub(crate) fn fill_update_entries<'a>(
         mp_next_hop,
         truncated_message,
         bad_marker,
+        classic_announced,
     })
 }
 

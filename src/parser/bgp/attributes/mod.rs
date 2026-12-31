@@ -903,13 +903,13 @@ fn resolve_nhc_pair<'a>(first: &'a [u8], second: &'a [u8]) -> &'a [u8] {
 
 fn nhc_next_hop_global(nhc: &NhcAttribute) -> Option<(u16, &[u8])> {
     let bytes = nhc.next_hop.as_slice();
-    match bytes.len() {
-        4 => Some((1, &bytes[..4])),
-        12 => Some((1, &bytes[8..12])),
-        16 => Some((2, &bytes[..16])),
-        24 => Some((2, &bytes[8..24])),
-        32 => Some((2, resolve_nhc_pair(&bytes[..16], &bytes[16..32]))),
-        48 => Some((2, resolve_nhc_pair(&bytes[8..24], &bytes[32..48]))),
+    match (nhc.afi, bytes.len()) {
+        (1, 4) => Some((1, &bytes[..4])),
+        (1, 12) => Some((1, &bytes[8..12])),
+        (2, 16) => Some((2, &bytes[..16])),
+        (2, 24) => Some((2, &bytes[8..24])),
+        (2, 32) => Some((2, resolve_nhc_pair(&bytes[..16], &bytes[16..32]))),
+        (2, 48) => Some((2, resolve_nhc_pair(&bytes[8..24], &bytes[32..48]))),
         _ => None,
     }
 }
@@ -1865,13 +1865,15 @@ impl Attribute {
                     if rib_form && rib_mp_reach_is_abbreviated(v, outer.as_ref()) {
                         encode_rib_mp_reach(v, b)?;
                     } else {
-                        let add_path = if rib_form {
-                            match outer.as_ref() {
-                                Some(outer) => {
-                                    outer.prefix.path_id.is_some() || outer.entry_path_id.is_some()
-                                }
-                                None => has_path_id(v),
-                            }
+                        let outer_add_path = rib_form
+                            && outer.as_ref().is_some_and(|outer| {
+                                outer.prefix.path_id.is_some() || outer.entry_path_id.is_some()
+                            });
+                        let add_path = if outer_add_path
+                            && matches!(v.afi, Afi::Ipv4 | Afi::Ipv6)
+                            && !matches!(v.safi, Safi::LinkState | Safi::LinkStateVpn)
+                        {
+                            true
                         } else {
                             has_path_id(v)
                         };
@@ -1879,17 +1881,7 @@ impl Attribute {
                     }
                 }
                 AttributeValue::MpUnreachNlri(v) => {
-                    let add_path = if rib_form {
-                        match outer.as_ref() {
-                            Some(outer) => {
-                                outer.prefix.path_id.is_some() || outer.entry_path_id.is_some()
-                            }
-                            None => has_path_id(v),
-                        }
-                    } else {
-                        has_path_id(v)
-                    };
-                    encode_nlri(v, false, add_path, b)?;
+                    encode_nlri(v, false, has_path_id(v), b)?;
                 }
                 AttributeValue::LinkState(v) => encode_link_state_attribute(v, b)?,
                 AttributeValue::TunnelEncapsulation(v) => {

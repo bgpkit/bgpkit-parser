@@ -815,7 +815,7 @@ impl<'a> ElemRef<'a> {
                                 // element so classic and MP elements agree.
                                 let family = crate::parser::bgp::attributes::peek_update_family(
                                     bytes,
-                                    (self.flags & FLAG_MP_NLRI) == 0,
+                                    (self.flags & FLAG_CLASSIC_ANNOUNCED) != 0,
                                 );
                                 crate::parser::bgp::attributes::parse_attributes_for_update(
                                     bytes::Bytes::copy_from_slice(tlv),

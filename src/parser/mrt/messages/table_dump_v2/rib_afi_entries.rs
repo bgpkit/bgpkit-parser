@@ -358,6 +358,8 @@ impl RibEntry {
                 .find_map(|attr| match &attr.value {
                     AttributeValue::MpReachNlri(nlri)
                         if nlri.prefixes.len() == 1
+                            && matches!(nlri.afi, Afi::Ipv4 | Afi::Ipv6)
+                            && matches!(nlri.safi, Safi::Unicast | Safi::Multicast)
                             && nlri.labeled_prefixes.as_ref().is_none_or(Vec::is_empty)
                             && nlri.link_state_nlris.as_ref().is_none_or(Vec::is_empty)
                             && nlri.flowspec_nlris.as_ref().is_none_or(Vec::is_empty)
@@ -365,7 +367,10 @@ impl RibEntry {
                             && nlri.ct_nlris.as_ref().is_none_or(Vec::is_empty) =>
                     {
                         let prefix = &nlri.prefixes[0];
-                        if prefix.path_id.is_none() || prefix.path_id == self.path_id {
+                        if prefix.path_id.is_none()
+                            || self.path_id.is_none()
+                            || prefix.path_id == self.path_id
+                        {
                             Some((nlri.afi, nlri.safi, prefix))
                         } else {
                             None
