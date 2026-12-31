@@ -177,7 +177,7 @@ impl MrtRibEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Asn, AttrType, AttributeValue, NextHopAddress};
+    use crate::models::{Afi, Asn, AttrType, AttributeValue, NetworkPrefix, NextHopAddress, Safi};
     use crate::parse_mrt_record;
     use bytes::Buf;
     use std::io::Cursor;
@@ -319,6 +319,18 @@ mod tests {
             Some(AttributeValue::MpReachNlri(nlri))
                 if nlri.next_hop == Some(NextHopAddress::Ipv6("2001:db8::1".parse().unwrap()))
         ));
+
+        // Standalone encoding rejects context-dependent MP_REACH; the explicit
+        // context API emits the abbreviated RIB form for the same entry.
+        assert!(reparsed.rib_entries[0].encode().is_err());
+        let entry_bytes = reparsed.rib_entries[0]
+            .encode_with_context(
+                Afi::Ipv6,
+                Safi::Unicast,
+                &NetworkPrefix::new("2001:db8:1::/48".parse().unwrap(), None),
+            )
+            .unwrap();
+        assert!(entry_bytes.windows(expected.len()).any(|w| w == expected));
     }
 
     #[test]

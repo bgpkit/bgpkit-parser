@@ -339,9 +339,48 @@ impl RibAfiEntries {
 }
 
 impl RibEntry {
+    /// Encode one RIB entry without the surrounding record context.
+    ///
+    /// RFC 6396 §4.3.4 abbreviates `MP_REACH_NLRI` using the record family
+    /// and outer prefix, and RIB_GENERIC_ADDPATH carries the path identifier
+    /// outside the entry; a standalone entry cannot infer that context. Use
+    /// [`RibEntry::encode_with_context`] when the entry carries `MP_REACH_NLRI`
+    /// or `MP_UNREACH_NLRI` attributes; this method rejects those rather than
+    /// emitting bytes that decode differently.
     pub fn encode(&self) -> Result<Bytes, EncodingError> {
+        if self.attributes.iter().any(|value| {
+            matches!(
+                value,
+                AttributeValue::MpReachNlri(_) | AttributeValue::MpUnreachNlri(_)
+            )
+        }) {
+            return Err(EncodingError::unencodable(
+                "TABLE_DUMP_V2 RIB entry",
+                "standalone RibEntry::encode cannot determine the record family and prefix for MP_REACH_NLRI/MP_UNREACH_NLRI; use RibEntry::encode_with_context",
+            ));
+        }
         let mut bytes = BytesMut::new();
         self.encode_for_rib_type(self.path_id.is_some(), None, &mut bytes)?;
+        Ok(bytes.freeze())
+    }
+
+    /// Encode one RIB entry with the enclosing record family and outer prefix.
+    ///
+    /// Use the record's AFI/SAFI and record-level prefix (with its path id when
+    /// the RIB subtype carries one in the record NLRI); the entry header path id
+    /// is taken from `self.path_id`.
+    pub fn encode_with_context(
+        &self,
+        afi: Afi,
+        safi: Safi,
+        outer_prefix: &NetworkPrefix,
+    ) -> Result<Bytes, EncodingError> {
+        let mut bytes = BytesMut::new();
+        self.encode_for_rib_type(
+            self.path_id.is_some(),
+            Some((afi, safi, outer_prefix)),
+            &mut bytes,
+        )?;
         Ok(bytes.freeze())
     }
 
@@ -351,34 +390,6 @@ impl RibEntry {
         outer: Option<(Afi, Safi, &NetworkPrefix)>,
         bytes: &mut BytesMut,
     ) -> Result<(), EncodingError> {
-        let inferred_outer = outer.or_else(|| {
-            self.attributes
-                .inner
-                .iter()
-                .find_map(|attr| match &attr.value {
-                    AttributeValue::MpReachNlri(nlri)
-                        if nlri.prefixes.len() == 1
-                            && matches!(nlri.afi, Afi::Ipv4 | Afi::Ipv6)
-                            && matches!(nlri.safi, Safi::Unicast | Safi::Multicast)
-                            && nlri.labeled_prefixes.as_ref().is_none_or(Vec::is_empty)
-                            && nlri.link_state_nlris.as_ref().is_none_or(Vec::is_empty)
-                            && nlri.flowspec_nlris.as_ref().is_none_or(Vec::is_empty)
-                            && nlri.evpn_nlris.as_ref().is_none_or(Vec::is_empty)
-                            && nlri.ct_nlris.as_ref().is_none_or(Vec::is_empty) =>
-                    {
-                        let prefix = &nlri.prefixes[0];
-                        if prefix.path_id.is_none()
-                            || self.path_id.is_none()
-                            || prefix.path_id == self.path_id
-                        {
-                            Some((nlri.afi, nlri.safi, prefix))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-        });
         let path_id = match (include_path_id, self.path_id) {
             (true, Some(path_id)) => Some(path_id),
             (true, None) => {
@@ -401,14 +412,15 @@ impl RibEntry {
             bytes.put_u32(path_id);
         }
         with_u16_len(bytes, "RIB entry attribute length", |b| {
-            let context = inferred_outer.map(|(afi, safi, prefix)| {
-                crate::parser::bgp::attributes::RibMpReachOuter {
-                    afi,
-                    safi,
-                    prefix,
-                    entry_path_id: self.path_id,
-                }
-            });
+            let context =
+                outer.map(
+                    |(afi, safi, prefix)| crate::parser::bgp::attributes::RibMpReachOuter {
+                        afi,
+                        safi,
+                        prefix,
+                        entry_path_id: self.path_id,
+                    },
+                );
             self.attributes.encode_to_rib(AsnLength::Bits32, b, context)
         })
     }
