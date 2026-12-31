@@ -2,8 +2,8 @@ use crate::bgp::attributes::parse_attributes;
 use crate::encoder::sink::with_u16_len;
 use crate::error::{check_max, EncodingError};
 use crate::models::{
-    Afi, AsnLength, NetworkPrefix, RibAfiEntries, RibEntry, RibGenericEntries, Safi,
-    TableDumpV2Type,
+    Afi, AsnLength, AttributeValue, NetworkPrefix, RibAfiEntries, RibEntry, RibGenericEntries,
+    Safi, TableDumpV2Type,
 };
 use crate::parser::ReadUtils;
 use crate::ParserError;
@@ -278,6 +278,10 @@ pub(crate) fn parse_rib_entry_with(
         true => Some(input.read_u32()?),
         false => None,
     };
+    // RIB_*_ADDPATH carries the path identifier in the entry header, not the
+    // record prefix; abbreviated MP_REACH copies the record prefix, so attach
+    // the entry path id to the prefix context to keep the decoded value complete.
+    let entry_prefix = NetworkPrefix::new(prefix.prefix, prefix.path_id.or(path_id));
 
     let attribute_length = input.read_u16()? as usize;
 
@@ -289,7 +293,7 @@ pub(crate) fn parse_rib_entry_with(
         attr_add_path,
         Some(*afi),
         Some(*safi),
-        Some(&[prefix]),
+        Some(&[entry_prefix]),
     )?;
 
     // validate mandatory attributes (RIB entry is always an announcement);
@@ -347,6 +351,29 @@ impl RibEntry {
         outer: Option<(Afi, Safi, &NetworkPrefix)>,
         bytes: &mut BytesMut,
     ) -> Result<(), EncodingError> {
+        let inferred_outer = outer.or_else(|| {
+            self.attributes
+                .inner
+                .iter()
+                .find_map(|attr| match &attr.value {
+                    AttributeValue::MpReachNlri(nlri)
+                        if nlri.prefixes.len() == 1
+                            && nlri.labeled_prefixes.as_ref().is_none_or(Vec::is_empty)
+                            && nlri.link_state_nlris.as_ref().is_none_or(Vec::is_empty)
+                            && nlri.flowspec_nlris.as_ref().is_none_or(Vec::is_empty)
+                            && nlri.evpn_nlris.as_ref().is_none_or(Vec::is_empty)
+                            && nlri.ct_nlris.as_ref().is_none_or(Vec::is_empty) =>
+                    {
+                        let prefix = &nlri.prefixes[0];
+                        if prefix.path_id.is_none() || self.path_id.is_none() {
+                            Some((nlri.afi, nlri.safi, prefix))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+        });
         let path_id = match (include_path_id, self.path_id) {
             (true, Some(path_id)) => Some(path_id),
             (true, None) => {
@@ -369,15 +396,14 @@ impl RibEntry {
             bytes.put_u32(path_id);
         }
         with_u16_len(bytes, "RIB entry attribute length", |b| {
-            let context =
-                outer.map(
-                    |(afi, safi, prefix)| crate::parser::bgp::attributes::RibMpReachOuter {
-                        afi,
-                        safi,
-                        prefix,
-                        entry_path_id: self.path_id,
-                    },
-                );
+            let context = inferred_outer.map(|(afi, safi, prefix)| {
+                crate::parser::bgp::attributes::RibMpReachOuter {
+                    afi,
+                    safi,
+                    prefix,
+                    entry_path_id: self.path_id,
+                }
+            });
             self.attributes.encode_to_rib(AsnLength::Bits32, b, context)
         })
     }

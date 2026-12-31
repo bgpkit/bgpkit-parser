@@ -467,9 +467,10 @@ impl BgpOpenMessage {
     pub fn long_lived_graceful_restart_capability(
         &self,
     ) -> Option<&LongLivedGracefulRestartCapability> {
-        let has_graceful_restart = self
-            .capabilities()
-            .any(|cap| cap.ty == BgpCapabilityType::GRACEFUL_RESTART_CAPABILITY);
+        let has_graceful_restart = self.capabilities().any(|cap| {
+            cap.ty == BgpCapabilityType::GRACEFUL_RESTART_CAPABILITY
+                && matches!(cap.value, CapabilityValue::GracefulRestart(_))
+        });
         if !has_graceful_restart {
             return None;
         }

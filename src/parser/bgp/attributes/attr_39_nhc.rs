@@ -179,18 +179,16 @@ pub(crate) fn is_ipv6_link_local(bytes: &[u8]) -> bool {
 
 /// Whether an IPv6 next hop carries no global address: a single link-local
 /// address, or a zero global address followed by a link-local one.
+fn is_global_ipv6_slot(bytes: &[u8]) -> bool {
+    bytes.len() == 16 && !is_ipv6_link_local(bytes) && !bytes.iter().all(|b| *b == 0)
+}
+
 pub(crate) fn has_no_global_ipv6(next_hop: &[u8]) -> bool {
     match next_hop.len() {
         16 => is_ipv6_link_local(next_hop),
         24 => is_ipv6_link_local(&next_hop[8..24]),
-        32 => {
-            (next_hop[..16].iter().all(|byte| *byte == 0) || is_ipv6_link_local(&next_hop[..16]))
-                && is_ipv6_link_local(&next_hop[16..])
-        }
-        48 => {
-            (next_hop[8..24].iter().all(|byte| *byte == 0) || is_ipv6_link_local(&next_hop[8..24]))
-                && is_ipv6_link_local(&next_hop[32..48])
-        }
+        32 => !is_global_ipv6_slot(&next_hop[..16]) && !is_global_ipv6_slot(&next_hop[16..32]),
+        48 => !is_global_ipv6_slot(&next_hop[8..24]) && !is_global_ipv6_slot(&next_hop[32..48]),
         _ => false,
     }
 }

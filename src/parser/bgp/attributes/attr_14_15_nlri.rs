@@ -1162,6 +1162,22 @@ pub fn encode_nlri(
         }
         // NLRI for traditional IP prefixes
         for prefix in &nlri.prefixes {
+            match (add_path, prefix.path_id) {
+                (true, None) => {
+                    return Err(EncodingError::unencodable(
+                        "MP NLRI path id",
+                        "ADD-PATH is requested but the prefix carries no path identifier",
+                    ))
+                }
+                (false, Some(_)) => {
+                    return Err(EncodingError::unencodable(
+                        "MP NLRI path id",
+                        "the prefix carries a path identifier but ADD-PATH is not enabled",
+                    ))
+                }
+                // NetworkPrefix::encode writes the path identifier when present.
+                (true, Some(_)) | (false, None) => {}
+            }
             bytes.extend(prefix.encode());
         }
         // FlowSpec NLRI entries (RFC 8955); previously silently dropped on encode

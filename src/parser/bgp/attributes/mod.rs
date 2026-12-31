@@ -881,6 +881,14 @@ fn route_next_hop_bytes(next_hop: &RouteNextHopGlobal) -> Vec<u8> {
 /// (RFC 10093 §2.2): 4 = IPv4; 12 = VPN-IPv4 (8-octet RD + IPv4); 16/32 =
 /// IPv6 (global, optionally plus link-local); 24/48 = VPN-IPv6 (RD + global,
 /// optionally plus RD + link-local).
+fn resolve_nhc_pair<'a>(first: &'a [u8], second: &'a [u8]) -> &'a [u8] {
+    if attr_39_nhc::has_no_global_ipv6(first) && !attr_39_nhc::has_no_global_ipv6(second) {
+        second
+    } else {
+        first
+    }
+}
+
 fn nhc_next_hop_global(nhc: &NhcAttribute) -> Option<(u16, &[u8])> {
     let bytes = nhc.next_hop.as_slice();
     match bytes.len() {
@@ -888,8 +896,8 @@ fn nhc_next_hop_global(nhc: &NhcAttribute) -> Option<(u16, &[u8])> {
         12 => Some((1, &bytes[8..12])),
         16 => Some((2, &bytes[..16])),
         24 => Some((2, &bytes[8..24])),
-        32 => Some((2, &bytes[..16])),
-        48 => Some((2, &bytes[8..24])),
+        32 => Some((2, resolve_nhc_pair(&bytes[..16], &bytes[16..32]))),
+        48 => Some((2, resolve_nhc_pair(&bytes[8..24], &bytes[32..48]))),
         _ => None,
     }
 }
@@ -1842,13 +1850,31 @@ impl Attribute {
                     if rib_form && rib_mp_reach_is_abbreviated(v, outer.as_ref()) {
                         encode_rib_mp_reach(v, b)?;
                     } else {
-                        encode_nlri(v, true, has_path_id(v), b)?;
+                        let add_path = if rib_form {
+                            match outer.as_ref() {
+                                Some(outer) => {
+                                    outer.prefix.path_id.is_some() || outer.entry_path_id.is_some()
+                                }
+                                None => has_path_id(v),
+                            }
+                        } else {
+                            has_path_id(v)
+                        };
+                        encode_nlri(v, true, add_path, b)?;
                     }
                 }
                 AttributeValue::MpUnreachNlri(v) => {
-                    // Labeled and EVPN withdrawals can carry ADD-PATH identifiers
-                    // (RFC 7911), so the state follows the NLRI either way.
-                    encode_nlri(v, false, has_path_id(v), b)?;
+                    let add_path = if rib_form {
+                        match outer.as_ref() {
+                            Some(outer) => {
+                                outer.prefix.path_id.is_some() || outer.entry_path_id.is_some()
+                            }
+                            None => has_path_id(v),
+                        }
+                    } else {
+                        has_path_id(v)
+                    };
+                    encode_nlri(v, false, add_path, b)?;
                 }
                 AttributeValue::LinkState(v) => encode_link_state_attribute(v, b)?,
                 AttributeValue::TunnelEncapsulation(v) => {

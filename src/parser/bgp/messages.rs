@@ -977,13 +977,18 @@ impl BgpUpdateMessage {
         ) {
             return action;
         }
-        let malformed_attr_section = self.attributes.validation_warnings.iter().any(|warning| {
-            matches!(
-                warning,
-                BgpValidationWarning::MalformedAttributeList { .. }
-                    | BgpValidationWarning::AttributeLengthError { .. }
-            )
-        });
+        let malformed_attr_section = self.attributes.inner.is_empty()
+            && self
+                .attributes
+                .validation_warnings
+                .iter()
+                .any(|warning| match warning {
+                    BgpValidationWarning::MalformedAttributeList { .. } => true,
+                    BgpValidationWarning::AttributeLengthError { attr_type, .. } => {
+                        *attr_type != AttrType::MP_UNREACHABLE_NLRI
+                    }
+                    _ => false,
+                });
         let has_other_attributes = malformed_attr_section
             || self
                 .attributes
