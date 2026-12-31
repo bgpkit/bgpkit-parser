@@ -143,6 +143,16 @@ pub fn parse_bgp_message(
     parse_bgp_message_with_warnings(data, add_path, asn_len).map(|result| result.value)
 }
 
+/// Parse one BGP message from an envelope that must contain exactly this
+/// message (for example a BGP4MP record); extra trailing bytes are reported.
+pub(crate) fn parse_bgp_message_exact(
+    data: &mut Bytes,
+    add_path: bool,
+    asn_len: &AsnLength,
+) -> Result<BgpMessage, ParserError> {
+    parse_bgp_message_with_warnings_mode(data, add_path, asn_len, true).map(|result| result.value)
+}
+
 /// Parse a BGP message and report the message-header validation findings that
 /// do not prevent parsing (RFC 4271 §4.1 / §6.1, RFC 4271bis §5.1 / §8.2):
 /// a Marker that is not all 0xFF, a Length above the 4096-octet base limit, and
@@ -159,7 +169,17 @@ pub fn parse_bgp_message_with_warnings(
     add_path: bool,
     asn_len: &AsnLength,
 ) -> Result<BgpValidationResult<BgpMessage>, ParserError> {
-    let (msg_type, mut msg_data, warnings) = read_bgp_message_header_with_warnings(data)?;
+    parse_bgp_message_with_warnings_mode(data, add_path, asn_len, false)
+}
+
+fn parse_bgp_message_with_warnings_mode(
+    data: &mut Bytes,
+    add_path: bool,
+    asn_len: &AsnLength,
+    require_exact_length: bool,
+) -> Result<BgpValidationResult<BgpMessage>, ParserError> {
+    let (msg_type, mut msg_data, warnings) =
+        read_bgp_message_header_with_mode(data, require_exact_length)?;
     let mut message = match msg_type {
         BgpMessageType::OPEN => BgpMessage::Open(parse_bgp_open_message(&mut msg_data)?),
         BgpMessageType::UPDATE => {
@@ -196,6 +216,13 @@ pub(crate) fn read_bgp_message_header(
 
 pub(crate) fn read_bgp_message_header_with_warnings(
     data: &mut Bytes,
+) -> Result<(BgpMessageType, Bytes, Vec<BgpValidationWarning>), ParserError> {
+    read_bgp_message_header_with_mode(data, true)
+}
+
+fn read_bgp_message_header_with_mode(
+    data: &mut Bytes,
+    require_exact_length: bool,
 ) -> Result<(BgpMessageType, Bytes, Vec<BgpValidationWarning>), ParserError> {
     data.has_n_remaining(19)?;
     let mut warnings = Vec::new();
@@ -247,7 +274,7 @@ pub(crate) fn read_bgp_message_header_with_warnings(
 
     let declared_body = (length as usize).saturating_sub(19);
     let available = data.remaining();
-    if declared_body != available {
+    if declared_body > available || (require_exact_length && declared_body != available) {
         warnings.push(BgpValidationWarning::MessageHeaderLengthMismatch {
             declared: declared_body,
             actual: available,

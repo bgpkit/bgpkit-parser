@@ -712,3 +712,21 @@ fn rfc4271bis_8_4_3_2_classic_domain_path_warning_keeps_order_and_reason() {
         "warnings: {warnings:?}"
     );
 }
+
+#[test]
+fn rfc4271bis_5_1_6_concatenated_stream_messages_do_not_warn_length_mismatch() {
+    let first = update_message_wire(&[], &origin_as_path_attrs(), &[24, 203, 0, 113]);
+    let second = update_message_wire(&[], &origin_as_path_attrs(), &[24, 198, 51, 100]);
+    let mut raw = first.to_vec();
+    raw.extend_from_slice(&second);
+    let mut stream = Bytes::from(raw);
+    let result = parse_bgp_message_with_warnings(&mut stream, false, &AsnLength::Bits32).unwrap();
+    assert!(
+        !result
+            .warnings
+            .iter()
+            .any(|w| matches!(w, BgpValidationWarning::MessageHeaderLengthMismatch { .. })),
+        "streaming parse must not flag the next message as a length mismatch: {:?}",
+        result.warnings
+    );
+}

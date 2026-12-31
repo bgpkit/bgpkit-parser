@@ -103,11 +103,16 @@ pub(crate) fn parse_tunnel_encapsulation_attribute_with_context(
         let tunnel_length = data.read_u16()?;
 
         if data.remaining() < tunnel_length as usize {
-            return Err(ParserError::TruncatedMsg(format!(
+            let reason = format!(
                 "Expected {} bytes for Tunnel TLV, but only {} remaining",
                 tunnel_length,
                 data.remaining()
-            )));
+            );
+            warnings.push(BgpValidationWarning::TunnelEncapMalformedTlv {
+                tunnel_type,
+                reason: reason.clone(),
+            });
+            return Err(ParserError::TruncatedMsg(reason));
         }
 
         if tunnel_length == 0 {

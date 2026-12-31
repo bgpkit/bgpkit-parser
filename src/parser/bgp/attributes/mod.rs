@@ -1543,6 +1543,9 @@ where
                 // communities
                 AttrType::COMMUNITIES => parse_regular_communities(attr_data),
                 AttrType::LARGE_COMMUNITIES => parse_large_communities(attr_data),
+                AttrType::EXTENDED_COMMUNITIES if attr_length == 0 => Err(ParserError::ParseError(
+                    "zero-length EXTENDED_COMMUNITIES attribute".to_string(),
+                )),
                 AttrType::EXTENDED_COMMUNITIES => parse_extended_community(attr_data),
                 AttrType::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES => {
                     parse_ipv6_extended_community(attr_data)
