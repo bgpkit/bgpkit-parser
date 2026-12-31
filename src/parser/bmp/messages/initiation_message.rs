@@ -9,6 +9,28 @@ pub struct InitiationMessage {
     pub tlvs: Vec<InitiationTlv>,
 }
 
+impl InitiationMessage {
+    /// RFC 7854 §4.3 findings for this message: the sysDescr (type 1) and
+    /// sysName (type 2) Information TLVs MUST be present. Sender-side
+    /// conformance findings; the parsed message is retained.
+    pub fn validation_warnings(&self) -> Vec<crate::error::BgpValidationWarning> {
+        use crate::error::BgpValidationWarning;
+        let mut warnings = Vec::new();
+        for (tlv_type, code) in [
+            (InitiationTlvType::SysDescr, 1u16),
+            (InitiationTlvType::SysName, 2u16),
+        ] {
+            if !self.tlvs.iter().any(|tlv| tlv.info_type == tlv_type) {
+                warnings.push(BgpValidationWarning::BmpMissingRequiredTlv {
+                    message: "initiation",
+                    tlv_type: code,
+                });
+            }
+        }
+        warnings
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InitiationTlv {

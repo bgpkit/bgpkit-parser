@@ -210,7 +210,7 @@ fn rfc7311_3_2_aigp_flag_actions_depend_on_transitive_bit() {
         (0xC0, ValidationAction::AttributeDiscard),
         (0xE0, ValidationAction::AttributeDiscard),
         (0xA0, ValidationAction::TreatAsWithdraw),
-        (0x40, ValidationAction::TreatAsWithdraw),
+        (0x40, ValidationAction::AttributeDiscard),
         (0x00, ValidationAction::TreatAsWithdraw),
     ];
     for (flags, expected) in cases {

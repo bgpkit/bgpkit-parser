@@ -208,13 +208,16 @@ impl Attributes {
         }
 
         // ORIGIN and AS_PATH are universally mandatory for all announcements.
+        // RFC 8205 §5.2: for BGPsec UPDATE messages the RFC 4271 §6.3 checks on
+        // the AS_PATH attribute do not apply, and BGPSEC_PATH takes the place of
+        // AS_PATH, so a BGPSEC_PATH-bearing announcement does not require AS_PATH.
         if !self.has_attr(AttrType::ORIGIN) {
             self.validation_warnings
                 .push(BgpValidationWarning::MissingWellKnownAttribute {
                     attr_type: AttrType::ORIGIN,
                 });
         }
-        if !self.has_attr(AttrType::AS_PATH) {
+        if !self.has_attr(AttrType::AS_PATH) && !self.has_attr(AttrType::BGPSEC_PATH) {
             self.validation_warnings
                 .push(BgpValidationWarning::MissingWellKnownAttribute {
                     attr_type: AttrType::AS_PATH,
@@ -236,8 +239,9 @@ impl Attributes {
     /// RFC 10039 §4 does not allow D-PATH on classic IPv4 unicast NLRI, which an UPDATE can
     /// carry next to an IPVPN/EVPN MP_REACH_NLRI announcement. The UPDATE parser calls this
     /// once the NLRI fields are parsed, because the attribute-level check cannot see them.
+    #[cfg(feature = "parser")]
     pub(crate) fn check_domain_path_with_classic_nlri(&mut self, has_classic_nlri: bool) {
-        if !has_classic_nlri {
+        if !has_classic_nlri || !self.has_attr(AttrType::BGP_DOMAIN_PATH) {
             return;
         }
 
@@ -266,12 +270,89 @@ impl Attributes {
     /// MP_REACH_NLRI SHOULD NOT carry the NEXT_HOP attribute; a receiver SHOULD
     /// ignore the attribute if present. The UPDATE parser calls this once the
     /// NLRI fields are known, since the attribute-level check cannot see them.
+    #[cfg(feature = "parser")]
     pub(crate) fn check_next_hop_with_only_mp_reach(&mut self, has_only_mp_reach_nlri: bool) {
         if !has_only_mp_reach_nlri {
             return;
         }
         if self.has_attr(AttrType::NEXT_HOP) {
             self.add_validation_warning(BgpValidationWarning::NextHopWithOnlyMpReach);
+        }
+    }
+
+    /// RFC 4271bis §7.1.1: an UPDATE carrying MP_REACH_NLRI MUST NOT carry
+    /// NEXT_HOP even when classic IPv4 NLRI is also present. The RFC 4760
+    /// MP_REACH-only case keeps its dedicated finding.
+    #[cfg(feature = "parser")]
+    pub(crate) fn check_next_hop_with_mp_reach(
+        &mut self,
+        has_mp_reach: bool,
+        has_standard_nlri: bool,
+    ) {
+        if has_mp_reach && has_standard_nlri && self.has_attr(AttrType::NEXT_HOP) {
+            self.add_validation_warning(BgpValidationWarning::NextHopWithMpReach);
+        }
+    }
+
+    /// RFC 4271bis §13.3.3: NEXT_HOP MUST NOT be included unless the legacy
+    /// IPv4 encoding is in use (classic NLRI present). An UPDATE with no
+    /// classic NLRI and no MP_REACH_NLRI (for example a withdrawal-only
+    /// UPDATE) has no use for NEXT_HOP.
+    #[cfg(feature = "parser")]
+    pub(crate) fn check_next_hop_without_legacy_nlri(
+        &mut self,
+        has_mp_reach: bool,
+        has_standard_nlri: bool,
+    ) {
+        if !has_mp_reach && !has_standard_nlri && self.has_attr(AttrType::NEXT_HOP) {
+            self.add_validation_warning(BgpValidationWarning::NextHopWithoutLegacyNlri);
+        }
+    }
+
+    /// RFC 8205 §3, §4.1, §5.2: single-message checks on an UPDATE carrying
+    /// BGPSEC_PATH.
+    ///
+    /// A BGPsec UPDATE replaces AS_PATH with BGPSEC_PATH, must not carry both
+    /// attributes, must encode its prefix in MP_REACH_NLRI rather than classic
+    /// NLRI, and must advertise only one prefix. Peer AS, confederation,
+    /// pCount=0 and signature verification need session or RPKI context that
+    /// MRT messages do not carry, so they stay out of the parser.
+    #[cfg(feature = "parser")]
+    pub(crate) fn check_bgpsec_path_update(
+        &mut self,
+        announced_prefixes: &[NetworkPrefix],
+        has_standard_nlri: bool,
+    ) {
+        if !self.has_attr(AttrType::BGPSEC_PATH) {
+            return;
+        }
+
+        if self.has_attr(AttrType::AS_PATH) {
+            self.add_validation_warning(BgpValidationWarning::BgpsecPathWithAsPath);
+        }
+
+        if has_standard_nlri || !self.has_attr(AttrType::MP_REACHABLE_NLRI) {
+            // RFC 8205 §4.1: the advertised prefix must be carried in
+            // MP_REACH_NLRI; classic NLRI, or no MP_REACH_NLRI at all, is
+            // outside the BGPsec encoding.
+            self.add_validation_warning(BgpValidationWarning::BgpsecPrefixNotInMpReach);
+        }
+
+        let mut prefix_count = announced_prefixes.len();
+        for attribute in &self.inner {
+            if let AttributeValue::MpReachNlri(nlri) = &attribute.value {
+                prefix_count += nlri.prefixes.len();
+                prefix_count += nlri.labeled_prefixes.as_ref().map_or(0, Vec::len);
+                prefix_count += nlri.link_state_nlris.as_ref().map_or(0, Vec::len);
+                prefix_count += nlri.flowspec_nlris.as_ref().map_or(0, Vec::len);
+                prefix_count += nlri.evpn_nlris.as_ref().map_or(0, Vec::len);
+                prefix_count += nlri.ct_nlris.as_ref().map_or(0, Vec::len);
+            }
+        }
+        if prefix_count != 1 {
+            self.add_validation_warning(BgpValidationWarning::BgpsecUpdateMultiplePrefixes {
+                prefix_count,
+            });
         }
     }
 
@@ -421,13 +502,28 @@ impl Attributes {
     /// When both AS_PATH and AS4_PATH are present (a 2-octet session carrying
     /// 4-octet AS numbers), the two are merged: the leading ASes come from the
     /// 2-octet AS_PATH and the trailing ASes from the 4-octet AS4_PATH.
+    /// However, when an AGGREGATOR attribute is present with an AS number
+    /// other than AS_TRANS, §4.2.3 requires AS4_AGGREGATOR and AS4_PATH to be
+    /// ignored and AS_PATH taken as the AS path information.
     /// Otherwise whichever attribute is present is returned as-is.
     pub fn effective_as_path(&self) -> Option<AsPath> {
-        match (self.as_path(), self.as4_path()) {
-            (None, None) => None,
-            (Some(path), None) | (None, Some(path)) => Some(path.clone()),
-            (Some(path), Some(as4_path)) => Some(AsPath::merge_aspath_as4path(path, as4_path)),
+        let mut aggregator_asn = None;
+        let mut as4_aggregator_present = false;
+        for attribute in &self.inner {
+            match &attribute.value {
+                AttributeValue::Aggregator { asn, .. } => {
+                    aggregator_asn.get_or_insert(*asn);
+                }
+                AttributeValue::As4Aggregator { .. } => as4_aggregator_present = true,
+                _ => {}
+            }
         }
+        AsPath::resolve_effective_path(
+            self.as_path(),
+            self.as4_path(),
+            aggregator_asn,
+            as4_aggregator_present,
+        )
     }
 
     pub fn get_reachable_nlri(&self) -> Option<&Nlri> {
@@ -442,6 +538,49 @@ impl Attributes {
             AttributeValue::MpUnreachNlri(x) => Some(x),
             _ => None,
         })
+    }
+
+    /// Extended communities carried by the EXTENDED_COMMUNITIES attribute, if present.
+    pub fn extended_communities(&self) -> Option<&[ExtendedCommunity]> {
+        self.inner.iter().find_map(|x| match &x.value {
+            AttributeValue::ExtendedCommunities(x) => Some(x.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// Color value from the first Color extended community (RFC 9012 §4.5), if any.
+    ///
+    /// On a Flow-Spec redirect-to-IP route the Color extended community acts as
+    /// the Mapping Community (RFC 9832 §5.1, §7.11).
+    pub fn color(&self) -> Option<u32> {
+        self.extended_communities()?
+            .iter()
+            .find_map(|community| match community {
+                ExtendedCommunity::Color(color) => Some(color.color),
+                _ => None,
+            })
+    }
+
+    /// Effective Transport Class ID carried by RFC 9832 Transport Class Route
+    /// Target extended communities on this route.
+    ///
+    /// RFC 9832 §7.14: when both a transitive (type 0x0a) and a non-transitive
+    /// (type 0x4a) Transport Class extended community are present, only the
+    /// transitive one is used. The first transitive one wins; a non-transitive
+    /// one is used only when no transitive one is present.
+    pub fn effective_transport_class_id(&self) -> Option<u32> {
+        let mut non_transitive = None;
+        for community in self.extended_communities()?.iter() {
+            if let ExtendedCommunity::TransportClassRouteTarget(tc) = community {
+                if tc.transitive {
+                    return Some(tc.tc_id);
+                }
+                if non_transitive.is_none() {
+                    non_transitive = Some(tc.tc_id);
+                }
+            }
+        }
+        non_transitive
     }
 
     pub fn iter_communities(&self) -> MetaCommunitiesIter<'_> {
@@ -775,8 +914,10 @@ pub struct NhcAttribute {
 pub enum NhcCharacteristic {
     /// BGP Identifier characteristic (code 3, RFC 10093 §3).
     ///
-    /// A TLV whose length is not 8 octets, or whose BGP Identifier is zero, stays
-    /// in [`NhcCharacteristic::Unknown`]: §3.4 disregards such a TLV only.
+    /// A malformed BGPID TLV (length other than 8 octets, or a zero BGP
+    /// Identifier) is dropped with a validation warning; a duplicate BGPID is
+    /// disregarded after the first (RFC 10093 §3.4), so it is not retained in
+    /// [`NhcCharacteristic::Unknown`].
     BgpId {
         /// 4-octet BGP Identifier.
         bgp_identifier: BgpIdentifier,
@@ -842,6 +983,67 @@ pub struct DomainPathDomain {
     pub local_admin: u16,
     /// 1-octet ISF_SAFI_TYPE (0 = gateway PE local ISF route, 70 = EVPN, 128 = IPVPN).
     pub isf_safi_type: u8,
+}
+
+/// BGPsec_PATH attribute - RFC 8205 §3
+///
+/// Optional non-transitive attribute (type code 33) carrying the secured path
+/// of a BGPsec UPDATE. The Secure_Path is a sequence of 6-octet segments and
+/// is followed by one or two Signature_Blocks. Opaque fields (SKI and
+/// signature bytes) are kept verbatim so the attribute re-encodes
+/// byte-for-byte.
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BgpsecPathAttribute {
+    /// Secure_Path segments in wire order (RFC 8205 §3.1).
+    pub secure_path: Vec<BgpsecSecurePathSegment>,
+    /// Signature_Blocks in wire order (RFC 8205 §3.2); one or two blocks.
+    pub signature_blocks: Vec<BgpsecSignatureBlock>,
+}
+
+/// One 6-octet Secure_Path Segment - RFC 8205 §3.1
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BgpsecSecurePathSegment {
+    /// pCount: number of repetitions of the AS number the signature covers.
+    pub p_count: u8,
+    /// Raw Flags octet: the most significant bit is Confed_Segment, the
+    /// remaining 7 bits are unassigned.
+    pub flags: u8,
+    /// 4-octet AS Number of the speaker that added this segment.
+    pub asn: Asn,
+}
+
+impl BgpsecSecurePathSegment {
+    /// Whether the Confed_Segment flag (most significant Flags bit) is set.
+    pub const fn confed_segment(&self) -> bool {
+        self.flags & 0x80 != 0
+    }
+
+    /// The 7 unassigned Flags bits, preserved exactly as carried.
+    pub const fn unassigned_flags(&self) -> u8 {
+        self.flags & 0x7f
+    }
+}
+
+/// One Signature_Block - RFC 8205 §3.2
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BgpsecSignatureBlock {
+    /// Algorithm Suite Identifier (RFC 8208).
+    pub algorithm_suite: u8,
+    /// Signature Segments in wire order, one per Secure_Path Segment.
+    pub signatures: Vec<BgpsecSignatureSegment>,
+}
+
+/// One Signature Segment - RFC 8205 §3.2
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BgpsecSignatureSegment {
+    /// 20-octet Subject Key Identifier.
+    pub ski: [u8; 20],
+    /// Signature bytes, exactly as carried.
+    pub signature: Bytes,
 }
 
 /// BGP Traffic Engineering Attribute - RFC 5543
@@ -981,6 +1183,9 @@ pub enum AttributeValue {
     /// BGP Domain Path (D-PATH) attribute - RFC 10039
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>"))]
     DomainPath(DomainPathAttribute),
+    /// BGPsec_PATH attribute - RFC 8205 §3
+    #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>"))]
+    BgpsecPath(BgpsecPathAttribute),
     /// Next Hop-Dependent Characteristics (NHC) attribute - RFC 10093
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>"))]
     Nhc(NhcAttribute),
@@ -1053,6 +1258,7 @@ impl AttributeValue {
             AttributeValue::Bier(_) => AttrType::BIER,
             AttributeValue::Sfp(_) => AttrType::SFP_ATTRIBUTE,
             AttributeValue::DomainPath(_) => AttrType::BGP_DOMAIN_PATH,
+            AttributeValue::BgpsecPath(_) => AttrType::BGPSEC_PATH,
             AttributeValue::Nhc(_) => AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC,
             AttributeValue::Development(_) => AttrType::DEVELOPMENT,
             AttributeValue::Raw(x) | AttributeValue::Deprecated(x) | AttributeValue::Unknown(x) => {
@@ -1102,6 +1308,8 @@ impl AttributeValue {
             AttributeValue::Bier(_) => Some(OptionalTransitive),
             AttributeValue::Sfp(_) => Some(OptionalTransitive),
             AttributeValue::DomainPath(_) => Some(OptionalTransitive),
+            AttributeValue::TunnelEncapsulation(_) => Some(OptionalTransitive),
+            AttributeValue::BgpsecPath(_) => Some(OptionalNonTransitive),
             AttributeValue::Nhc(_) => Some(OptionalTransitive),
             AttributeValue::AttrSet(_) => Some(OptionalTransitive),
             _ => None,

@@ -96,6 +96,52 @@ pub fn parse_peer_down_notification(
     Ok(PeerDownNotification { reason, data })
 }
 
+/// One TLV of the reason 6 (Local System Closed, TLV Data Follows) Peer Down
+/// Data field (RFC 9069 §5.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PeerDownInformationTlv {
+    pub info_type: u16,
+    pub info_len: u16,
+    pub info_value: String,
+}
+
+impl PeerDownNotification {
+    /// Decode the TLV-formatted Data field of a reason 6 Peer Down
+    /// notification (RFC 9069 §5.3). Other reasons carry no TLV list and yield
+    /// an empty result.
+    pub fn information_tlvs(&self) -> Vec<PeerDownInformationTlv> {
+        if self.reason != PeerDownReason::LocalSystemClosedTlvDataFollows {
+            return Vec::new();
+        }
+        let Some(data) = &self.data else {
+            return Vec::new();
+        };
+        let mut tlvs = Vec::new();
+        let mut rest: &[u8] = data;
+        while rest.len() >= 4 {
+            let info_type = u16::from_be_bytes([rest[0], rest[1]]);
+            let info_len = u16::from_be_bytes([rest[2], rest[3]]);
+            let end = 4 + usize::from(info_len);
+            if end > rest.len() {
+                break;
+            }
+            let value = &rest[4..end];
+            let info_value = match std::str::from_utf8(value) {
+                Ok(text) => text.to_string(),
+                Err(_) => value.iter().map(|&byte| byte as char).collect(),
+            };
+            tlvs.push(PeerDownInformationTlv {
+                info_type,
+                info_len,
+                info_value,
+            });
+            rest = &rest[end..];
+        }
+        tlvs
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

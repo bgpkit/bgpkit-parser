@@ -13,6 +13,33 @@ pub struct RouteMirroring {
     pub tlvs: Vec<RouteMirroringTlv>,
 }
 
+impl RouteMirroring {
+    /// RFC 7854 §4.7 findings: at least one TLV SHOULD be present, and an
+    /// Errored PDU Information TLV MUST be accompanied by a BGP Message TLV.
+    /// Sender-side conformance findings; the parsed message is retained.
+    pub fn validation_warnings(&self) -> Vec<crate::error::BgpValidationWarning> {
+        use crate::error::BgpValidationWarning;
+        let mut warnings = Vec::new();
+        if self.tlvs.is_empty() {
+            warnings.push(BgpValidationWarning::BmpRouteMirroringNoTlvs);
+        }
+        let has_errored_pdu = self.tlvs.iter().any(|tlv| {
+            matches!(
+                tlv.value,
+                RouteMirroringValue::Information(RouteMirroringInfo::ErroredPdu)
+            )
+        });
+        let has_bgp_message = self
+            .tlvs
+            .iter()
+            .any(|tlv| matches!(tlv.value, RouteMirroringValue::BgpMessage(_)));
+        if has_errored_pdu && !has_bgp_message {
+            warnings.push(BgpValidationWarning::BmpRouteMirroringErroredPduWithoutBgpMessage);
+        }
+        warnings
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RouteMirroringTlv {

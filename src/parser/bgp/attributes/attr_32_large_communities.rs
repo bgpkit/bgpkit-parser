@@ -18,10 +18,16 @@ pub fn parse_large_communities(mut input: Bytes) -> Result<AttributeValue, Parse
 
     let mut communities = Vec::with_capacity(num_communities);
     while input.remaining() > 0 {
-        communities.push(decode_large_community(&mut input)?);
+        let community = decode_large_community(&mut input)?;
+        // RFC 8092 §3: a receiving speaker MUST silently remove redundant BGP
+        // Large Community values from the attribute, preserving first occurrence.
+        if communities.contains(&community) {
+            continue;
+        }
+        communities.push(community);
     }
 
-    debug_assert!(communities.len() == num_communities);
+    debug_assert!(communities.len() <= num_communities);
     Ok(AttributeValue::LargeCommunities(communities))
 }
 

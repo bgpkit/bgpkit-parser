@@ -199,6 +199,15 @@ impl TableDumpMessage {
                 bytes.put_u128(a.into());
             }
         }
+        // RFC 6396 §4.2: TABLE_DUMP carries a 2-octet Peer AS; a 4-octet AS
+        // requires TABLE_DUMP_V2. Refuse instead of truncating to low 16 bits.
+        if self.peer_asn.to_u32() > u16::MAX as u32 {
+            return Err(EncodingError::too_large(
+                "TABLE_DUMP peer AS number",
+                self.peer_asn.to_u32() as usize,
+                u16::MAX as usize,
+            ));
+        }
         bytes.put_u16(self.peer_asn.into());
 
         // encode attributes; asn_len is always 16-bit for TABLE_DUMP

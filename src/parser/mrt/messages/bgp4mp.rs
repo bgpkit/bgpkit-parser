@@ -1,6 +1,6 @@
 use crate::error::{EncodingError, ParserError};
 use crate::models::*;
-use crate::parser::bgp::messages::parse_bgp_message;
+use crate::parser::bgp::messages::parse_bgp_message_exact;
 use crate::parser::{encode_asn, encode_ipaddr, ReadUtils};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::convert::TryFrom;
@@ -179,7 +179,7 @@ pub fn parse_bgp4mp_message(
     // the two 16-bit ASNs immediately. Limit this compatibility path to that
     // exact signature so other malformed envelopes still fail normally.
     if is_short_zebra_open {
-        let bgp_message = parse_bgp_message(&mut data, add_path, &asn_len)?;
+        let bgp_message = parse_bgp_message_exact(&mut data, add_path, &asn_len)?;
         return Ok(Bgp4MpMessage {
             msg_type: *msg_type,
             peer_asn,
@@ -204,7 +204,7 @@ pub fn parse_bgp4mp_message(
             data.remaining()
         )));
     }
-    let bgp_message: BgpMessage = parse_bgp_message(&mut data, add_path, &asn_len)?;
+    let bgp_message: BgpMessage = parse_bgp_message_exact(&mut data, add_path, &asn_len)?;
 
     Ok(Bgp4MpMessage {
         msg_type: *msg_type,
@@ -264,11 +264,19 @@ fn path_id_presence(message: &BgpMessage) -> PathIdPresence {
             total += 1;
             with_path_id += usize::from(route.path_id.is_some());
         }
-        // BGP-LS and FlowSpec routes have no path identifier in this model, so
-        // they count as routes without one instead of being invisible to the
-        // subtype check; BGP-LS ADD-PATH is not encoded at all.
+        for route in nlri.ct_nlris.iter().flatten() {
+            total += 1;
+            with_path_id += usize::from(route.path_id.is_some());
+        }
+        // BGP-LS routes have no path identifier in this model, so they count as
+        // routes without one instead of being invisible to the subtype check;
+        // BGP-LS ADD-PATH is not encoded at all. FlowSpec rules carry the
+        // optional RFC 7911 path identifier on the rule itself.
         total += nlri.link_state_nlris.as_ref().map_or(0, Vec::len);
-        total += nlri.flowspec_nlris.as_ref().map_or(0, Vec::len);
+        if let Some(rules) = &nlri.flowspec_nlris {
+            total += rules.len();
+            with_path_id += rules.iter().filter(|rule| rule.path_id.is_some()).count();
+        }
     }
 
     if total == 0 {

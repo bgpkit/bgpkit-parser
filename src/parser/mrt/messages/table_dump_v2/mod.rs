@@ -7,7 +7,7 @@ use crate::messages::table_dump_v2::geo_peer_table::parse_geo_peer_table;
 use crate::messages::table_dump_v2::peer_index_table::parse_peer_index_table;
 use crate::messages::table_dump_v2::rib_afi_entries::parse_rib_afi_entries;
 pub(crate) use crate::messages::table_dump_v2::rib_afi_entries::{
-    rib_entry_min_len, validate_rib_afi_entry_frames,
+    parse_rib_generic_entries, rib_entry_min_len, validate_rib_afi_entry_frames,
 };
 use crate::models::*;
 #[cfg(test)]
@@ -40,9 +40,7 @@ pub fn parse_table_dump_v2_message(
             TableDumpV2Message::PeerIndexTable(parse_peer_index_table(&mut input)?)
         }
         TableDumpV2Type::RibGeneric | TableDumpV2Type::RibGenericAddPath => {
-            return Err(ParserError::Unsupported(
-                "TableDumpV2 RibGeneric is not currently supported".to_string(),
-            ))
+            TableDumpV2Message::RibGeneric(parse_rib_generic_entries(&mut input, v2_type)?)
         }
         TableDumpV2Type::GeoPeerTable => {
             TableDumpV2Message::GeoPeerTable(parse_geo_peer_table(&mut input)?)
@@ -59,12 +57,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_unsupported_type() {
-        // Test RibGeneric (subtype 6) - should be unsupported
+    fn test_rib_generic_truncated_and_unassigned_subtype_rejected() {
+        // An empty RIB_GENERIC body (subtype 6) is truncated.
         let msg = parse_table_dump_v2_message(6, Bytes::new());
         assert!(msg.is_err());
 
-        // Test RibGenericAddPath (subtype 13) - should be unsupported
+        // Subtype 13 is not a registered TABLE_DUMP_V2 subtype.
         let msg = parse_table_dump_v2_message(13, Bytes::new());
         assert!(msg.is_err());
     }

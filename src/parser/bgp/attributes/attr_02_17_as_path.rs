@@ -32,7 +32,13 @@ pub(crate) fn validate_as_path_slice(mut input: &[u8], asn_len: &AsnLength) -> b
             return false;
         }
         let segment_type = input[0];
-        let segment_bytes = input[1] as usize * asn_bytes;
+        let segment_count = input[1];
+        if segment_count == 0 {
+            // RFC 4271 §6.3 / RFC 4271bis §8.4.5.4: a zero-length path segment
+            // is a malformed AS_PATH (and RFC 6793 §6 for AS4_PATH).
+            return false;
+        }
+        let segment_bytes = segment_count as usize * asn_bytes;
         if !(1..=4).contains(&segment_type) || input.len() < 2 + segment_bytes {
             return false;
         }
@@ -94,6 +100,11 @@ fn parse_as_path_segment(
 ) -> Result<AsPathSegment, ParserError> {
     let segment_type = input.read_u8()?;
     let count = input.read_u8()? as usize;
+    if count == 0 {
+        return Err(ParserError::ParseError(
+            "AS path segment length must be at least 1".to_string(),
+        ));
+    }
 
     // Validate AS_PATH segment count against remaining buffer size
     // to prevent reading beyond buffer bounds

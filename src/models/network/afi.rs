@@ -55,6 +55,9 @@ pub enum Safi {
     LinkState = 71,
     /// BGP Link-State VPN - RFC 7752
     LinkStateVpn = 72,
+    /// Classful Transport - RFC 9832
+    /// Works with both AFI 1 (IPv4) and AFI 2 (IPv6)
+    ClassfulTransport = 76,
     /// MPLS-labeled VPN address - RFC 4364, used in RFC 8950 Section 4
     /// Works with both AFI 1 (VPN-IPv4) and AFI 2 (VPN-IPv6)
     MplsVpn = 128,
@@ -100,6 +103,8 @@ mod tests {
         // RFC 7752 Link-State SAFI values
         assert_eq!(Safi::LinkState as u8, 71);
         assert_eq!(Safi::LinkStateVpn as u8, 72);
+        // RFC 9832 Classful Transport SAFI value
+        assert_eq!(Safi::ClassfulTransport as u8, 76);
         // RFC 8950 VPN SAFI values
         assert_eq!(Safi::MplsVpn as u8, 128);
         assert_eq!(Safi::MulticastVpn as u8, 129);

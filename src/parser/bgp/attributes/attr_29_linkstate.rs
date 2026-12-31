@@ -115,7 +115,8 @@ pub fn parse_link_state_nlri(
                     "BGP-LS MP_REACH_NLRI has no next hop".to_string(),
                 ))
             }
-            Some(NextHopAddress::VpnIpv6(_, _))
+            Some(NextHopAddress::VpnIpv4(_, _))
+            | Some(NextHopAddress::VpnIpv6(_, _))
             | Some(NextHopAddress::VpnIpv6LinkLocal(_, _, _, _)) => {
                 return Err(ParserError::Unsupported(
                     "BGP-LS SAFI 71 does not use a VPN next hop".to_string(),

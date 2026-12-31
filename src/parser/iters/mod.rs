@@ -29,8 +29,8 @@ mod update;
 // Re-export all iterator types for convenience
 pub use default::{ElemIterator, RecordIterator};
 pub use diagnostic::{
-    record_validation_warnings, span_record_warnings, DiagnosticEvent, DiagnosticIterator,
-    DissectedDiagnosticEvent, DissectingDiagnosticIterator,
+    record_validation_warnings, record_validation_warnings_with_raw, span_record_warnings,
+    DiagnosticEvent, DiagnosticIterator, DissectedDiagnosticEvent, DissectingDiagnosticIterator,
 };
 pub use elem_ref::{
     AsPathIter, AsPathView, AsnsIter, AsnsView, CommunitiesIter, CommunitiesView, ElemRef,
@@ -215,7 +215,9 @@ pub(crate) fn handle_record_parse_error<R>(
             write_mrt_core_dump(parser.core_dump, bytes);
             true
         }
-        ParserError::MpReachNextHopLengthMismatch { .. } => {
+        ParserError::MpReachNextHopLengthMismatch { .. }
+        | ParserError::MalformedFlowSpecNlri { .. }
+        | ParserError::MalformedBgpsecPath { .. } => {
             if parser.options.show_warnings {
                 warn!("parser warn: {}", error);
             }

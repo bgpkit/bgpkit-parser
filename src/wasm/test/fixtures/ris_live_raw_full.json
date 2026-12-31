@@ -235,7 +235,8 @@
           "labeled_prefixes": null,
           "link_state_nlris": null,
           "flowspec_nlris": null,
-          "evpn_nlris": null
+          "evpn_nlris": null,
+          "ct_nlris": null
         }
       },
       "flag": "OPTIONAL"

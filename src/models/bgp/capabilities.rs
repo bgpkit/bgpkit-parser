@@ -1,9 +1,77 @@
+#[cfg(feature = "parser")]
+use super::CapabilityValue;
 use crate::error::ParserError;
 use crate::models::network::{Afi, Safi};
 #[cfg(feature = "parser")]
 use crate::parser::ReadUtils;
 #[cfg(feature = "parser")]
 use bytes::{BufMut, Bytes, BytesMut};
+
+/// Map an unknown AFI/Synchronization value inside a capability to
+/// `ParserError::Unsupported` so the capability stays raw without being
+/// reported as malformed (unknown values may be valid on the wire).
+#[cfg(feature = "parser")]
+fn cap_afi(data: &mut Bytes) -> Result<Afi, ParserError> {
+    let value = data.read_u16()?;
+    Afi::try_from(value)
+        .map_err(|_| ParserError::Unsupported(format!("unsupported AFI {value} in capability")))
+}
+
+#[cfg(feature = "parser")]
+fn cap_safi(value: u8) -> Result<Safi, ParserError> {
+    Safi::try_from(value)
+        .map_err(|_| ParserError::Unsupported(format!("unsupported SAFI {value} in capability")))
+}
+
+/// Whether a recognized capability kept raw because typed decoding failed is
+/// actually malformed. Unknown AFI/SAFI (or role) values re-parse with
+/// `ParserError::Unsupported` and are not malformed.
+#[cfg(not(feature = "parser"))]
+pub(crate) fn capability_raw_is_malformed(_code: u8, _data: &[u8]) -> bool {
+    false
+}
+
+/// Parse one recognized capability value from its raw bytes. Returns `None`
+/// for unrecognized capability codes without copying the value. Shared by the
+/// OPEN message walker and the raw-capability malformedness check.
+#[cfg(feature = "parser")]
+pub(crate) fn parse_known_capability(
+    code: u8,
+    data: &[u8],
+) -> Option<Result<CapabilityValue, ParserError>> {
+    if !matches!(code, 1 | 2 | 5 | 6 | 7 | 9 | 64 | 65 | 69 | 70 | 71) {
+        return None;
+    }
+    let data = Bytes::copy_from_slice(data);
+    let parsed = match code {
+        1 => MultiprotocolExtensionsCapability::parse(data)
+            .map(CapabilityValue::MultiprotocolExtensions),
+        2 => RouteRefreshCapability::parse(data).map(CapabilityValue::RouteRefresh),
+        5 => ExtendedNextHopCapability::parse(data).map(CapabilityValue::ExtendedNextHop),
+        6 => BgpExtendedMessageCapability::parse(data).map(CapabilityValue::BgpExtendedMessage),
+        7 => BgpsecCapability::parse(data).map(CapabilityValue::Bgpsec),
+        9 => BgpRoleCapability::parse(data).map(CapabilityValue::BgpRole),
+        64 => GracefulRestartCapability::parse(data).map(CapabilityValue::GracefulRestart),
+        65 => FourOctetAsCapability::parse(data).map(CapabilityValue::FourOctetAs),
+        69 => AddPathCapability::parse(data).map(CapabilityValue::AddPath),
+        70 => {
+            EnhancedRouteRefreshCapability::parse(data).map(CapabilityValue::EnhancedRouteRefresh)
+        }
+        71 => LongLivedGracefulRestartCapability::parse(data)
+            .map(CapabilityValue::LongLivedGracefulRestart),
+        _ => return None,
+    };
+    Some(parsed)
+}
+
+#[cfg(feature = "parser")]
+pub(crate) fn capability_raw_is_malformed(code: u8, data: &[u8]) -> bool {
+    match parse_known_capability(code, data) {
+        Some(Ok(_)) | Some(Err(ParserError::Unsupported(_))) | None => false,
+        Some(Err(_)) => true,
+    }
+}
+
 use num_enum::{FromPrimitive, IntoPrimitive};
 #[cfg(feature = "parser")]
 use zerocopy::big_endian::{U16, U32};
@@ -137,22 +205,41 @@ impl ExtendedNextHopCapability {
             )));
         }
 
+        let mut unsupported = false;
         while data.len() >= 6 {
-            let nlri_afi = data.read_afi()?;
-            // SAFI is encoded as 2 bytes in capability, but SAFI enum is u8
+            // Validate the structure of EVERY tuple before an unmodeled
+            // AFI/SAFI turns the whole capability into Unsupported.
+            let nlri_afi_u16 = data.read_u16()?;
+            // SAFI is encoded as 2 bytes in capability (RFC 8950 §3); the
+            // modeled SAFI values fit the low octet, the high octet must be 0.
             let nlri_safi_u16 = data.read_u16()?;
-            let nlri_safi = Safi::try_from(nlri_safi_u16 as u8).map_err(|_| {
-                ParserError::ParseError(format!("Unknown SAFI type: {}", nlri_safi_u16))
-            })?;
-            let nexthop_afi = data.read_afi()?;
-
-            entries.push(ExtendedNextHopEntry {
-                nlri_afi,
-                nlri_safi,
-                nexthop_afi,
-            });
+            if nlri_safi_u16 > u8::MAX as u16 {
+                return Err(ParserError::ParseError(format!(
+                    "Extended Next Hop capability NLRI SAFI {} exceeds 255",
+                    nlri_safi_u16
+                )));
+            }
+            let nexthop_afi_u16 = data.read_u16()?;
+            let nlri_afi = Afi::try_from(nlri_afi_u16).ok();
+            let nlri_safi = Safi::try_from(nlri_safi_u16 as u8).ok();
+            let nexthop_afi = Afi::try_from(nexthop_afi_u16).ok();
+            match (nlri_afi, nlri_safi, nexthop_afi) {
+                (Some(nlri_afi), Some(nlri_safi), Some(nexthop_afi)) => {
+                    entries.push(ExtendedNextHopEntry {
+                        nlri_afi,
+                        nlri_safi,
+                        nexthop_afi,
+                    });
+                }
+                _ => unsupported = true,
+            }
         }
 
+        if unsupported {
+            return Err(ParserError::Unsupported(
+                "Extended Next Hop capability uses an unmodeled AFI/SAFI".to_string(),
+            ));
+        }
         Ok(ExtendedNextHopCapability::new(entries))
     }
 
@@ -203,9 +290,13 @@ impl MultiprotocolExtensionsCapability {
             ))
         })?;
 
-        let afi = Afi::try_from(raw.afi.get())?;
-        let safi = Safi::try_from(raw.safi)
-            .map_err(|_| ParserError::ParseError(format!("Unknown SAFI type: {}", raw.safi)))?;
+        let afi = Afi::try_from(raw.afi.get()).map_err(|_| {
+            ParserError::Unsupported(format!(
+                "unsupported AFI {} in Multiprotocol Extensions capability",
+                raw.afi.get()
+            ))
+        })?;
+        let safi = cap_safi(raw.safi)?;
 
         Ok(MultiprotocolExtensionsCapability::new(afi, safi))
     }
@@ -228,6 +319,10 @@ impl MultiprotocolExtensionsCapability {
 pub struct GracefulRestartCapability {
     /// Restart state flag - indicates BGP speaker has restarted
     pub restart_state: bool,
+    /// Notification flag (N bit) - RFC 8538 §4.2: the speaker is willing to
+    /// receive and send NOTIFICATION messages with the Hard Reset subcode.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub n_bit: bool,
     /// Restart time in seconds
     pub restart_time: u16,
     /// List of address families that support Graceful Restart
@@ -247,7 +342,7 @@ pub struct GracefulRestartAddressFamily {
 }
 
 impl GracefulRestartCapability {
-    /// Create a new Graceful Restart capability
+    /// Create a new Graceful Restart capability with the N bit cleared.
     pub fn new(
         restart_state: bool,
         restart_time: u16,
@@ -255,9 +350,16 @@ impl GracefulRestartCapability {
     ) -> Self {
         Self {
             restart_state,
+            n_bit: false,
             restart_time,
             address_families,
         }
+    }
+
+    /// Set the RFC 8538 Notification (N) flag on this capability.
+    pub fn with_n_bit(mut self, n_bit: bool) -> Self {
+        self.n_bit = n_bit;
+        self
     }
 
     /// Parse Graceful Restart capability from raw bytes - RFC 4724
@@ -274,9 +376,12 @@ impl GracefulRestartCapability {
             )));
         }
 
-        // Parse restart flags and time (16 bits total)
+        // Parse restart flags and time (16 bits total): bit 0 (0x8000) is the
+        // R flag, bit 1 (0x4000) is the RFC 8538 N flag, bits 2-3 are unassigned
+        // and ignored, and the low 12 bits hold the Restart Time.
         let restart_flags_and_time = data.read_u16()?;
-        let restart_state = (restart_flags_and_time & 0x8000) != 0; // Most significant bit
+        let restart_state = (restart_flags_and_time & 0x8000) != 0;
+        let n_bit = (restart_flags_and_time & 0x4000) != 0;
         let restart_time = restart_flags_and_time & 0x0FFF; // Lower 12 bits
 
         let mut address_families = Vec::new();
@@ -290,10 +395,9 @@ impl GracefulRestartCapability {
         }
 
         while data.len() >= 4 {
-            let afi = data.read_afi()?;
+            let afi = cap_afi(&mut data)?;
             let safi_u8 = data.read_u8()?;
-            let safi = Safi::try_from(safi_u8)
-                .map_err(|_| ParserError::ParseError(format!("Unknown SAFI type: {}", safi_u8)))?;
+            let safi = cap_safi(safi_u8)?;
             let flags = data.read_u8()?;
             let forwarding_state = (flags & 0x80) != 0; // Most significant bit
 
@@ -304,11 +408,10 @@ impl GracefulRestartCapability {
             });
         }
 
-        Ok(GracefulRestartCapability::new(
-            restart_state,
-            restart_time,
-            address_families,
-        ))
+        Ok(
+            GracefulRestartCapability::new(restart_state, restart_time, address_families)
+                .with_n_bit(n_bit),
+        )
     }
 
     /// Encode Graceful Restart capability to raw bytes - RFC 4724
@@ -317,11 +420,13 @@ impl GracefulRestartCapability {
         let mut bytes = BytesMut::with_capacity(2 + self.address_families.len() * 4);
 
         // Encode restart flags and time
-        let restart_flags_and_time = if self.restart_state {
-            0x8000 | (self.restart_time & 0x0FFF)
-        } else {
-            self.restart_time & 0x0FFF
-        };
+        let mut restart_flags_and_time = self.restart_time & 0x0FFF;
+        if self.restart_state {
+            restart_flags_and_time |= 0x8000;
+        }
+        if self.n_bit {
+            restart_flags_and_time |= 0x4000;
+        }
         bytes.put_u16(restart_flags_and_time);
 
         // Encode address family entries
@@ -332,6 +437,87 @@ impl GracefulRestartCapability {
             bytes.put_u8(flags); // Flags (1 byte)
         }
 
+        bytes.freeze()
+    }
+}
+
+/// Long-Lived Graceful Restart capability - RFC 9494 §3.1
+///
+/// The capability value is a sequence of zero or more 7-octet tuples:
+/// `<AFI, SAFI, Flags, LLST>` where LLST is a 24-bit Long-Lived Stale Time in
+/// seconds and only the most significant Flags bit (the F bit) is defined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LongLivedGracefulRestartCapability {
+    /// Per-family LLGR tuples in wire order
+    pub address_families: Vec<LongLivedGracefulRestartAddressFamily>,
+}
+
+/// One `<AFI, SAFI, Flags, LLST>` tuple of the Long-Lived Graceful Restart
+/// capability - RFC 9494 §3.1
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct LongLivedGracefulRestartAddressFamily {
+    /// Address Family Identifier
+    pub afi: Afi,
+    /// Subsequent Address Family Identifier
+    pub safi: Safi,
+    /// F bit: state for this family was preserved during the previous restart
+    pub forwarding_preserved: bool,
+    /// Long-Lived Stale Time in seconds (24-bit)
+    pub llst: u32,
+}
+
+impl LongLivedGracefulRestartCapability {
+    /// Create a new Long-Lived Graceful Restart capability.
+    pub fn new(address_families: Vec<LongLivedGracefulRestartAddressFamily>) -> Self {
+        Self { address_families }
+    }
+
+    /// Parse the LLGR capability value - RFC 9494 §3.1.
+    ///
+    /// Each tuple is 7 octets: AFI (2), SAFI (1), Flags (1), LLST (3). The
+    /// reserved Flags bits are ignored on receipt (RFC 9494 §3.1).
+    #[cfg(feature = "parser")]
+    pub fn parse(mut data: Bytes) -> Result<Self, ParserError> {
+        if !data.len().is_multiple_of(7) {
+            return Err(ParserError::ParseError(format!(
+                "Long-Lived Graceful Restart capability length {} is not divisible by 7",
+                data.len()
+            )));
+        }
+        let mut address_families = Vec::with_capacity(data.len() / 7);
+        while data.len() >= 7 {
+            let afi = cap_afi(&mut data)?;
+            let safi_u8 = data.read_u8()?;
+            let safi = cap_safi(safi_u8)?;
+            let flags = data.read_u8()?;
+            let llst = data.read_u24()?;
+            address_families.push(LongLivedGracefulRestartAddressFamily {
+                afi,
+                safi,
+                forwarding_preserved: (flags & 0x80) != 0,
+                llst,
+            });
+        }
+        Ok(Self::new(address_families))
+    }
+
+    /// Encode the LLGR capability value - RFC 9494 §3.1.
+    ///
+    /// Reserved Flags bits are written as zero.
+    #[cfg(feature = "parser")]
+    pub fn encode(&self) -> Bytes {
+        let mut bytes = BytesMut::with_capacity(self.address_families.len() * 7);
+        for af in &self.address_families {
+            bytes.put_u16(af.afi as u16);
+            bytes.put_u8(af.safi as u8);
+            bytes.put_u8(if af.forwarding_preserved { 0x80 } else { 0 });
+            let llst = af.llst & 0x00FF_FFFF;
+            bytes.put_u8((llst >> 16) as u8);
+            bytes.put_u8((llst >> 8) as u8);
+            bytes.put_u8(llst as u8);
+        }
         bytes.freeze()
     }
 }
@@ -408,21 +594,43 @@ impl AddPathCapability {
             )));
         }
 
+        let mut unsupported = false;
         while data.len() >= 4 {
-            let afi = data.read_afi()?;
+            // Validate the Send/Receive field of EVERY tuple before an
+            // unmodeled AFI/SAFI turns the whole capability into Unsupported.
+            let afi_u16 = data.read_u16()?;
             let safi_u8 = data.read_u8()?;
-            let safi = Safi::try_from(safi_u8)
-                .map_err(|_| ParserError::ParseError(format!("Unknown SAFI type: {}", safi_u8)))?;
             let send_receive_u8 = data.read_u8()?;
-            let send_receive = AddPathSendReceive::try_from(send_receive_u8)?;
-
-            address_families.push(AddPathAddressFamily {
-                afi,
-                safi,
-                send_receive,
-            });
+            let send_receive = match AddPathSendReceive::try_from(send_receive_u8) {
+                Ok(value) => value,
+                // RFC 7911 §4: an unrecognized Send/Receive value makes the
+                // capability treated as not understood and ignored, not a
+                // malformed capability that resets the session.
+                Err(_) => {
+                    return Err(ParserError::Unsupported(format!(
+                        "ADD-PATH capability uses unrecognized Send/Receive value {send_receive_u8}"
+                    )));
+                }
+            };
+            let afi = Afi::try_from(afi_u16).ok();
+            let safi = Safi::try_from(safi_u8).ok();
+            match (afi, safi) {
+                (Some(afi), Some(safi)) => {
+                    address_families.push(AddPathAddressFamily {
+                        afi,
+                        safi,
+                        send_receive,
+                    });
+                }
+                _ => unsupported = true,
+            }
         }
 
+        if unsupported {
+            return Err(ParserError::Unsupported(
+                "ADD-PATH capability uses an unmodeled AFI/SAFI".to_string(),
+            ));
+        }
         Ok(AddPathCapability::new(address_families))
     }
 
@@ -475,6 +683,45 @@ impl RouteRefreshCapability {
 }
 
 impl Default for RouteRefreshCapability {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Enhanced Route Refresh capability - RFC 7313 §3.1
+///
+/// The Capability Length field of this capability is zero: the capability is
+/// present or absent and carries no value.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct EnhancedRouteRefreshCapability;
+
+impl EnhancedRouteRefreshCapability {
+    /// Create a new Enhanced Route Refresh capability.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Parse Enhanced Route Refresh capability from raw bytes - RFC 7313 §3.1.
+    #[cfg(feature = "parser")]
+    pub fn parse(data: Bytes) -> Result<Self, ParserError> {
+        if !data.is_empty() {
+            return Err(ParserError::ParseError(format!(
+                "Enhanced Route Refresh capability should have length 0, got {}",
+                data.len()
+            )));
+        }
+        Ok(EnhancedRouteRefreshCapability::new())
+    }
+
+    /// Encode Enhanced Route Refresh capability to raw bytes - RFC 7313 §3.1.
+    #[cfg(feature = "parser")]
+    pub fn encode(&self) -> Bytes {
+        Bytes::new()
+    }
+}
+
+impl Default for EnhancedRouteRefreshCapability {
     fn default() -> Self {
         Self::new()
     }
@@ -557,6 +804,82 @@ impl FourOctetAsCapability {
     }
 }
 
+/// BGPsec capability - RFC 8205 §2.1
+///
+/// Capability code 7, Capability Length 3. The value is:
+///
+/// ```text
+///  0   1   2   3      4      5   6   7
+/// +---------------------------------------+
+/// | Version          | Dir |  Unassigned  |
+/// +---------------------------------------+
+/// |                AFI (2 octets)         |
+/// +---------------------------------------+
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BgpsecCapability {
+    /// BGPsec version, 4-bit field; RFC 8205 §2.1 defines version 0.
+    pub version: u8,
+    /// Direction bit: `true` to send BGPsec UPDATEs, `false` to receive them.
+    pub send: bool,
+    /// The three unassigned bits of the first octet, preserved for round-trip.
+    pub unassigned: u8,
+    /// Address Family Identifier.
+    pub afi: Afi,
+}
+
+impl BgpsecCapability {
+    /// Create a BGPsec capability with the unassigned bits set to zero.
+    pub const fn new(version: u8, send: bool, afi: Afi) -> Self {
+        Self {
+            version,
+            send,
+            unassigned: 0,
+            afi,
+        }
+    }
+
+    /// Parse the BGPsec capability value from raw bytes - RFC 8205 §2.1.
+    ///
+    /// RFC 8205 §2.1: "The capability length for this capability MUST be set
+    /// to 3." Any other length is rejected so the caller retains the bytes raw
+    /// and reports the finding.
+    #[cfg(feature = "parser")]
+    pub fn parse(mut data: Bytes) -> Result<Self, ParserError> {
+        if data.len() != 3 {
+            return Err(ParserError::ParseError(format!(
+                "BGPsec capability length {} is not 3",
+                data.len()
+            )));
+        }
+
+        let first = data.read_u8()?;
+        let version = first >> 4;
+        let send = (first & 0x08) != 0;
+        let unassigned = first & 0x07;
+        let afi = Afi::try_from(data.read_u16()?).map_err(|_| {
+            ParserError::Unsupported("unsupported AFI in BGPsec capability".to_string())
+        })?;
+
+        Ok(Self {
+            version,
+            send,
+            unassigned,
+            afi,
+        })
+    }
+
+    /// Encode the BGPsec capability to its 3-octet value - RFC 8205 §2.1.
+    #[cfg(feature = "parser")]
+    pub fn encode(&self) -> Bytes {
+        let first =
+            ((self.version & 0x0f) << 4) | (u8::from(self.send) << 3) | (self.unassigned & 0x07);
+        let afi = u16::from(self.afi);
+        Bytes::copy_from_slice(&[first, (afi >> 8) as u8, afi as u8])
+    }
+}
+
 /// BGP Role capability - RFC 9234
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -624,7 +947,8 @@ impl BgpRoleCapability {
         }
 
         let role_u8 = data.read_u8()?;
-        let role = BgpRole::try_from(role_u8)?;
+        let role = BgpRole::try_from(role_u8)
+            .map_err(|_| ParserError::Unsupported(format!("unsupported BGP Role {role_u8}")))?;
         Ok(BgpRoleCapability::new(role))
     }
 
@@ -1230,5 +1554,40 @@ mod tests {
         let invalid_bytes = Bytes::from(vec![0x01]);
         let result = BgpExtendedMessageCapability::parse(invalid_bytes);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_bgpsec_capability() {
+        use crate::models::network::Afi;
+
+        // Version 0, receive (Dir=0), AFI 1 (IPv4): 00 00 01.
+        let capability = BgpsecCapability::new(0, false, Afi::Ipv4);
+        assert_eq!(capability.encode().as_ref(), &[0x00, 0x00, 0x01]);
+        assert_eq!(
+            BgpsecCapability::parse(capability.encode()).unwrap(),
+            capability
+        );
+
+        // Version 1, send (Dir=1), unassigned bits 0b010, AFI 2 (IPv6).
+        let capability = BgpsecCapability {
+            version: 1,
+            send: true,
+            unassigned: 0x02,
+            afi: Afi::Ipv6,
+        };
+        let encoded = capability.encode();
+        assert_eq!(encoded.as_ref(), &[0x1a, 0x00, 0x02]);
+        assert_eq!(BgpsecCapability::parse(encoded).unwrap(), capability);
+    }
+
+    #[test]
+    fn test_bgpsec_capability_invalid_length() {
+        for len in [0usize, 1, 2, 4] {
+            let data = Bytes::from(vec![0u8; len]);
+            assert!(
+                BgpsecCapability::parse(data).is_err(),
+                "length {len} must be rejected"
+            );
+        }
     }
 }

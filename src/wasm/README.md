@@ -163,8 +163,8 @@ feed and parse messages as they arrive. Two parsers are available:
 - `parseRisLiveMessageRaw(message)` — decodes the hex `data.raw` BGP wire
   message. Requires subscribing with `socketOptions.includeRaw = true`, and
   preserves **every** path attribute (large/extended communities, OTC, local
-  pref, originator ID, cluster list, AIGP, raw-retained BGPSEC_PATH/ATTR_SET,
-  ...) plus RFC 7606 validation warnings. `elems` use the same `BgpElem`
+  pref, originator ID, cluster list, AIGP, typed BGPSEC_PATH, raw-retained
+  ATTR_SET, ...) plus RFC 7606 validation warnings. `elems` use the same `BgpElem`
   shape as the JSON parser but are derived from the wire NLRI, so their
   grouping can differ from RIS's JSON projection (e.g. a multi-prefix
   MP_REACH yields one elem per prefix here).

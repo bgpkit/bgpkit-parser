@@ -545,7 +545,7 @@ pub fn parse_ris_live_message_json_wasm(msg_str: &str) -> Result<String, JsError
 /// Requires a subscription with `socketOptions.includeRaw = true`. Unlike the
 /// JSON projection, this preserves every path attribute of the UPDATE
 /// (large/extended communities, OTC, local pref, originator ID, cluster list,
-/// AIGP, raw-retained BGPSEC_PATH/ATTR_SET, ...) plus RFC 7606 validation
+/// AIGP, typed BGPSEC_PATH, raw-retained ATTR_SET, ...) plus RFC 7606 validation
 /// warnings.
 ///
 /// Returns a JSON object `{ meta, elems, attributes, validationWarnings }`.
@@ -564,8 +564,8 @@ pub fn parse_ris_live_message_raw_wasm(msg_str: &str) -> Result<String, JsError>
 ///
 /// Returns a JSON object `{ elems, attributes, validationWarnings }`.
 /// `attributes` carries every path attribute of the UPDATE — including the
-/// ones the elem projection drops (originator ID, cluster list, AIGP,
-/// raw-retained BGPSEC_PATH/ATTR_SET, ...) — and `validationWarnings` the
+/// ones the elem projection drops (originator ID, cluster list, AIGP, typed
+/// BGPSEC_PATH, raw-retained ATTR_SET, ...) — and `validationWarnings` the
 /// RFC 7606 findings.
 ///
 /// Throws a JavaScript `Error` if the message cannot be parsed.

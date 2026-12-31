@@ -53,6 +53,10 @@ impl std::error::Error for ElemError {}
 struct RelevantAttributes {
     as_path: Option<AsPath>,
     as4_path: Option<AsPath>,
+    /// AGGREGATOR (type 7) AS number before AS4_AGGREGATOR substitution; RFC 6793
+    /// §4.2.3 ignores AS4_PATH only when AS4_AGGREGATOR is present and AGGREGATOR is not AS_TRANS.
+    aggregator_raw_asn: Option<Asn>,
+    as4_aggregator_present: bool,
     origin: Option<Origin>,
     /// The effective next hop for MP_REACH_NLRI: its own next hop when present, else NEXT_HOP.
     next_hop: Option<IpAddr>,
@@ -73,12 +77,12 @@ struct RelevantAttributes {
 impl RelevantAttributes {
     /// The effective AS path: AS_PATH merged with AS4_PATH when both are present (RFC 6793).
     fn path(&mut self) -> Option<AsPath> {
-        match (self.as_path.take(), self.as4_path.take()) {
-            (None, None) => None,
-            (Some(v), None) => Some(v),
-            (None, Some(v)) => Some(v),
-            (Some(v1), Some(v2)) => Some(AsPath::merge_aspath_as4path(&v1, &v2)),
-        }
+        AsPath::resolve_effective_path(
+            self.as_path.as_ref(),
+            self.as4_path.as_ref(),
+            self.aggregator_raw_asn,
+            self.as4_aggregator_present,
+        )
     }
 }
 
@@ -101,6 +105,8 @@ fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
     };
     let mut as_path = None;
     let mut as4_path = None;
+    let mut aggregator_raw_asn = None;
+    let mut as4_aggregator_present = false;
     let mut origin = None;
     let mut next_hop = None;
     let mut local_pref = None;
@@ -162,8 +168,14 @@ fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
             AttributeValue::LargeCommunities(v) => {
                 communities_vec.extend(v.drain(..).map(MetaCommunity::Large))
             }
-            // Resolved above through `Attributes::aggregator()`.
-            AttributeValue::Aggregator { .. } | AttributeValue::As4Aggregator { .. } => {}
+            // Resolved above through `Attributes::aggregator()`. Keep the raw
+            // AGGREGATOR ASN for the RFC 6793 §4.2.3 AS4_PATH rule.
+            AttributeValue::Aggregator { asn, .. } => {
+                aggregator_raw_asn.get_or_insert(*asn);
+            }
+            AttributeValue::As4Aggregator { .. } => {
+                as4_aggregator_present = true;
+            }
             AttributeValue::MpReachNlri(nlri) => {
                 if !seen_mp_reach {
                     seen_mp_reach = true;
@@ -196,6 +208,7 @@ fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
             | AttributeValue::TrafficEngineering(_)
             | AttributeValue::Aigp(_)
             | AttributeValue::DomainPath(_)
+            | AttributeValue::BgpsecPath(_)
             | AttributeValue::Nhc(_)
             | AttributeValue::BfdDiscriminator(_)
             | AttributeValue::BgpPrefixSid(_)
@@ -213,6 +226,8 @@ fn get_relevant_attributes(mut attributes: Attributes) -> RelevantAttributes {
     RelevantAttributes {
         as_path,
         as4_path,
+        aggregator_raw_asn,
+        as4_aggregator_present,
         origin,
         // RFC 4760 §3: an UPDATE whose reachability is carried in MP_REACH_NLRI ignores a
         // NEXT_HOP attribute for those destinations, so its next hop wins when present.
@@ -639,7 +654,15 @@ impl Elementor {
                         entries: t.rib_entries.into_iter(),
                     })
                 }
-                TableDumpV2Message::RibGeneric(_) => Err(ElemError::UnsupportedRibGeneric),
+                TableDumpV2Message::RibGeneric(t) => {
+                    if self.peer_table.is_none() {
+                        return Err(ElemError::MissingPeerTable);
+                    }
+                    Ok(PendingElems::RibAfi {
+                        prefix: t.nlri,
+                        entries: t.rib_entries.into_iter(),
+                    })
+                }
                 TableDumpV2Message::GeoPeerTable(_) => Ok(PendingElems::Empty),
             },
 

@@ -49,11 +49,8 @@ impl NumericOperator {
             _ => return Err(FlowSpecError::InvalidOperator(operator_byte)),
         };
 
-        // Bit 3 must be 0 for numeric operators
-        if (operator_byte & 0x08) != 0 {
-            return Err(FlowSpecError::InvalidOperator(operator_byte));
-        }
-
+        // Bit 3 is reserved: set to 0 on encoding and ignored on decoding
+        // (RFC 8955 §4.2.1.1).
         Ok(NumericOperator {
             end_of_list: (operator_byte & 0x80) != 0,
             and_with_next: (operator_byte & 0x40) != 0,
@@ -159,11 +156,8 @@ impl BitmaskOperator {
             _ => return Err(FlowSpecError::InvalidOperator(operator_byte)),
         };
 
-        // Bits 3 and 2 must be 0 for bitmask operators
-        if (operator_byte & 0x0C) != 0 {
-            return Err(FlowSpecError::InvalidOperator(operator_byte));
-        }
-
+        // Bits 3 and 2 are reserved: set to 0 on encoding and ignored on
+        // decoding (RFC 8955 §4.2.1.2).
         Ok(BitmaskOperator {
             end_of_list: (operator_byte & 0x80) != 0,
             and_with_next: (operator_byte & 0x40) != 0,
@@ -298,13 +292,24 @@ mod tests {
 
     #[test]
     fn test_invalid_operator_byte() {
-        // Bit 3 should be 0 for numeric operators
-        let result = NumericOperator::from_byte_and_value(0x08, 25);
-        assert!(matches!(result, Err(FlowSpecError::InvalidOperator(0x08))));
+        // Reserved bit 3 on a numeric operator is ignored on decoding
+        // (RFC 8955 §4.2.1.1): 0x89 == end-of-list, len=1, eq=1.
+        let result = NumericOperator::from_byte_and_value(0x89, 6).unwrap();
+        assert!(result.end_of_list);
+        assert!(result.equal);
+        assert!(!result.less_than);
+        assert!(!result.greater_than);
+        assert_eq!(result.value, 6);
+        assert_eq!(result.to_byte(), 0x81);
 
-        // Bits 3 and 2 should be 0 for bitmask operators
-        let result = BitmaskOperator::from_byte_and_value(0x0C, 25);
-        assert!(matches!(result, Err(FlowSpecError::InvalidOperator(0x0C))));
+        // Reserved bits 3 and 2 on a bitmask operator are ignored on decoding
+        // (RFC 8955 §4.2.1.2): 0x84 == end-of-list, len=1, match=0.
+        let result = BitmaskOperator::from_byte_and_value(0x84, 0x02).unwrap();
+        assert!(result.end_of_list);
+        assert!(!result.not);
+        assert!(!result.match_flag);
+        assert_eq!(result.bitmask, 0x02);
+        assert_eq!(result.to_byte(), 0x80);
     }
 
     #[test]

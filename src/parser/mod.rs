@@ -395,9 +395,9 @@ impl<R: Read> BgpkitParser<R> {
     ///
     /// # Scope
     ///
-    /// Serves `TABLE_DUMP_V2` `RIB_AFI` records (`PeerIndexTable` records update the active peer
-    /// table internally) and `BGP4MP_AS4` message records, for both dumps and updates. A record this
-    /// path does not serve at all is skipped silently. An update that yields no element — an
+    /// Serves `TABLE_DUMP_V2` `RIB_AFI` and IPv4/IPv6 `RIB_GENERIC` records (`PeerIndexTable`
+    /// records update the active peer table internally) and `BGP4MP_AS4` message records, for both
+    /// dumps and updates. A record this path does not serve at all is skipped silently. An update that yields no element — an
     /// end-of-RIB marker, or a message whose only content is another address family — is returned as
     /// an empty [`RecordElems`] rather than skipped, so a caller can tell "this record carries
     /// nothing" from "the file ended"; [`RecordElems::is_empty`] is the test, and `continue` is the

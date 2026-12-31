@@ -29,4 +29,8 @@ flowspec_nlris: Record<string, unknown>[] | null,
 /**
  * EVPN NLRI data - RFC 7432 (AFI 25, SAFI 70)
  */
-evpn_nlris: Record<string, unknown>[] | null, };
+evpn_nlris: Record<string, unknown>[] | null, 
+/**
+ * Classful Transport NLRI data - RFC 9832 (AFI 1/2, SAFI 76)
+ */
+ct_nlris: Record<string, unknown>[] | null, };

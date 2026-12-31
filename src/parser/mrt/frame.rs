@@ -290,6 +290,9 @@ pub(crate) fn assemble_error_bytes(header: &[u8], body: &[u8]) -> Vec<u8> {
 pub(crate) const FLAG_AFI_IPV6: u8 = 1 << 0;
 pub(crate) const FLAG_SAFI_MULTICAST: u8 = 1 << 1;
 pub(crate) const FLAG_ADD_PATH: u8 = 1 << 2;
+/// Entry attributes are ADD-PATH-enabled although the entry header carries no
+/// Path Identifier (RIB_GENERIC_ADDPATH, RFC 8050 §4.2).
+pub(crate) const FLAG_ATTR_ADD_PATH: u8 = 1 << 5;
 
 /// AFI, SAFI and ADD-PATH state of a `TABLE_DUMP_V2` RIB subtype; `None` for
 /// the non-RIB subtypes.
@@ -363,6 +366,20 @@ pub(crate) fn classify(header: &CommonHeader, body: &[u8]) -> RecordKind {
         if v2_type == TableDumpV2Type::GeoPeerTable {
             return RecordKind::GeoPeer;
         }
+        if matches!(
+            v2_type,
+            TableDumpV2Type::RibGeneric | TableDumpV2Type::RibGenericAddPath
+        ) {
+            return match rib_generic_header(body, v2_type) {
+                Ok((prefix, entry_count, flags, header_len)) => RecordKind::Rib {
+                    prefix,
+                    entry_count,
+                    flags,
+                    entries_offset: header_len,
+                },
+                Err(_) => RecordKind::Other,
+            };
+        }
         let Some((afi, flags)) = rib_flags(v2_type) else {
             return RecordKind::Other;
         };
@@ -401,6 +418,48 @@ fn rib_header(mut body: &[u8], afi: Afi) -> Result<(NetworkPrefix, u16, usize), 
     let prefix = body.read_nlri_prefix(&afi, false)?;
     let entry_count = body.read_u16()?;
     Ok((prefix, entry_count, total - body.len()))
+}
+
+/// Prefix, entry count, flags and header length of a RIB_GENERIC or
+/// RIB_GENERIC_ADDPATH record (RFC 6396 §4.3.3, RFC 8050 §4.2).
+///
+/// The AFI/SAFI live in the record body. RIB_GENERIC_ADDPATH puts the path
+/// identifier on the NLRI, while its RIB entries keep the common layout
+/// without path identifiers, so `FLAG_ADD_PATH` is not set.
+fn rib_generic_header(
+    mut body: &[u8],
+    v2_type: TableDumpV2Type,
+) -> Result<(NetworkPrefix, u16, u8, usize), ParserError> {
+    let total = body.len();
+    let _sequence = body.read_u32()?;
+    let afi_number = body.read_u16()?;
+    let safi_number = body.read_u8()?;
+    let afi = Afi::try_from(afi_number)
+        .map_err(|_| ParserError::ParseError(format!("Unknown AFI {afi_number} in RIB_GENERIC")))?;
+    let safi = Safi::try_from(safi_number).map_err(|_| {
+        ParserError::ParseError(format!("Unknown SAFI {safi_number} in RIB_GENERIC"))
+    })?;
+    // The borrowed view decodes attributes with the IPv4/IPv6 unicast and
+    // multicast families; other families keep the owned path.
+    if !matches!(afi, Afi::Ipv4 | Afi::Ipv6) || !matches!(safi, Safi::Unicast | Safi::Multicast) {
+        return Err(ParserError::Unsupported(
+            "RIB_GENERIC family is outside the borrowed element view".to_string(),
+        ));
+    }
+    let is_add_path = matches!(v2_type, TableDumpV2Type::RibGenericAddPath);
+    let prefix = body.read_nlri_prefix(&afi, is_add_path)?;
+    let entry_count = body.read_u16()?;
+    let mut flags = 0;
+    if afi == Afi::Ipv6 {
+        flags |= FLAG_AFI_IPV6;
+    }
+    if safi == Safi::Multicast {
+        flags |= FLAG_SAFI_MULTICAST;
+    }
+    if is_add_path {
+        flags |= FLAG_ATTR_ADD_PATH;
+    }
+    Ok((prefix, entry_count, flags, total - body.len()))
 }
 
 /// How many bytes one AS number takes in this `BGP4MP` subtype's header.

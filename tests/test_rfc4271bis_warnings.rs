@@ -1,7 +1,7 @@
 //! Wire-level tests for RFC 4271bis / RFC 7606 / RFC 7607 / RFC 9774
 //! validation warning codes, receiver actions, and AS_PATH/NLRI findings.
 
-use bgpkit_parser::error::{BgpValidationWarning, ValidationAction};
+use bgpkit_parser::error::{validation_rules, BgpValidationWarning, RuleAction, ValidationAction};
 use bgpkit_parser::models::*;
 use bgpkit_parser::parser::bgp::messages::parse_bgp_update_message;
 use bgpkit_parser::{BgpkitParser, DissectedDiagnosticEvent};
@@ -254,10 +254,20 @@ fn wire_as_path_contains_as_set_and_confed_set() {
             BgpValidationWarning::AsPathContainsAsSet {
                 attr_type: AttrType::AS4_PATH
             },
-            BgpValidationWarning::AsPathContainsConfedSet {
-                attr_type: AttrType::AS4_PATH
-            },
+            BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 1 },
         ]
+    );
+    // RFC 6793 §6: the AS_CONFED_SET segment is removed at merge time, while
+    // the stored AS4_PATH attribute stays lossless.
+    let as4_path = update_as4.attributes.as4_path().expect("AS4_PATH decoded");
+    assert_eq!(as4_path.segments.len(), 2);
+    assert!(matches!(as4_path.segments[0], AsPathSegment::AsSet(_)));
+    assert!(matches!(as4_path.segments[1], AsPathSegment::ConfedSet(_)));
+    assert_eq!(
+        update_as4.attributes.effective_as_path(),
+        Some(AsPath::from_segments(vec![AsPathSegment::AsSet(
+            smallvec::smallvec![Asn::new_32bit(64496)]
+        )]))
     );
 }
 
@@ -1360,6 +1370,494 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
             "vpn_next_hop_nonzero_rd",
             ValidationAction::AfiSafiDisable,
         ),
+        (
+            BgpValidationWarning::TunnelEncapMalformedAttribute {
+                reason: "2 trailing octets".to_string(),
+            },
+            "tunnel_encap_malformed_attribute",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::TunnelEncapMalformedTlv {
+                tunnel_type: 8,
+                reason: "dangling octet".to_string(),
+            },
+            "tunnel_encap_malformed_tlv",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::TunnelEncapNoValidTlvs {
+                reason: "no TLV".to_string(),
+            },
+            "tunnel_encap_no_valid_tlvs",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::TunnelEncapMalformedEgressEndpoint {
+                tunnel_type: 8,
+                reason: "length 8".to_string(),
+            },
+            "tunnel_encap_malformed_egress_endpoint",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::TunnelEncapMalformedSubTlv {
+                tunnel_type: 8,
+                sub_tlv_type: 8,
+                reason: "port 0".to_string(),
+            },
+            "tunnel_encap_malformed_sub_tlv",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::TunnelEncapDuplicateSubTlv {
+                tunnel_type: 8,
+                sub_tlv_type: 7,
+            },
+            "tunnel_encap_duplicate_sub_tlv",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::TunnelEncapDisregardedSubTlv {
+                tunnel_type: 2,
+                sub_tlv_type: 8,
+                reason: "no outer UDP".to_string(),
+            },
+            "tunnel_encap_disregarded_sub_tlv",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::FlowSpecNextHopLengthNonZero {
+                afi: Afi::Ipv4,
+                safi: Safi::FlowSpec,
+                next_hop_length: 4,
+            },
+            "flowspec_next_hop_length_nonzero",
+            ValidationAction::AfiSafiDisable,
+        ),
+        (
+            BgpValidationWarning::MalformedFlowSpecNlri {
+                afi: Afi::Ipv4,
+                safi: Safi::FlowSpec,
+                nlri_type: "mp_reach",
+                reason: "bad".into(),
+            },
+            "malformed_flow_spec_nlri",
+            ValidationAction::AfiSafiDisable,
+        ),
+        (
+            BgpValidationWarning::FlowSpecNonRecommendedValueLength {
+                afi: Afi::Ipv4,
+                safi: Safi::FlowSpec,
+                nlri_type: "mp_reach",
+                component_type: 3,
+                value_length: 2,
+            },
+            "flowspec_non_recommended_value_length",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::PrefixSidMissingLabelIndex,
+            "prefix_sid_missing_label_index",
+            ValidationAction::AttributeDiscard,
+        ),
+        (
+            BgpValidationWarning::PrefixSidMalformedTlv {
+                tlv_type: 1,
+                reason: "length 6".to_string(),
+            },
+            "prefix_sid_malformed_tlv",
+            ValidationAction::AttributeDiscard,
+        ),
+        (
+            BgpValidationWarning::PrefixSidTlvIgnoredForFamily {
+                tlv_type: 1,
+                afi: 1,
+                safi: 1,
+            },
+            "prefix_sid_tlv_ignored_for_family",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::PrefixSidDuplicateTlv { tlv_type: 1 },
+            "prefix_sid_duplicate_tlv",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv {
+                tlv_type: 5,
+                reason: "length 0".to_string(),
+            },
+            "prefix_sid_malformed_srv6_service_tlv",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::PrefixSidInvalidSidStructure {
+                reason: "transposition length 24 exceeds 20".to_string(),
+            },
+            "prefix_sid_invalid_sid_structure",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::PrefixSidIgnoredSidWithArguments {
+                endpoint_behavior: 0x1234,
+                argument_length: 16,
+            },
+            "prefix_sid_ignored_sid_with_arguments",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BierDuplicateSubDomain { sub_domain: 0 },
+            "bier_duplicate_sub_domain",
+            ValidationAction::AttributeDiscard,
+        ),
+        (
+            BgpValidationWarning::BierEncapSubTlvIgnored {
+                sub_domain: 0,
+                sub_tlv_type: 2,
+                reason: "label 1048575 + Max SI 1 exceeds the 20-bit range".into(),
+            },
+            "bier_encap_sub_tlv_ignored",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BierEncapSubTlvsIgnored {
+                sub_domain: None,
+                sub_tlv_type: 2,
+                reason: "label ranges overlap".into(),
+            },
+            "bier_encap_sub_tlvs_ignored",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BierTlvIgnored {
+                sub_domain: 0,
+                reason: "BitString length 1 is repeated".into(),
+            },
+            "bier_tlv_ignored",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BierDuplicateNexthopSubTlv { sub_domain: 0 },
+            "bier_duplicate_nexthop_sub_tlv",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BierMissingEncapsulationSubTlv { sub_domain: 0 },
+            "bier_missing_encapsulation_sub_tlv",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::AigpMaxMetricValue,
+            "aigp_max_metric_value",
+            ValidationAction::AttributeDiscard,
+        ),
+        (
+            BgpValidationWarning::NhcDuplicateCharacteristic { code: 100 },
+            "nhc_duplicate_characteristic",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::NhcCharacteristicsOutOfOrder,
+            "nhc_characteristics_out_of_order",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::NhcNextHopLessNlri { afi: 1, safi: 133 },
+            "nhc_next_hop_less_nlri",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::NhcLinkLocalNextHopWithoutBgpId,
+            "nhc_link_local_next_hop_without_bgp_id",
+            ValidationAction::AttributeDiscard,
+        ),
+        (
+            BgpValidationWarning::NhcNextHopMismatch {
+                update_next_hop: vec![192, 0, 2, 2],
+                nhc_next_hop: vec![192, 0, 2, 1],
+            },
+            "nhc_next_hop_mismatch",
+            ValidationAction::AttributeDiscard,
+        ),
+        (
+            BgpValidationWarning::NhcMalformedCharacteristic {
+                code: 3,
+                reason: "BGPID characteristic length is 4, expected 8".into(),
+            },
+            "nhc_malformed_characteristic",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::NhcDuplicateBgpId,
+            "nhc_duplicate_bgp_id",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::MessageHeaderConnectionNotSynchronized,
+            "message_header_connection_not_synchronized",
+            ValidationAction::SessionReset,
+        ),
+        (
+            BgpValidationWarning::MessageHeaderLengthTooLarge { length: 4097 },
+            "message_header_length_too_large",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::MessageHeaderLengthMismatch {
+                declared: 5,
+                actual: 9,
+            },
+            "message_header_length_mismatch",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::DuplicateCapability { capability_code: 2 },
+            "duplicate_capability",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::MultipleCapabilitiesParameters { parameter_count: 2 },
+            "multiple_capabilities_parameters",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::MultipleGracefulRestartCapabilities {
+                capability_count: 2,
+            },
+            "multiple_graceful_restart_capabilities",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::UnsupportedOptionalParameter { parameter_type: 99 },
+            "unsupported_optional_parameter",
+            ValidationAction::SessionReset,
+        ),
+        (
+            BgpValidationWarning::MalformedCapabilityValue { capability_code: 1 },
+            "malformed_capability_value",
+            ValidationAction::SessionReset,
+        ),
+        (
+            BgpValidationWarning::As4PathConfedSegmentsDiscarded { removed: 1 },
+            "as4_path_confed_segments_discarded",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::NextHopWithMpReach,
+            "next_hop_with_mp_reach",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::NextHopWithoutLegacyNlri,
+            "next_hop_without_legacy_nlri",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpMissingRequiredTlv {
+                message: "initiation",
+                tlv_type: 1,
+            },
+            "bmp_missing_required_tlv",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpRouteMirroringNoTlvs,
+            "bmp_route_mirroring_no_tlvs",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpRouteMirroringErroredPduWithoutBgpMessage,
+            "bmp_route_mirroring_errored_pdu_without_bgp_message",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpStatsReportEmpty,
+            "bmp_stats_report_empty",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BgpsecPathMalformed {
+                reason: "bad".into(),
+            },
+            "bgpsec_path_malformed",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::BgpsecPathWithAsPath,
+            "bgpsec_path_with_as_path",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::BgpsecUpdateMultiplePrefixes { prefix_count: 2 },
+            "bgpsec_update_multiple_prefixes",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::BgpsecPrefixNotInMpReach,
+            "bgpsec_prefix_not_in_mp_reach",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::BgpsecSignatureSegmentCountMismatch {
+                algorithm_suite: 1,
+                secure_path_segments: 2,
+                signature_segments: 1,
+            },
+            "bgpsec_signature_segment_count_mismatch",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::BgpsecSecurePathUnassignedFlags { flags: 0x02 },
+            "bgpsec_secure_path_unassigned_flags",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::LlgrWithoutGracefulRestart,
+            "llgr_without_graceful_restart",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::InvalidShutdownCommunicationSubcode { subcode: 3 },
+            "invalid_shutdown_communication_subcode",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::ShutdownCommunicationMalformedLength {
+                declared: 4,
+                actual: 2,
+            },
+            "shutdown_communication_malformed_length",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::ShutdownCommunicationInvalidUtf8 {
+                reason: "invalid".into(),
+            },
+            "shutdown_communication_invalid_utf8",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::UnexpectedMessageTypeDataLength {
+                subcode: 3,
+                length: 0,
+            },
+            "unexpected_message_type_data_length",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::TransportClassInvalidExtendedCommunity {
+                subtype: 3,
+                transitive: true,
+            },
+            "transport_class_invalid_extended_community",
+            ValidationAction::TreatAsWithdraw,
+        ),
+        (
+            BgpValidationWarning::FlowSpecRedirectToIpv4Ignored,
+            "flowspec_redirect_to_ipv4_ignored",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::FlowSpecRedirectToIpv6Ignored,
+            "flowspec_redirect_to_ipv6_ignored",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::ClassfulTransportPrefixSidTransposition,
+            "classful_transport_prefix_sid_transposition",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpStatsInvalidLength {
+                stat_type: 18,
+                stat_len: 4,
+                expected: 8,
+            },
+            "bmp_stats_invalid_length",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpStatsDuplicateGlobal { stat_type: 20 },
+            "bmp_stats_duplicate_global",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpStatsDuplicateAfiSafi {
+                stat_type: 21,
+                afi: 1,
+                safi: 1,
+            },
+            "bmp_stats_duplicate_afi_safi",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpStatsPeerTypeMismatch { stat_type: 18 },
+            "bmp_stats_peer_type_mismatch",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpStatsCountDiscrepancy {
+                global_stat_type: 18,
+                global_value: 100,
+                per_afi_sum: 50,
+            },
+            "bmp_stats_count_discrepancy",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpPeerUpInvalidVrTableNameLength { info_len: 0 },
+            "bmp_peer_up_invalid_vr_table_name_length",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpPeerUpInvalidVrTableNameUtf8 { info_len: 1 },
+            "bmp_peer_up_invalid_vr_table_name_utf8",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpLocalRibPeerUpMissingFourOctetAs,
+            "bmp_local_rib_peer_up_missing_four_octet_as",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpLocalRibPeerUpMissingAddressFamily,
+            "bmp_local_rib_peer_up_missing_address_family",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpLocalRibPeerDownInvalidReason { reason: 1 },
+            "bmp_local_rib_peer_down_invalid_reason",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::BmpLocallySourcedRouteNotLocalRib,
+            "bmp_locally_sourced_route_not_local_rib",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::RouteRefreshOrfInvalidMaxLen {
+                orf_type: 64,
+                max_len: 33,
+                max_afi_len: 32,
+            },
+            "route_refresh_orf_invalid_max_len",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::RouteRefreshOrfMalformed {
+                reason: "bad".to_string(),
+            },
+            "route_refresh_orf_malformed",
+            ValidationAction::None,
+        ),
+        (
+            BgpValidationWarning::GeoPeerTableMixedNanCoordinates {
+                peer_index: Some(0),
+            },
+            "geo_peer_table_mixed_nan_coordinates",
+            ValidationAction::None,
+        ),
     ];
 
     let mut seen_codes = HashSet::new();
@@ -1369,8 +1867,48 @@ fn warning_codes_and_actions_are_locked_and_exhaustive() {
         assert!(!warning.to_string().is_empty());
         seen_codes.insert(warning.code());
     }
-    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis).
-    assert_eq!(seen_codes.len(), 35);
+    // 15 original variants + conformance additions (RFC 7606/7607/7911/8950/9234/4760/4271bis/8955/8956/9012/8669/9252/9793/7311/10093/8205/9832/9494/9003/9972/9069/8050).
+    assert_eq!(seen_codes.len(), 110);
+
+    // Every rule carries unique code and at least one RFC reference; the
+    // warning's own code()/action() must agree with its static metadata.
+    let rules = validation_rules();
+    assert_eq!(rules.len(), 110);
+    let mut rule_codes = HashSet::new();
+    for rule in rules {
+        assert!(
+            rule_codes.insert(rule.code),
+            "duplicate rule code {}",
+            rule.code
+        );
+        assert!(
+            !rule.rfc_refs.is_empty(),
+            "rule {} has no RFC reference",
+            rule.code
+        );
+        for r in rule.rfc_refs {
+            assert!(
+                !r.rfc.is_empty() && !r.section.is_empty(),
+                "rule {} has an empty RFC ref",
+                rule.code
+            );
+        }
+    }
+    assert_eq!(rule_codes, seen_codes);
+    for (warning, expected_code, expected_action) in &cases {
+        let rule = warning.rule();
+        assert_eq!(rule.code, *expected_code);
+        match rule.action {
+            RuleAction::Fixed(action) => assert_eq!(action, *expected_action, "rule {}", rule.code),
+            RuleAction::ByPayload(allowed) => assert!(
+                allowed.contains(expected_action),
+                "rule {} action {:?} not in {:?}",
+                rule.code,
+                expected_action,
+                allowed
+            ),
+        }
+    }
 
     // Ordering: most severe to least severe.
     assert!(ValidationAction::SessionReset < ValidationAction::AfiSafiDisable);

@@ -22,16 +22,47 @@ pub struct Nlri {
     /// MPLS-labeled IP prefixes (SAFI 4 announcements only) - RFC 3107/8277
     /// Withdrawals are routed to `prefixes`, not here
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>[] | null"))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub labeled_prefixes: Option<Vec<LabeledNetworkPrefix>>,
     /// Link-State NLRI data - RFC 7752
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>[] | null"))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub link_state_nlris: Option<Vec<crate::models::bgp::linkstate::LinkStateNlri>>,
     /// Flow-Spec NLRI data - RFC 8955/8956
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>[] | null"))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub flowspec_nlris: Option<Vec<crate::models::bgp::flowspec::FlowSpecNlri>>,
     /// EVPN NLRI data - RFC 7432 (AFI 25, SAFI 70)
     #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>[] | null"))]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub evpn_nlris: Option<Vec<crate::models::bgp::evpn::EvpnNlri>>,
+    /// Classful Transport NLRI data - RFC 9832 (AFI 1/2, SAFI 76)
+    #[cfg_attr(feature = "ts-rs", ts(type = "Record<string, unknown>[] | null"))]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub ct_nlris: Option<Vec<ClassfulTransportNlri>>,
+}
+
+/// Classful Transport NLRI entry - RFC 9832 §6.1 (RFC 8277 §2 encoding).
+///
+/// The NLRI prefix is an 8-octet Route Distinguisher followed by an IPv4 or
+/// IPv6 prefix, preceded by an MPLS label stack. With ADD-PATH a 4-octet path
+/// identifier precedes the entry.
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ClassfulTransportNlri {
+    /// Route Distinguisher (8 octets)
+    pub route_distinguisher: RouteDistinguisher,
+    /// MPLS label stack, ordered from top to bottom
+    pub labels: smallvec::SmallVec<[MplsLabel; 2]>,
+    /// Transport endpoint prefix
+    pub prefix: ipnet::IpNet,
+    /// ADD-PATH path identifier (RFC 7911)
+    pub path_id: Option<u32>,
+    /// RFC 8277 §2.4 compatibility field carried by an MP_UNREACH_NLRI
+    /// withdrawal entry (3 octets); `None` for reachable NLRIs, which carry a
+    /// label stack instead.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub withdrawal_compat: Option<[u8; 3]>,
 }
 
 impl Nlri {
@@ -65,6 +96,11 @@ impl Nlri {
         matches!(self.safi, Safi::MplsLabel)
     }
 
+    /// Returns true if this NLRI refers to Classful Transport prefixes (SAFI 76).
+    pub const fn is_classful_transport(&self) -> bool {
+        matches!(self.safi, Safi::ClassfulTransport)
+    }
+
     /// Returns true when this NLRI carries no reachability information in any
     /// family, which is the shape of an MP_UNREACH end-of-RIB marker.
     pub fn is_empty(&self) -> bool {
@@ -73,6 +109,7 @@ impl Nlri {
             && self.link_state_nlris.as_ref().is_none_or(|n| n.is_empty())
             && self.flowspec_nlris.as_ref().is_none_or(|n| n.is_empty())
             && self.evpn_nlris.as_ref().is_none_or(|n| n.is_empty())
+            && self.ct_nlris.as_ref().is_none_or(|n| n.is_empty())
     }
 
     /// Returns true if this NLRI refers to reachable prefixes
@@ -107,6 +144,7 @@ impl Nlri {
             link_state_nlris: None,
             flowspec_nlris: None,
             evpn_nlris: None,
+            ct_nlris: None,
         }
     }
 
@@ -125,6 +163,7 @@ impl Nlri {
             link_state_nlris: None,
             flowspec_nlris: None,
             evpn_nlris: None,
+            ct_nlris: None,
         }
     }
 
@@ -156,6 +195,7 @@ impl Nlri {
             link_state_nlris: Some(nlri_list),
             flowspec_nlris: None,
             evpn_nlris: None,
+            ct_nlris: None,
         }
     }
 
@@ -172,6 +212,7 @@ impl Nlri {
             link_state_nlris: Some(nlri_list),
             flowspec_nlris: None,
             evpn_nlris: None,
+            ct_nlris: None,
         }
     }
 
@@ -192,6 +233,7 @@ impl Nlri {
             link_state_nlris: None,
             flowspec_nlris: Some(flowspec_nlris),
             evpn_nlris: None,
+            ct_nlris: None,
         }
     }
 
@@ -210,6 +252,7 @@ impl Nlri {
             link_state_nlris: None,
             flowspec_nlris: Some(flowspec_nlris),
             evpn_nlris: None,
+            ct_nlris: None,
         }
     }
 
@@ -229,6 +272,7 @@ impl Nlri {
             link_state_nlris: None,
             flowspec_nlris: None,
             evpn_nlris: None,
+            ct_nlris: None,
         }
     }
 
@@ -247,6 +291,7 @@ impl Nlri {
             link_state_nlris: None,
             flowspec_nlris: None,
             evpn_nlris: Some(nlri_list),
+            ct_nlris: None,
         }
     }
 
@@ -261,6 +306,7 @@ impl Nlri {
             link_state_nlris: None,
             flowspec_nlris: None,
             evpn_nlris: Some(nlri_list),
+            ct_nlris: None,
         }
     }
 
@@ -276,6 +322,45 @@ impl Nlri {
             link_state_nlris: None,
             flowspec_nlris: None,
             evpn_nlris: None,
+            ct_nlris: None,
+        }
+    }
+
+    /// Create a new Classful Transport reachable NLRI (SAFI 76) - RFC 9832.
+    pub fn new_classful_transport_reachable(
+        afi: Afi,
+        next_hop: Option<IpAddr>,
+        ct_nlris: Vec<ClassfulTransportNlri>,
+    ) -> Nlri {
+        let next_hop = next_hop.map(NextHopAddress::from);
+        Nlri {
+            afi,
+            safi: Safi::ClassfulTransport,
+            next_hop,
+            prefixes: Vec::new(),
+            labeled_prefixes: None,
+            link_state_nlris: None,
+            flowspec_nlris: None,
+            evpn_nlris: None,
+            ct_nlris: Some(ct_nlris),
+        }
+    }
+
+    /// Create a new Classful Transport unreachable NLRI (SAFI 76) - RFC 9832.
+    pub fn new_classful_transport_unreachable(
+        afi: Afi,
+        ct_nlris: Vec<ClassfulTransportNlri>,
+    ) -> Nlri {
+        Nlri {
+            afi,
+            safi: Safi::ClassfulTransport,
+            next_hop: None,
+            prefixes: Vec::new(),
+            labeled_prefixes: None,
+            link_state_nlris: None,
+            flowspec_nlris: None,
+            evpn_nlris: None,
+            ct_nlris: Some(ct_nlris),
         }
     }
 }
@@ -300,6 +385,13 @@ impl IntoIterator for Nlri {
             }
         }
 
+        // Include Classful Transport endpoint prefixes
+        if let Some(ct_nlris) = self.ct_nlris {
+            for ct in ct_nlris {
+                result.push(ct.prefix);
+            }
+        }
+
         result.into_iter()
     }
 }
@@ -315,6 +407,13 @@ impl<'a> IntoIterator for &'a Nlri {
         if let Some(ref labeled) = self.labeled_prefixes {
             for labeled_prefix in labeled {
                 result.push(&labeled_prefix.prefix);
+            }
+        }
+
+        // Include Classful Transport endpoint prefixes
+        if let Some(ref ct_nlris) = self.ct_nlris {
+            for ct in ct_nlris {
+                result.push(&ct.prefix);
             }
         }
 

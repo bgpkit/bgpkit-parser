@@ -2,7 +2,8 @@ use crate::bgp::attributes::parse_attributes;
 use crate::encoder::sink::with_u16_len;
 use crate::error::{check_max, EncodingError};
 use crate::models::{
-    Afi, AsnLength, NetworkPrefix, RibAfiEntries, RibEntry, Safi, TableDumpV2Type,
+    Afi, AsnLength, AttributeValue, NetworkPrefix, RibAfiEntries, RibEntry, RibGenericEntries,
+    Safi, TableDumpV2Type,
 };
 use crate::parser::ReadUtils;
 use crate::ParserError;
@@ -122,6 +123,107 @@ pub fn parse_rib_afi_entries(
     })
 }
 
+/// Parse a RIB_GENERIC (subtype 6) or RIB_GENERIC_ADDPATH (subtype 12) body.
+///
+/// RFC 6396 §4.3.3 defines the RIB_GENERIC header: Sequence Number, AFI,
+/// SAFI, one NLRI specific to the AFI/SAFI, Entry Count and RIB entries.
+/// RFC 8050 §4.2 adds RIB_GENERIC_ADDPATH: the single NLRI carries a 4-octet
+/// Path Identifier before it, while the RIB Entries are not redefined and
+/// carry no path identifier.
+pub fn parse_rib_generic_entries(
+    data: &mut Bytes,
+    rib_type: TableDumpV2Type,
+) -> Result<RibGenericEntries, ParserError> {
+    let sequence_number = data.read_u32()?;
+    let afi_number = data.read_u16()?;
+    let safi_number = data.read_u8()?;
+    let afi = Afi::try_from(afi_number)
+        .map_err(|_| ParserError::ParseError(format!("Unknown AFI {afi_number} in RIB_GENERIC")))?;
+    let safi = Safi::try_from(safi_number).map_err(|_| {
+        ParserError::ParseError(format!("Unknown SAFI {safi_number} in RIB_GENERIC"))
+    })?;
+    if !matches!(afi, Afi::Ipv4 | Afi::Ipv6) || !matches!(safi, Safi::Unicast | Safi::Multicast) {
+        // Only the plain IP prefix families share the modeled NetworkPrefix
+        // NLRI; Flow-Spec, labeled, VPN and CT NLRIs would be misread as bare
+        // prefixes and desynchronize the entry list.
+        return Err(ParserError::Unsupported(format!(
+            "RIB_GENERIC family {afi:?}/{safi:?} is not supported by the IP prefix decoder"
+        )));
+    }
+    let is_add_path = matches!(rib_type, TableDumpV2Type::RibGenericAddPath);
+    let nlri = data.read_nlri_prefix(&afi, is_add_path)?;
+    let path_id = nlri.path_id;
+    let entry_count = data.read_u16()?;
+
+    // RIB entries follow the common RIB entry layout with no path identifier
+    // (RFC 8050 §4.2); their raw attributes are additional-path enabled when
+    // the record uses the ADDPATH subtype.
+    validate_rib_afi_entry_frames(data.as_ref(), false, entry_count)?;
+    let max_possible = data.remaining() / rib_entry_min_len(false);
+    let mut rib_entries = Vec::with_capacity((entry_count as usize).min(max_possible));
+    for _ in 0..entry_count {
+        let entry = parse_rib_entry_with(data, false, is_add_path, &afi, &safi, nlri)?;
+        rib_entries.push(entry);
+    }
+
+    Ok(RibGenericEntries {
+        sequence_number,
+        afi,
+        safi,
+        nlri,
+        path_id,
+        rib_entries,
+    })
+}
+
+impl RibGenericEntries {
+    /// Encode a RIB_GENERIC or RIB_GENERIC_ADDPATH body (RFC 6396 §4.3.3,
+    /// RFC 8050 §4.2). The NLRI carries the path identifier when present; RIB
+    /// entries never carry one in these subtypes.
+    pub fn encode(&self) -> Result<Bytes, EncodingError> {
+        if self.path_id != self.nlri.path_id {
+            return Err(EncodingError::unencodable(
+                "TABLE_DUMP_V2 RIB_GENERIC NLRI",
+                "the record path identifier disagrees with the NLRI path identifier",
+            ));
+        }
+        if !matches!(self.afi, Afi::Ipv4 | Afi::Ipv6)
+            || !matches!(self.safi, Safi::Unicast | Safi::Multicast)
+        {
+            return Err(EncodingError::unencodable(
+                "TABLE_DUMP_V2 RIB_GENERIC family",
+                "RIB_GENERIC only supports IPv4/IPv6 Unicast or Multicast",
+            ));
+        }
+        let prefix_afi = match self.afi {
+            Afi::Ipv4 => Afi::Ipv4,
+            _ => Afi::Ipv6,
+        };
+        if self.nlri.prefix.addr().is_ipv4() != (prefix_afi == Afi::Ipv4) {
+            return Err(EncodingError::unencodable(
+                "TABLE_DUMP_V2 RIB_GENERIC NLRI",
+                "record AFI does not match the NLRI prefix family",
+            ));
+        }
+        let mut bytes = BytesMut::new();
+        bytes.put_u32(self.sequence_number);
+        bytes.put_u16(self.afi as u16);
+        bytes.put_u8(self.safi as u8);
+        bytes.extend(self.nlri.encode());
+        let entry_count = self.rib_entries.len();
+        check_max("RIB entry count", entry_count, u16::MAX as usize)?;
+        bytes.put_u16(entry_count as u16);
+        for entry in &self.rib_entries {
+            entry.encode_for_rib_type(
+                false,
+                Some((self.afi, self.safi, &self.nlri)),
+                &mut bytes,
+            )?;
+        }
+        Ok(bytes.freeze())
+    }
+}
+
 /// RIB entry: one prefix per entry
 ///
 ///
@@ -148,6 +250,21 @@ pub fn parse_rib_entry(
     safi: &Safi,
     prefix: NetworkPrefix,
 ) -> Result<RibEntry, ParserError> {
+    parse_rib_entry_with(input, is_add_path, is_add_path, afi, safi, prefix)
+}
+
+/// Parse one RIB entry; `entry_add_path` controls the 4-octet Path Identifier
+/// field in the common entry header while `attr_add_path` controls whether the
+/// entry's raw attributes are decoded as additional-path enabled (they differ
+/// for RIB_GENERIC_ADDPATH, RFC 8050 §4.2).
+pub(crate) fn parse_rib_entry_with(
+    input: &mut Bytes,
+    entry_add_path: bool,
+    attr_add_path: bool,
+    afi: &Afi,
+    safi: &Safi,
+    prefix: NetworkPrefix,
+) -> Result<RibEntry, ParserError> {
     if input.remaining() < 8 {
         // total length - current position less than 16 --
         // meaning less than 16 bytes available to read
@@ -157,10 +274,14 @@ pub fn parse_rib_entry(
     let peer_index = input.read_u16()?;
     let originated_time = input.read_u32()?;
 
-    let path_id = match is_add_path {
+    let path_id = match entry_add_path {
         true => Some(input.read_u32()?),
         false => None,
     };
+    // RIB_*_ADDPATH carries the path identifier in the entry header, not the
+    // record prefix; abbreviated MP_REACH copies the record prefix, so attach
+    // the entry path id to the prefix context to keep the decoded value complete.
+    let entry_prefix = NetworkPrefix::new(prefix.prefix, prefix.path_id.or(path_id));
 
     let attribute_length = input.read_u16()? as usize;
 
@@ -169,14 +290,16 @@ pub fn parse_rib_entry(
     let mut attributes = parse_attributes(
         attr_data_slice,
         &AsnLength::Bits32,
-        is_add_path,
+        attr_add_path,
         Some(*afi),
         Some(*safi),
-        Some(&[prefix]),
+        Some(&[entry_prefix]),
     )?;
 
-    // validate mandatory attributes (RIB entry is always an announcement)
-    attributes.check_mandatory_attributes(true, *afi == Afi::Ipv4);
+    // validate mandatory attributes (RIB entry is always an announcement);
+    // NEXT_HOP is required only for the classic IPv4 prefix families.
+    let has_standard_nlri = *afi == Afi::Ipv4 && *safi == Safi::Unicast;
+    attributes.check_mandatory_attributes(true, has_standard_nlri);
 
     Ok(RibEntry {
         peer_index,
@@ -189,8 +312,16 @@ pub fn parse_rib_entry(
 impl RibAfiEntries {
     pub fn encode(&self) -> Result<Bytes, EncodingError> {
         let mut bytes = BytesMut::new();
-        let is_add_path =
-            crate::parser::mrt::frame::rib_afi_safi(self.rib_type).is_some_and(|(_, _, a)| a);
+        let (afi, safi, is_add_path) = crate::parser::mrt::frame::rib_afi_safi(self.rib_type)
+            .ok_or_else(|| {
+                EncodingError::unencodable(
+                    "TABLE_DUMP_V2 RIB type",
+                    format!(
+                        "subtype {:?} is not an AFI-specific RIB type",
+                        self.rib_type
+                    ),
+                )
+            })?;
 
         bytes.put_u32(self.sequence_number);
         bytes.extend(self.prefix.encode());
@@ -200,7 +331,7 @@ impl RibAfiEntries {
         bytes.put_u16(entry_count as u16);
 
         for entry in &self.rib_entries {
-            entry.encode_for_rib_type(is_add_path, &mut bytes)?;
+            entry.encode_for_rib_type(is_add_path, Some((afi, safi, &self.prefix)), &mut bytes)?;
         }
 
         Ok(bytes.freeze())
@@ -208,15 +339,55 @@ impl RibAfiEntries {
 }
 
 impl RibEntry {
+    /// Encode one RIB entry without the surrounding record context.
+    ///
+    /// RFC 6396 §4.3.4 abbreviates `MP_REACH_NLRI` using the record family
+    /// and outer prefix, and RIB_GENERIC_ADDPATH carries the path identifier
+    /// outside the entry; a standalone entry cannot infer that context. Use
+    /// [`RibEntry::encode_with_context`] when the entry carries `MP_REACH_NLRI`
+    /// or `MP_UNREACH_NLRI` attributes; this method rejects those rather than
+    /// emitting bytes that decode differently.
     pub fn encode(&self) -> Result<Bytes, EncodingError> {
+        if self.attributes.iter().any(|value| {
+            matches!(
+                value,
+                AttributeValue::MpReachNlri(_) | AttributeValue::MpUnreachNlri(_)
+            )
+        }) {
+            return Err(EncodingError::unencodable(
+                "TABLE_DUMP_V2 RIB entry",
+                "standalone RibEntry::encode cannot determine the record family and prefix for MP_REACH_NLRI/MP_UNREACH_NLRI; use RibEntry::encode_with_context",
+            ));
+        }
         let mut bytes = BytesMut::new();
-        self.encode_for_rib_type(self.path_id.is_some(), &mut bytes)?;
+        self.encode_for_rib_type(self.path_id.is_some(), None, &mut bytes)?;
+        Ok(bytes.freeze())
+    }
+
+    /// Encode one RIB entry with the enclosing record family and outer prefix.
+    ///
+    /// Use the record's AFI/SAFI and record-level prefix (with its path id when
+    /// the RIB subtype carries one in the record NLRI); the entry header path id
+    /// is taken from `self.path_id`.
+    pub fn encode_with_context(
+        &self,
+        afi: Afi,
+        safi: Safi,
+        outer_prefix: &NetworkPrefix,
+    ) -> Result<Bytes, EncodingError> {
+        let mut bytes = BytesMut::new();
+        self.encode_for_rib_type(
+            self.path_id.is_some(),
+            Some((afi, safi, outer_prefix)),
+            &mut bytes,
+        )?;
         Ok(bytes.freeze())
     }
 
     fn encode_for_rib_type(
         &self,
         include_path_id: bool,
+        outer: Option<(Afi, Safi, &NetworkPrefix)>,
         bytes: &mut BytesMut,
     ) -> Result<(), EncodingError> {
         let path_id = match (include_path_id, self.path_id) {
@@ -241,7 +412,16 @@ impl RibEntry {
             bytes.put_u32(path_id);
         }
         with_u16_len(bytes, "RIB entry attribute length", |b| {
-            self.attributes.encode_to(AsnLength::Bits32, b)
+            let context =
+                outer.map(
+                    |(afi, safi, prefix)| crate::parser::bgp::attributes::RibMpReachOuter {
+                        afi,
+                        safi,
+                        prefix,
+                        entry_path_id: self.path_id,
+                    },
+                );
+            self.attributes.encode_to_rib(AsnLength::Bits32, b, context)
         })
     }
 }

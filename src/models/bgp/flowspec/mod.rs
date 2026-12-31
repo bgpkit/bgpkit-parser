@@ -13,6 +13,19 @@ pub use operators::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FlowSpecNlri {
+    /// Route Distinguisher carried by SAFI 134 (FlowSpecL3Vpn) NLRI ahead of
+    /// the components - RFC 8955 §8. `None` for SAFI 133.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub route_distinguisher: Option<RouteDistinguisher>,
+    /// Path Identifier when the NLRI is carried with ADD-PATH (RFC 7911).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub path_id: Option<u32>,
     pub components: Vec<FlowSpecComponent>,
 }
 
@@ -101,7 +114,24 @@ impl FlowSpecComponent {
 impl FlowSpecNlri {
     /// Create a new Flow-Spec NLRI with the given components
     pub fn new(components: Vec<FlowSpecComponent>) -> Self {
-        FlowSpecNlri { components }
+        FlowSpecNlri {
+            route_distinguisher: None,
+            path_id: None,
+            components,
+        }
+    }
+
+    /// Create a new Flow-Spec NLRI with a Route Distinguisher ahead of the
+    /// components (SAFI 134, RFC 8955 §8)
+    pub fn new_with_route_distinguisher(
+        route_distinguisher: RouteDistinguisher,
+        components: Vec<FlowSpecComponent>,
+    ) -> Self {
+        FlowSpecNlri {
+            route_distinguisher: Some(route_distinguisher),
+            path_id: None,
+            components,
+        }
     }
 
     /// Get all components of this NLRI
@@ -158,6 +188,8 @@ pub enum FlowSpecError {
     InvalidPrefix,
     /// Invalid value length
     InvalidValueLength(u8),
+    /// NLRI carries no Flow-Spec components
+    EmptyComponents,
 }
 
 impl std::fmt::Display for FlowSpecError {
@@ -187,6 +219,9 @@ impl std::fmt::Display for FlowSpecError {
             }
             FlowSpecError::InvalidValueLength(len) => {
                 write!(f, "Invalid value length: {}", len)
+            }
+            FlowSpecError::EmptyComponents => {
+                write!(f, "Flow-Spec NLRI carries no components")
             }
         }
     }

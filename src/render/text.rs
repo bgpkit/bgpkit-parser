@@ -346,6 +346,13 @@ fn capability_summary(cap: &Capability) -> String {
             cap.ty,
             ap.address_families.len()
         ),
+        CapabilityValue::Bgpsec(bgpsec) => format!(
+            "{:?}: version {} {:?}/{}",
+            cap.ty,
+            bgpsec.version,
+            bgpsec.afi,
+            if bgpsec.send { "send" } else { "receive" }
+        ),
         _ => format!("{:?}", cap.ty),
     }
 }
@@ -397,6 +404,8 @@ fn render_update(out: &mut String, update: &BgpUpdateMessage) {
     let mut labeled_announced: Vec<&LabeledNetworkPrefix> = Vec::new();
     let mut evpn_withdrawn: Vec<&EvpnNlri> = Vec::new();
     let mut evpn_announced: Vec<&EvpnNlri> = Vec::new();
+    let mut ct_withdrawn: Vec<&ClassfulTransportNlri> = Vec::new();
+    let mut ct_announced: Vec<&ClassfulTransportNlri> = Vec::new();
     let mut link_state_count = 0usize;
     let mut flowspec_count = 0usize;
     for attr in update.attributes.iter() {
@@ -404,6 +413,7 @@ fn render_update(out: &mut String, update: &BgpUpdateMessage) {
             AttributeValue::MpUnreachNlri(nlri) => {
                 withdrawn.extend(nlri.prefixes.iter());
                 evpn_withdrawn.extend(nlri.evpn_nlris.iter().flatten());
+                ct_withdrawn.extend(nlri.ct_nlris.iter().flatten());
                 link_state_count += nlri.link_state_nlris.as_ref().map_or(0, Vec::len);
                 flowspec_count += nlri.flowspec_nlris.as_ref().map_or(0, Vec::len);
             }
@@ -411,6 +421,7 @@ fn render_update(out: &mut String, update: &BgpUpdateMessage) {
                 announced.extend(nlri.prefixes.iter());
                 labeled_announced.extend(nlri.labeled_prefixes.iter().flatten());
                 evpn_announced.extend(nlri.evpn_nlris.iter().flatten());
+                ct_announced.extend(nlri.ct_nlris.iter().flatten());
                 link_state_count += nlri.link_state_nlris.as_ref().map_or(0, Vec::len);
                 flowspec_count += nlri.flowspec_nlris.as_ref().map_or(0, Vec::len);
             }
@@ -460,6 +471,33 @@ fn render_update(out: &mut String, update: &BgpUpdateMessage) {
         out.push_str(&format!("{INDENT}ANNOUNCED (EVPN):\n"));
         for route in evpn_announced {
             out.push_str(&format!("{INDENT}{INDENT}{}\n", render_evpn_route(route)));
+        }
+    }
+    if !ct_withdrawn.is_empty() {
+        out.push_str(&format!("{INDENT}WITHDRAWN (Classful Transport):\n"));
+        for ct in ct_withdrawn {
+            let path_id = ct
+                .path_id
+                .map_or_else(String::new, |id| format!(" path-id {id}"));
+            out.push_str(&format!("{INDENT}{INDENT}{}{path_id}\n", ct.prefix));
+        }
+    }
+    if !ct_announced.is_empty() {
+        out.push_str(&format!("{INDENT}ANNOUNCED (Classful Transport):\n"));
+        for ct in ct_announced {
+            let labels: Vec<String> = ct
+                .labels
+                .iter()
+                .map(|label| label.value().to_string())
+                .collect();
+            let path_id = ct
+                .path_id
+                .map_or_else(String::new, |id| format!(" path-id {id}"));
+            out.push_str(&format!(
+                "{INDENT}{INDENT}{} labels=[{}]{path_id}\n",
+                ct.prefix,
+                labels.join(", ")
+            ));
         }
     }
     if link_state_count > 0 {
@@ -543,6 +581,11 @@ fn render_attribute(value: &AttributeValue) -> Option<String> {
         AttributeValue::Aigp(v) => format!("AIGP: {v:?}"),
         AttributeValue::BfdDiscriminator(v) => format!("BFD_DISCRIMINATOR: {v:?}"),
         AttributeValue::DomainPath(v) => format!("BGP_DOMAIN_PATH: {v:?}"),
+        AttributeValue::BgpsecPath(v) => format!(
+            "BGPSEC_PATH: {} secure path segment(s), {} signature block(s)",
+            v.secure_path.len(),
+            v.signature_blocks.len()
+        ),
         AttributeValue::Nhc(v) => format!("NEXT_HOP_DEPENDENT_CHARACTERISTIC: {v:?}"),
         AttributeValue::TrafficEngineering(v) => format!("TRAFFIC_ENGINEERING: {v:?}"),
         AttributeValue::TunnelEncapsulation(v) => format!("TUNNEL_ENCAPSULATION: {v:?}"),
@@ -825,6 +868,7 @@ UPDATE:
                 link_state_nlris: None,
                 flowspec_nlris: None,
                 evpn_nlris: None,
+                ct_nlris: None,
             })
             .into(),
         );
@@ -878,6 +922,7 @@ UPDATE:
                 link_state_nlris: None,
                 flowspec_nlris: None,
                 evpn_nlris: None,
+                ct_nlris: None,
             })
             .into(),
         );
@@ -1114,6 +1159,7 @@ UPDATE:
                 link_state_nlris: Some(vec![]),
                 flowspec_nlris: Some(vec![]),
                 evpn_nlris: None,
+                ct_nlris: None,
             })
             .into(),
         );

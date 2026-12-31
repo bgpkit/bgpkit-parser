@@ -4,12 +4,28 @@
 
 use super::*;
 
+/// Packed `as_path_slot` bit marking an AS4_PATH-only span.
+const AS4_ONLY_FLAG: u64 = 1 << 32;
+
 /// Borrowed view over a single BGP element inside a [`RecordElems`] batch.
 ///
 /// Attributes are decoded lazily from `attr_bytes` when their accessors are called. The AS path and
 /// community accessors do not allocate; `next_hop()` allocates for a dump entry whose next hop comes
 /// from `MP_REACH_NLRI`, and materialising an element (`to_bgp_elem`) allocates, since the result
 /// owns its AS path and communities.
+/// Whether an AGGREGATOR value carries AS_TRANS (23456): `Some(true)` for
+/// AS_TRANS, `Some(false)` for another 4-octet AS, `None` when the value is not
+/// a recognized 6- or 8-octet AGGREGATOR.
+fn aggregator_wire_is_as_trans(value: &[u8]) -> Option<bool> {
+    // ElemRef serves 4-octet-ASN records only, where a decodable AGGREGATOR is
+    // exactly 8 octets; 6-octet values fall back to Raw on the owned path.
+    let asn = match value.len() {
+        8 => u32::from_be_bytes([value[0], value[1], value[2], value[3]]),
+        _ => return None,
+    };
+    Some(asn == 23456)
+}
+
 #[derive(Clone)]
 pub struct ElemRef<'a> {
     attr_bytes: &'a [u8],
@@ -57,7 +73,7 @@ const _: () = assert!(std::mem::size_of::<ElemRef<'static>>() <= 128);
 impl<'a> ElemRef<'a> {
     #[inline]
     pub(super) fn new(
-        prefix: IpNet,
+        prefix: NetworkPrefix,
         peer: &'a Peer,
         originated_time: u32,
         flags: u8,
@@ -71,8 +87,8 @@ impl<'a> ElemRef<'a> {
             peer_bgp_id: Some(peer.peer_bgp_id),
             as_path_slot: Cell::new(SLOT_UNSCANNED),
             timestamp: originated_time as f64,
-            prefix,
-            path_id: None,
+            prefix: prefix.prefix,
+            path_id: prefix.path_id,
             flags,
             elem_type: ElemType::ANNOUNCE,
             update_next_hop: None,
@@ -139,7 +155,7 @@ impl<'a> ElemRef<'a> {
 
     #[inline]
     fn is_add_path(&self) -> bool {
-        (self.flags & FLAG_ADD_PATH) != 0
+        (self.flags & (FLAG_ADD_PATH | FLAG_ATTR_ADD_PATH)) != 0
     }
 
     /// Report the attribute this element's block ended at, once.
@@ -224,7 +240,12 @@ impl<'a> ElemRef<'a> {
                 packed => {
                     let start = (packed & 0xFFFF) as usize;
                     let len = ((packed >> 16) & 0xFFFF) as usize;
-                    AsPathSource::Single(&self.attr_bytes[start..start + len])
+                    let slice = &self.attr_bytes[start..start + len];
+                    if packed & AS4_ONLY_FLAG != 0 {
+                        AsPathSource::SingleAs4(slice)
+                    } else {
+                        AsPathSource::Single(slice)
+                    }
                 }
             };
         }
@@ -233,6 +254,9 @@ impl<'a> ElemRef<'a> {
         let mut pos = 0usize;
         let mut as_path_span: Option<(u16, u16)> = None;
         let mut as4_path_span: Option<(u16, u16)> = None;
+        let mut aggregator_non_trans = false;
+        let mut aggregator_seen = false;
+        let mut as4_aggregator_seen = false;
 
         loop {
             match step_attr(bytes, pos) {
@@ -265,6 +289,22 @@ impl<'a> ElemRef<'a> {
                         && validate_as_path_wire(&bytes[val_start..val_end])
                     {
                         as4_path_span = Some((val_start as u16, (val_end - val_start) as u16));
+                    } else if code == u8::from(AttrType::AGGREGATOR) && !aggregator_seen {
+                        // RFC 6793 §4.2.3: the first decodable AGGREGATOR decides
+                        // whether AS4_PATH is ignored (non-AS_TRANS) or merged.
+                        if let Some(is_as_trans) =
+                            aggregator_wire_is_as_trans(&bytes[val_start..val_end])
+                        {
+                            aggregator_seen = true;
+                            if !is_as_trans {
+                                aggregator_non_trans = true;
+                            }
+                        }
+                    } else if code == u8::from(AttrType::AS4_AGGREGATOR)
+                        && !as4_aggregator_seen
+                        && val_end - val_start == 8
+                    {
+                        as4_aggregator_seen = true;
                     }
                     pos = val_end;
                 }
@@ -276,16 +316,24 @@ impl<'a> ElemRef<'a> {
                 self.as_path_slot.set(SLOT_ABSENT);
                 AsPathSource::Absent
             }
-            (Some((s, l)), None) | (None, Some((s, l))) => {
+            (Some((s, l)), None) => {
                 let packed = (s as u64) | ((l as u64) << 16);
                 self.as_path_slot.set(packed);
                 AsPathSource::Single(&bytes[s as usize..s as usize + l as usize])
             }
+            (None, Some((s, l))) => {
+                let packed = (s as u64) | ((l as u64) << 16) | AS4_ONLY_FLAG;
+                self.as_path_slot.set(packed);
+                AsPathSource::SingleAs4(&bytes[s as usize..s as usize + l as usize])
+            }
             (Some((s1, l1)), Some((s2, l2))) => {
                 let p1 = &bytes[s1 as usize..s1 as usize + l1 as usize];
                 let p2 = &bytes[s2 as usize..s2 as usize + l2 as usize];
-                // Per RFC 6793 §4.2.3, when AS_PATH is shorter than AS4_PATH, AS4_PATH is ignored.
-                if wire_route_len(p1) < wire_route_len(p2) {
+                // Per RFC 6793 §4.2.3, when AS_PATH is shorter than AS4_PATH, or a
+                // non-AS_TRANS AGGREGATOR is present, AS4_PATH is ignored.
+                if wire_route_len(p1) < wire_route_len(p2)
+                    || (aggregator_non_trans && as4_aggregator_seen)
+                {
                     let packed = (s1 as u64) | ((l1 as u64) << 16);
                     self.as_path_slot.set(packed);
                     AsPathSource::Single(p1)
@@ -334,6 +382,7 @@ impl<'a> ElemRef<'a> {
                 repr: OriginsRepr::Absent,
             },
             AsPathSource::Single(wire) => single_wire_origins(wire),
+            AsPathSource::SingleAs4(wire) => single_as4_wire_origins(wire),
             AsPathSource::Merged { as_path, as4_path } => merged_wire_origins(as_path, as4_path),
         }
     }
@@ -477,6 +526,8 @@ impl<'a> ElemRef<'a> {
         let mut seen_mp_reach = false;
         let mut as_path_wire: Option<&[u8]> = None;
         let mut as4_path_wire: Option<&[u8]> = None;
+        let mut aggregator_non_trans = false;
+        let mut aggregator_seen = false;
         let mut communities: Vec<MetaCommunity> = Vec::new();
         let mut unknown: Vec<AttrRaw> = Vec::new();
         let mut deprecated: Vec<AttrRaw> = Vec::new();
@@ -605,6 +656,14 @@ impl<'a> ElemRef<'a> {
                         // entries and BGP4MP AS4 updates. In both, AGGREGATOR carries a 4-octet
                         // ASN, so decoding it at 2 octets would warn on every ordinary attribute.
                         AttrType::AGGREGATOR => {
+                            if !aggregator_seen {
+                                if let Some(is_as_trans) = aggregator_wire_is_as_trans(val) {
+                                    aggregator_seen = true;
+                                    if !is_as_trans {
+                                        aggregator_non_trans = true;
+                                    }
+                                }
+                            }
                             match crate::parser::bgp::attributes::parse_aggregator_slice(
                                 bytes::Bytes::copy_from_slice(val),
                                 &AsnLength::Bits32,
@@ -652,17 +711,19 @@ impl<'a> ElemRef<'a> {
                             )
                         }
                         AttrType::EXTENDED_COMMUNITIES => {
-                            crate::parser::bgp::attributes::parse_extended_communities_attribute(
-                                input,
-                            )
-                            .map(|value| match value {
-                                crate::models::AttributeValue::ExtendedCommunities(v) => {
-                                    communities
-                                        .extend(v.into_iter().map(MetaCommunity::Extended));
-                                    true
-                                }
-                                _ => false,
-                            })
+                            if val.is_empty() {
+                                Ok(false)
+                            } else {
+                                crate::parser::bgp::attributes::parse_extended_communities_attribute(input)
+                                    .map(|value| match value {
+                                        crate::models::AttributeValue::ExtendedCommunities(v) => {
+                                            communities
+                                                .extend(v.into_iter().map(MetaCommunity::Extended));
+                                            true
+                                        }
+                                        _ => false,
+                                    })
+                            }
                         }
                         AttrType::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES => crate::parser::bgp::attributes::parse_ipv6_extended_communities_attribute(input)
                             .map(|value| match value {
@@ -746,19 +807,32 @@ impl<'a> ElemRef<'a> {
                             // the record's prefix.
                             let tlv = &bytes[tlv_start..val_end];
                             let own_prefix = [self.prefix()];
-                            let (afi, safi, prefixes) = if from_update {
-                                (None, None, None)
+                            let parsed = if from_update {
+                                // Mirror the owned UPDATE path: the family hint lets
+                                // RFC 9012 Tunnel Encapsulation validate its endpoint
+                                // rule on IPv4 unicast and MP_REACH families; use the
+                                // UPDATE's first MP_REACH (or classic 1/1) for every
+                                // element so classic and MP elements agree.
+                                let family = crate::parser::bgp::attributes::peek_update_family(
+                                    bytes,
+                                    (self.flags & FLAG_CLASSIC_ANNOUNCED) != 0,
+                                );
+                                crate::parser::bgp::attributes::parse_attributes_for_update(
+                                    bytes::Bytes::copy_from_slice(tlv),
+                                    &AsnLength::Bits32,
+                                    is_add_path,
+                                    family,
+                                )
                             } else {
-                                (Some(afi), Some(safi), Some(&own_prefix[..]))
+                                crate::parser::bgp::attributes::parse_attributes(
+                                    bytes::Bytes::copy_from_slice(tlv),
+                                    &AsnLength::Bits32,
+                                    is_add_path,
+                                    Some(afi),
+                                    Some(safi),
+                                    Some(&own_prefix[..]),
+                                )
                             };
-                            let parsed = crate::parser::bgp::attributes::parse_attributes(
-                                bytes::Bytes::copy_from_slice(tlv),
-                                &AsnLength::Bits32,
-                                is_add_path,
-                                afi,
-                                safi,
-                                prefixes,
-                            );
                             let raw = match parsed {
                                 Ok(attributes) => attributes.inner.iter().any(|attribute| {
                                     matches!(
@@ -793,9 +867,12 @@ impl<'a> ElemRef<'a> {
         let source = match (as_path_wire, as4_path_wire) {
             (None, None) => AsPathSource::Absent,
             (Some(path), None) => AsPathSource::Single(path),
-            (None, Some(path)) => AsPathSource::Single(path),
+            (None, Some(path)) => AsPathSource::SingleAs4(path),
             (Some(path), Some(as4_path)) => {
-                if wire_route_len(path) < wire_route_len(as4_path) {
+                // RFC 6793 §4.2.3's AGGREGATOR suppression needs both
+                // AGGREGATOR and AS4_AGGREGATOR to be present.
+                let aggregator_suppresses = aggregator_non_trans && as4_aggregator.is_some();
+                if wire_route_len(path) < wire_route_len(as4_path) || aggregator_suppresses {
                     AsPathSource::Single(path)
                 } else {
                     AsPathSource::Merged {
@@ -809,6 +886,7 @@ impl<'a> ElemRef<'a> {
         let origin_asns = match source {
             AsPathSource::Absent => None,
             AsPathSource::Single(wire) => Some(single_wire_origins(wire).to_vec()),
+            AsPathSource::SingleAs4(wire) => Some(single_as4_wire_origins(wire).to_vec()),
             AsPathSource::Merged { as_path, as4_path } => {
                 Some(merged_wire_origins(as_path, as4_path).to_vec())
             }

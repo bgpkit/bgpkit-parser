@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 /*!
-Borrowed element views over the records this path serves: `TABLE_DUMP_V2` `RIB_AFI` entries and
-`BGP4MP_AS4` updates.
+Borrowed element views over the records this path serves: `TABLE_DUMP_V2` `RIB_AFI` and
+IPv4/IPv6 `RIB_GENERIC` entries and `BGP4MP_AS4` updates.
 
 [`BgpkitParser::next_record_elems`](crate::BgpkitParser::next_record_elems) reads one record body
 into a reusable buffer owned by the parser and lends a [`RecordElems`] batch over its RIB entries.
@@ -47,16 +47,30 @@ const AS_PATH_AS_SEQUENCE: u8 = 2;
 const AS_PATH_CONFED_SEQUENCE: u8 = 3;
 const AS_PATH_CONFED_SET: u8 = 4;
 
-use crate::parser::mrt::frame::{FLAG_ADD_PATH, FLAG_AFI_IPV6, FLAG_SAFI_MULTICAST};
+use crate::parser::mrt::frame::{
+    FLAG_ADD_PATH, FLAG_AFI_IPV6, FLAG_ATTR_ADD_PATH, FLAG_SAFI_MULTICAST,
+};
 /// Set for an element of a `BGP4MP` update. A dump's entry decodes `NEXT_HOP` with the record's
 /// family; an update's `NEXT_HOP` is always the IPv4 address RFC 4271 defines.
 const FLAG_UPDATE: u8 = 1 << 3;
 /// Set for an element whose prefix came from `MP_REACH_NLRI` or `MP_UNREACH_NLRI`.
 const FLAG_MP_NLRI: u8 = 1 << 4;
+/// Set on every element of an UPDATE that carried classic IPv4 announced NLRI bytes.
+const FLAG_CLASSIC_ANNOUNCED: u8 = 1 << 6;
 
 // One `u8` carries the frame bits and the element-kind bits, so they must not overlap.
 const _: () = assert!(
-    FLAG_UPDATE & (FLAG_AFI_IPV6 | FLAG_SAFI_MULTICAST | FLAG_ADD_PATH | FLAG_MP_NLRI) == 0
+    FLAG_UPDATE
+        & (FLAG_AFI_IPV6
+            | FLAG_SAFI_MULTICAST
+            | FLAG_ADD_PATH
+            | FLAG_MP_NLRI
+            | FLAG_CLASSIC_ANNOUNCED)
+        == 0
+);
+const _: () = assert!(
+    FLAG_CLASSIC_ANNOUNCED & (FLAG_AFI_IPV6 | FLAG_SAFI_MULTICAST | FLAG_ADD_PATH | FLAG_MP_NLRI)
+        == 0
 );
 const _: () = assert!(FLAG_MP_NLRI & (FLAG_AFI_IPV6 | FLAG_SAFI_MULTICAST | FLAG_ADD_PATH) == 0);
 
@@ -332,7 +346,7 @@ pub(crate) fn next_batch<R: Read>(parser: &mut BgpkitParser<R>) -> NextBatch<'_>
                     header,
                     entries_bytes,
                     peers,
-                    prefix.prefix,
+                    prefix,
                     entry_count,
                     flags,
                 ));
@@ -367,7 +381,7 @@ pub(crate) fn next_record_elems_impl<R: Read>(
     enum Framed {
         Rib {
             header: CommonHeader,
-            prefix: IpNet,
+            prefix: NetworkPrefix,
             entry_count: u16,
             flags: u8,
             entries_offset: usize,
@@ -422,7 +436,7 @@ pub(crate) fn next_record_elems_impl<R: Read>(
                 }
                 break Framed::Rib {
                     header: common_header,
-                    prefix: prefix.prefix,
+                    prefix,
                     entry_count,
                     flags,
                     entries_offset,
@@ -453,6 +467,11 @@ pub(crate) fn next_record_elems_impl<R: Read>(
                     // Every record this walk serves overwrites the field before it is read, and the
                     // read takes it, so a value cannot describe a later record.
                     filled.map(|filled| {
+                        if filled.classic_announced {
+                            for entry in &mut state.update_entries {
+                                entry.flags |= FLAG_CLASSIC_ANNOUNCED;
+                            }
+                        }
                         let offset =
                             filled.attrs.as_ptr() as usize - state.body_buf.as_ptr() as usize;
                         state.update_attrs = (offset, filled.attrs.len());
@@ -587,11 +606,12 @@ pub struct RecordElems<'a> {
 
 /// Where a [`RecordElems`] batch takes its elements from.
 enum RecordSource<'a> {
-    /// `TABLE_DUMP_V2` `RIB_AFI`: one prefix, and entries that name a peer and carry attributes.
+    /// `TABLE_DUMP_V2` RIB record (`RIB_AFI` or `RIB_GENERIC`): one prefix, and entries that name
+    /// a peer and carry attributes.
     Rib {
         entries_bytes: &'a [u8],
         peers: &'a [Peer],
-        prefix: IpNet,
+        prefix: NetworkPrefix,
         entry_count: u16,
         flags: u8,
     },
@@ -613,7 +633,7 @@ impl<'a> RecordElems<'a> {
         header: CommonHeader,
         entries_bytes: &'a [u8],
         peers: &'a [Peer],
-        prefix: IpNet,
+        prefix: NetworkPrefix,
         entry_count: u16,
         flags: u8,
     ) -> Self {
@@ -743,7 +763,7 @@ enum IterSource<'a> {
     Rib {
         data: &'a [u8],
         peers: &'a [Peer],
-        prefix: IpNet,
+        prefix: NetworkPrefix,
         remaining: u16,
         flags: u8,
     },
@@ -1194,6 +1214,9 @@ mod wire_parity_tests {
 
     #[test]
     fn empty_as_path_segment() {
+        // RFC 4271 §4.3: the path segment value field contains one or more AS
+        // numbers, so a zero-length segment is malformed and the AS_PATH is
+        // discarded. Both walks must agree on the result.
         let attributes: Vec<u8> = [origin_igp(), as_path_with_empty_segment(), next_hop()].concat();
         let wire = mrt(
             Bgp4MpType::MessageAs4,
@@ -1208,10 +1231,8 @@ mod wire_parity_tests {
         assert_eq!(elems.len(), 1);
         let rendered = elems[0].as_path.as_ref().map(|path| path.to_string());
         assert!(
-            rendered
-                .as_deref()
-                .is_some_and(|path| path.contains(" 3356 174")),
-            "as_path was {rendered:?}"
+            rendered.is_none(),
+            "malformed AS_PATH must be discarded, got {rendered:?}"
         );
     }
 

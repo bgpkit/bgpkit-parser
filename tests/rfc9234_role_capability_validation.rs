@@ -137,7 +137,10 @@ fn duplicate_identical_role_capabilities_across_parameters_warn() {
 
     assert_eq!(
         open.validation_warnings(),
-        vec![BgpValidationWarning::DuplicateRoleCapability { role: 0 }]
+        vec![
+            BgpValidationWarning::DuplicateRoleCapability { role: 0 },
+            BgpValidationWarning::MultipleCapabilitiesParameters { parameter_count: 2 }
+        ]
     );
 }
 
@@ -180,7 +183,10 @@ fn conflicting_role_capabilities_across_parameters_require_session_reset() {
 
     assert_eq!(
         open.validation_warnings(),
-        vec![BgpValidationWarning::ConflictingRoleCapabilities { roles: vec![0, 4] }]
+        vec![
+            BgpValidationWarning::ConflictingRoleCapabilities { roles: vec![0, 4] },
+            BgpValidationWarning::MultipleCapabilitiesParameters { parameter_count: 2 }
+        ]
     );
 }
 

@@ -1572,6 +1572,7 @@ fn encode_link_model(link_descriptors: LinkDescriptor) -> Attribute {
         link_state_nlris: Some(vec![link_nlri_with(link_descriptors)]),
         flowspec_nlris: None,
         evpn_nlris: None,
+        ct_nlris: None,
     }))
 }
 
@@ -1669,6 +1670,7 @@ fn encode_node_model(descriptor: NodeDescriptor) -> Attribute {
         )]),
         flowspec_nlris: None,
         evpn_nlris: None,
+        ct_nlris: None,
     }))
 }
 
@@ -1693,6 +1695,7 @@ fn encode_prefix_model(prefix_descriptors: PrefixDescriptor) -> Attribute {
         )]),
         flowspec_nlris: None,
         evpn_nlris: None,
+        ct_nlris: None,
     }))
 }
 
@@ -1917,6 +1920,7 @@ fn encode_node_with(protocol_id: ProtocolId, router_id: Option<Vec<u8>>) -> Attr
         link_state_nlris: Some(vec![node_nlri_with(protocol_id, router_id)]),
         flowspec_nlris: None,
         evpn_nlris: None,
+        ct_nlris: None,
     }))
 }
 

@@ -66,12 +66,26 @@ pub fn parse_mp_next_hop(mut input: Bytes) -> Result<Option<NextHopAddress>, Par
     Ok(output)
 }
 
+/// Decode a 12-octet VPN-IPv4 next hop (8-octet RD + 4-octet IPv4 address).
+///
+/// RFC 9832 §6.2 defines this encoding for the Classful Transport family
+/// (AFI 1/2 SAFI 76); the 4-octet AS and IPv4-address-specific extended
+/// community families use the same next-hop layout.
+pub(crate) fn parse_vpn_ipv4_next_hop(mut input: Bytes) -> Result<NextHopAddress, ParserError> {
+    let rd_bytes = input.read_n_bytes(8)?;
+    let mut rd_array = [0u8; 8];
+    rd_array.copy_from_slice(&rd_bytes);
+    let ipv4 = input.read_ipv4_address()?;
+    Ok(NextHopAddress::VpnIpv4(RouteDistinguisher(rd_array), ipv4))
+}
+
 /// Wire length of a decoded MP next-hop address, determined by the
 /// Length of Next Hop Address field that produced it.
 fn mp_next_hop_length(next_hop: &NextHopAddress) -> usize {
     match next_hop {
         NextHopAddress::Ipv4(_) => 4,
         NextHopAddress::Ipv6(_) => 16,
+        NextHopAddress::VpnIpv4(_, _) => 12,
         NextHopAddress::VpnIpv6(_, _) => 24,
         NextHopAddress::Ipv6LinkLocal(_, _) => 32,
         NextHopAddress::VpnIpv6LinkLocal(_, _, _, _) => 48,
@@ -94,6 +108,67 @@ pub(crate) fn validate_mp_next_hop(
     safi: Safi,
     next_hop: NextHopAddress,
 ) -> Vec<BgpValidationWarning> {
+    if safi == Safi::ClassfulTransport {
+        // RFC 9832 §6.2: the next hop is 4, 12, 16, 24, 32 or 48 octets; the
+        // 12/24/48-octet forms carry 8-octet RDs, which must be zero.
+        let mut warnings = Vec::new();
+        match next_hop {
+            NextHopAddress::VpnIpv4(rd, _) if rd.0 != [0u8; 8] => {
+                warnings.push(BgpValidationWarning::VpnNextHopNonZeroRd {
+                    afi,
+                    safi,
+                    link_local: false,
+                });
+            }
+            NextHopAddress::VpnIpv6(rd, _) if rd.0 != [0u8; 8] => {
+                warnings.push(BgpValidationWarning::VpnNextHopNonZeroRd {
+                    afi,
+                    safi,
+                    link_local: false,
+                });
+            }
+            NextHopAddress::VpnIpv6LinkLocal(rd1, _, rd2, _) => {
+                if rd1.0 != [0u8; 8] {
+                    warnings.push(BgpValidationWarning::VpnNextHopNonZeroRd {
+                        afi,
+                        safi,
+                        link_local: false,
+                    });
+                }
+                if rd2.0 != [0u8; 8] {
+                    warnings.push(BgpValidationWarning::VpnNextHopNonZeroRd {
+                        afi,
+                        safi,
+                        link_local: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+        return warnings;
+    }
+    if afi == Afi::Ipv6 {
+        // RFC 2545 §3: for IPv6 NLRI the Length of Next Hop Network Address
+        // field is 16 (global address only) or 32 (global plus link-local).
+        // The AFI 1 RFC 8950 encodings (4-octet IPv4, 24/48-octet VPN-IPv6)
+        // are not valid next hops for <2/1>, <2/2> and <2/4>.
+        let mut warnings = Vec::new();
+        if matches!(safi, Safi::Unicast | Safi::Multicast | Safi::MplsLabel)
+            && matches!(
+                next_hop,
+                NextHopAddress::Ipv4(_)
+                    | NextHopAddress::VpnIpv6(_, _)
+                    | NextHopAddress::VpnIpv6LinkLocal(_, _, _, _)
+            )
+        {
+            warnings.push(BgpValidationWarning::InvalidMpReachNextHop {
+                afi,
+                safi,
+                next_hop_length: mp_next_hop_length(&next_hop),
+            });
+        }
+        return warnings;
+    }
     if afi != Afi::Ipv4 {
         return Vec::new();
     }
@@ -150,9 +225,10 @@ pub(crate) fn validate_mp_next_hop(
                 }
             }
             // A 4-octet IPv4 next hop is the pre-existing <1/128>/<1/129>
-            // mode the parser decodes as IPv4. VPN-IPv4 next hops (12 octets)
-            // do not decode and surface as attribute parse errors.
-            NextHopAddress::Ipv4(_) => {}
+            // mode the parser decodes as IPv4. 12-octet VPN-IPv4 next hops
+            // decode only for Classful Transport (SAFI 76); for SAFI 128/129
+            // they do not decode and surface as attribute parse errors.
+            NextHopAddress::Ipv4(_) | NextHopAddress::VpnIpv4(_, _) => {}
         },
         _ => {}
     }
@@ -174,6 +250,13 @@ pub fn encode_mp_next_hop(n: &NextHopAddress) -> Bytes {
             let mut output = BytesMut::with_capacity(32);
             output.extend(n1.octets().to_vec());
             output.extend(n2.octets().to_vec());
+            output.freeze()
+        }
+        // VPN-IPv4 next hop (8-byte RD + 4-byte IPv4, 12 bytes)
+        NextHopAddress::VpnIpv4(rd, ipv4) => {
+            let mut output = BytesMut::with_capacity(12);
+            output.extend(rd.0.to_vec()); // 8 bytes RD
+            output.extend(ipv4.octets().to_vec()); // 4 bytes IPv4
             output.freeze()
         }
         // RFC 8950: VPN-IPv6 next hop (24 bytes)

@@ -177,7 +177,7 @@ impl MrtRibEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Asn;
+    use crate::models::{Afi, Asn, AttrType, AttributeValue, NetworkPrefix, NextHopAddress, Safi};
     use crate::parse_mrt_record;
     use bytes::Buf;
     use std::io::Cursor;
@@ -262,6 +262,110 @@ mod tests {
             }
             other => panic!("unexpected MRT message: {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_rib_encoder_abbreviates_ipv6_add_path_mp_reach() {
+        let mut encoder = MrtRibEncoder::new();
+        let mut elem = BgpElem {
+            peer_ip: IpAddr::V6("2001:db8:ffff::1".parse().unwrap()),
+            peer_asn: Asn::from(65000),
+            next_hop: Some(IpAddr::V6("2001:db8::1".parse().unwrap())),
+            ..Default::default()
+        };
+        elem.prefix = NetworkPrefix::new("2001:db8:1::/48".parse().unwrap(), Some(7));
+        encoder.process_elem(&elem).unwrap();
+        let bytes = encoder.export_bytes().unwrap();
+        let nh: [u8; 16] = "2001:db8::1"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets();
+        let mut expected = vec![0x80, 0x0e, 0x11, 0x10];
+        expected.extend_from_slice(&nh);
+        assert!(
+            bytes.windows(expected.len()).any(|w| w == expected),
+            "exported RIB entry must carry abbreviated MP_REACH (next-hop length + next hop only)"
+        );
+
+        // Decode -> encode -> decode must keep the typed MP_REACH value and
+        // its next hop for RIB_IPV6_UNICAST_ADDPATH.
+        let mut cursor = Cursor::new(bytes);
+        let _peer_table = parse_mrt_record(&mut cursor).unwrap();
+        let MrtMessage::TableDumpV2Message(TableDumpV2Message::RibAfi(rib)) =
+            parse_mrt_record(&mut cursor).unwrap().message
+        else {
+            panic!("expected RibAfi");
+        };
+        assert!(!rib.rib_entries[0].attributes.validation_warnings().iter().any(|w| {
+            matches!(w, crate::error::BgpValidationWarning::OptionalAttributeError { attr_type, .. } if *attr_type == AttrType::MP_REACHABLE_NLRI)
+        }));
+        let reparsed = match crate::parser::mrt::parse_table_dump_v2_message(
+            rib.rib_type as u16,
+            rib.encode().unwrap(),
+        )
+        .unwrap()
+        {
+            TableDumpV2Message::RibAfi(rib) => rib,
+            other => panic!("expected RibAfi, got {other:?}"),
+        };
+        assert!(!reparsed.rib_entries[0].attributes.validation_warnings().iter().any(|w| {
+            matches!(w, crate::error::BgpValidationWarning::OptionalAttributeError { attr_type, .. } if *attr_type == AttrType::MP_REACHABLE_NLRI)
+        }));
+        assert!(matches!(
+            reparsed.rib_entries[0]
+                .attributes
+                .get_attr(AttrType::MP_REACHABLE_NLRI)
+                .map(|a| a.value),
+            Some(AttributeValue::MpReachNlri(nlri))
+                if nlri.next_hop == Some(NextHopAddress::Ipv6("2001:db8::1".parse().unwrap()))
+        ));
+
+        // Standalone encoding rejects context-dependent MP_REACH; the explicit
+        // context API emits the abbreviated RIB form for the same entry.
+        assert!(reparsed.rib_entries[0].encode().is_err());
+        let entry_bytes = reparsed.rib_entries[0]
+            .encode_with_context(
+                Afi::Ipv6,
+                Safi::Unicast,
+                &NetworkPrefix::new("2001:db8:1::/48".parse().unwrap(), None),
+            )
+            .unwrap();
+        assert!(entry_bytes.windows(expected.len()).any(|w| w == expected));
+    }
+
+    #[test]
+    fn test_rib_encoder_roundtrips_ipv6_add_path_without_next_hop() {
+        let mut encoder = MrtRibEncoder::new();
+        let mut elem = BgpElem {
+            peer_ip: IpAddr::V6("2001:db8:ffff::1".parse().unwrap()),
+            peer_asn: Asn::from(65000),
+            next_hop: None,
+            ..Default::default()
+        };
+        elem.prefix = NetworkPrefix::new("2001:db8:1::/48".parse().unwrap(), Some(7));
+        encoder.process_elem(&elem).unwrap();
+        let bytes = encoder.export_bytes().unwrap();
+        let mut cursor = Cursor::new(bytes);
+        let _peer_table = parse_mrt_record(&mut cursor).unwrap();
+        let MrtMessage::TableDumpV2Message(TableDumpV2Message::RibAfi(rib)) =
+            parse_mrt_record(&mut cursor).unwrap().message
+        else {
+            panic!("expected RibAfi");
+        };
+        assert!(
+            !rib.rib_entries[0].attributes.validation_warnings().iter().any(|w| {
+                matches!(w, crate::error::BgpValidationWarning::OptionalAttributeError { attr_type, .. } if *attr_type == AttrType::MP_REACHABLE_NLRI)
+            }),
+            "empty next-hop abbreviated MP_REACH must stay typed: {:?}",
+            rib.rib_entries[0].attributes.validation_warnings()
+        );
+        assert!(matches!(
+            &rib.rib_entries[0]
+                .attributes
+                .get_attr(AttrType::MP_REACHABLE_NLRI)
+                .map(|a| a.value),
+            Some(AttributeValue::MpReachNlri(nlri)) if nlri.next_hop.is_none()
+        ));
     }
 
     #[test]

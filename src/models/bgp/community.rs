@@ -56,6 +56,8 @@ pub enum ExtendedCommunityType {
     TransitiveIpv4Addr = 0x01,
     TransitiveFourOctetAs = 0x02,
     TransitiveOpaque = 0x03,
+    /// Transport Class extended community type - RFC 9832 §13.2
+    TransportClass = 0x0a,
     /// EVPN extended community - RFC 7432 §7
     Evpn = 0x06,
 
@@ -64,6 +66,8 @@ pub enum ExtendedCommunityType {
     NonTransitiveIpv4Addr = 0x41,
     NonTransitiveFourOctetAs = 0x42,
     NonTransitiveOpaque = 0x43,
+    /// Non-Transitive Transport Class extended community type - RFC 9832 §13.2
+    NonTransitiveTransportClass = 0x4a,
     // the rest are either draft or experimental
     #[num_enum(catch_all)]
     Unknown(u8),
@@ -82,11 +86,13 @@ impl ExtendedCommunityType {
             0x01 => TransitiveIpv4Addr,
             0x02 => TransitiveFourOctetAs,
             0x03 => TransitiveOpaque,
+            0x0a => TransportClass,
             0x06 => Evpn,
             0x40 => NonTransitiveTwoOctetAs,
             0x41 => NonTransitiveIpv4Addr,
             0x42 => NonTransitiveFourOctetAs,
             0x43 => NonTransitiveOpaque,
+            0x4a => NonTransitiveTransportClass,
             other => Unknown(other),
         }
     }
@@ -151,6 +157,10 @@ pub enum ExtendedCommunity {
     LinkBandwidth(LinkBandwidth),
     /// MAC Mobility - RFC 7432 §7.7
     MacMobility(MacMobility),
+    /// Transport Class Route Target - RFC 9832 §4.3
+    TransportClassRouteTarget(TransportClassRouteTarget),
+    /// Color extended community - RFC 9012 §4.5
+    Color(ColorExtCommunity),
     Raw([u8; 8]),
 }
 
@@ -182,7 +192,48 @@ impl ExtendedCommunity {
                 }
             }
             ExtendedCommunity::MacMobility(_) => Evpn,
+            ExtendedCommunity::TransportClassRouteTarget(tc) => {
+                if tc.transitive {
+                    TransportClass
+                } else {
+                    NonTransitiveTransportClass
+                }
+            }
+            ExtendedCommunity::Color(_) => TransitiveOpaque,
             ExtendedCommunity::Raw(buffer) => ExtendedCommunityType::from_byte(buffer[0]),
+        }
+    }
+
+    /// The MAC address carried by an EVPN Router's MAC Extended Community
+    /// (type 0x06, subtype 0x03; RFC 9135 §8.1).
+    ///
+    /// The EVPN sub-types other than MAC Mobility are kept in the
+    /// wire-preserving [`ExtendedCommunity::Raw`] form; this accessor decodes
+    /// the Router's MAC from that form. RFC 9012 §4.2 requires this MAC to
+    /// take precedence over the MAC carried in a VXLAN or NVGRE Encapsulation
+    /// sub-TLV when both are present.
+    pub fn router_mac(&self) -> Option<[u8; 6]> {
+        match self {
+            ExtendedCommunity::Raw(bytes) if bytes[0] == 0x06 && bytes[1] == 0x03 => {
+                Some([bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
+            }
+            _ => None,
+        }
+    }
+
+    /// The 24-bit ESI Label carried by an EVPN ESI Label Extended Community
+    /// (type 0x06, subtype 0x01; RFC 7432 §7.5).
+    ///
+    /// RFC 9252 §4 and §6.1.1 allow this field to carry a transposed part of
+    /// an SRv6 Service SID Argument. The EVPN sub-types other than MAC Mobility
+    /// are kept in the wire-preserving [`ExtendedCommunity::Raw`] form; this
+    /// accessor decodes the label from that form.
+    pub fn evpn_esi_label(&self) -> Option<u32> {
+        match self {
+            ExtendedCommunity::Raw(bytes) if bytes[0] == 0x06 && bytes[1] == 0x01 => {
+                Some(u32::from_be_bytes([0, bytes[5], bytes[6], bytes[7]]))
+            }
+            _ => None,
         }
     }
 }
@@ -383,6 +434,66 @@ pub struct FlowSpecTrafficMarking {
     pub as_number: u16,
     /// DSCP value (6 bits)
     pub dscp: u8,
+}
+
+/// Transport Class Route Target Extended Community - RFC 9832 §4.3
+///
+/// Type 0x0a (transitive) or 0x4a (non-transitive, reserved for future use),
+/// subtype 0x02, followed by a 2-octet Reserved field and a 4-octet unsigned
+/// Transport Class ID. The Reserved field is ignored on receipt and preserved
+/// unaltered (RFC 9832 §4.3); [`TransportClassRouteTarget::new`] sets it to zero
+/// for transmission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS), ts(export))]
+pub struct TransportClassRouteTarget {
+    /// Reserved field (2 octets); zero on transmission, preserved on receipt.
+    pub reserved: u16,
+    /// Transport Class ID (unsigned 32-bit integer)
+    pub tc_id: u32,
+    /// True for the transitive type 0x0a, false for the non-transitive type 0x4a
+    pub transitive: bool,
+}
+
+impl TransportClassRouteTarget {
+    /// Create a transitive Transport Class RT with the Reserved field zero.
+    pub const fn new(tc_id: u32) -> Self {
+        Self {
+            reserved: 0,
+            tc_id,
+            transitive: true,
+        }
+    }
+
+    /// Create a non-transitive Transport Class RT with the Reserved field zero.
+    pub const fn new_non_transitive(tc_id: u32) -> Self {
+        Self {
+            reserved: 0,
+            tc_id,
+            transitive: false,
+        }
+    }
+}
+
+/// Color Extended Community - RFC 9012 §4.5
+///
+/// Transitive opaque extended community type 0x03, subtype 0x0b, carrying a
+/// 2-octet Flags field and a 4-octet Color value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS), ts(export))]
+pub struct ColorExtCommunity {
+    /// Flags (2 octets), preserved on receipt
+    pub flags: u16,
+    /// Color value (unsigned 32-bit integer)
+    pub color: u32,
+}
+
+impl ColorExtCommunity {
+    /// Create a Color extended community with zero Flags.
+    pub const fn new(color: u32) -> Self {
+        Self { flags: 0, color }
+    }
 }
 
 /// Flow-Spec Redirect-to-IPv4 Extended Community - RFC 10085
@@ -628,6 +739,17 @@ impl Display for ExtendedCommunity {
                     u8::from(mobility.sticky),
                     mobility.sequence
                 )
+            }
+            ExtendedCommunity::TransportClassRouteTarget(tc) => {
+                let kind = if tc.transitive {
+                    "transport-target"
+                } else {
+                    "non-transitive-transport-target"
+                };
+                write!(f, "{kind}:{}:{}", tc.reserved, tc.tc_id)
+            }
+            ExtendedCommunity::Color(color) => {
+                write!(f, "color:{}:{}", color.flags, color.color)
             }
             ExtendedCommunity::Raw(ec) => {
                 write!(f, "{}", ToHexString(ec))

@@ -99,6 +99,14 @@ pub struct TableDumpV2Entry {
     pub rib_type: TableDumpV2Type,
     /// The sequence number of this RIB entry.
     pub sequence_number: u32,
+    /// Address family carried by the record when the subtype does not name it
+    /// (RIB_GENERIC and RIB_GENERIC_ADDPATH). None means unknown.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub afi: Option<Afi>,
+    /// Subsequent address family carried by the record when the subtype does
+    /// not name it (RIB_GENERIC and RIB_GENERIC_ADDPATH). None means unknown.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub safi: Option<Safi>,
     /// The network prefix for this RIB entry.
     pub prefix: NetworkPrefix,
     /// The RIB entries for this prefix, one per peer.
@@ -231,14 +239,29 @@ impl<R: Read> Iterator for UpdateIterator<R> {
                             return Some(MrtUpdate::TableDumpV2Entry(TableDumpV2Entry {
                                 timestamp,
                                 rib_type: entries.rib_type,
+                                afi: crate::parser::mrt::frame::rib_afi_safi(entries.rib_type)
+                                    .map(|(a, _, _)| a),
+                                safi: crate::parser::mrt::frame::rib_afi_safi(entries.rib_type)
+                                    .map(|(_, s, _)| s),
                                 sequence_number: entries.sequence_number,
                                 prefix: entries.prefix,
                                 rib_entries: entries.rib_entries,
                             }));
                         }
-                        TableDumpV2Message::RibGeneric(_) => {
-                            // RibGeneric is not commonly used, skip for now
-                            continue;
+                        TableDumpV2Message::RibGeneric(entries) => {
+                            return Some(MrtUpdate::TableDumpV2Entry(TableDumpV2Entry {
+                                timestamp,
+                                rib_type: entries
+                                    .path_id
+                                    .map_or(TableDumpV2Type::RibGeneric, |_| {
+                                        TableDumpV2Type::RibGenericAddPath
+                                    }),
+                                afi: Some(entries.afi),
+                                safi: Some(entries.safi),
+                                sequence_number: entries.sequence_number,
+                                prefix: entries.nlri,
+                                rib_entries: entries.rib_entries,
+                            }));
                         }
                         TableDumpV2Message::GeoPeerTable(_) => {
                             // GeoPeerTable doesn't contain route data
@@ -339,13 +362,29 @@ impl<R: Read> Iterator for FallibleUpdateIterator<R> {
                                 return Some(Ok(MrtUpdate::TableDumpV2Entry(TableDumpV2Entry {
                                     timestamp,
                                     rib_type: entries.rib_type,
+                                    afi: crate::parser::mrt::frame::rib_afi_safi(entries.rib_type)
+                                        .map(|(a, _, _)| a),
+                                    safi: crate::parser::mrt::frame::rib_afi_safi(entries.rib_type)
+                                        .map(|(_, s, _)| s),
                                     sequence_number: entries.sequence_number,
                                     prefix: entries.prefix,
                                     rib_entries: entries.rib_entries,
                                 })));
                             }
-                            TableDumpV2Message::RibGeneric(_) => {
-                                continue;
+                            TableDumpV2Message::RibGeneric(entries) => {
+                                return Some(Ok(MrtUpdate::TableDumpV2Entry(TableDumpV2Entry {
+                                    timestamp,
+                                    rib_type: entries
+                                        .path_id
+                                        .map_or(TableDumpV2Type::RibGeneric, |_| {
+                                            TableDumpV2Type::RibGenericAddPath
+                                        }),
+                                    afi: Some(entries.afi),
+                                    safi: Some(entries.safi),
+                                    sequence_number: entries.sequence_number,
+                                    prefix: entries.nlri,
+                                    rib_entries: entries.rib_entries,
+                                })));
                             }
                             TableDumpV2Message::GeoPeerTable(_) => {
                                 continue;
@@ -394,6 +433,8 @@ mod tests {
         let entry = TableDumpV2Entry {
             timestamp: 1234567890.0,
             rib_type: TableDumpV2Type::RibIpv4Unicast,
+            afi: None,
+            safi: None,
             sequence_number: 42,
             prefix: "10.0.0.0/8".parse().unwrap(),
             rib_entries: vec![],
@@ -421,6 +462,8 @@ mod tests {
         let table_dump_v2 = MrtUpdate::TableDumpV2Entry(TableDumpV2Entry {
             timestamp: 1234567891.5,
             rib_type: TableDumpV2Type::RibIpv4Unicast,
+            afi: None,
+            safi: None,
             sequence_number: 1,
             prefix: "10.0.0.0/8".parse().unwrap(),
             rib_entries: vec![],
@@ -483,6 +526,8 @@ mod tests {
         let entry = TableDumpV2Entry {
             timestamp: 1234567890.0,
             rib_type: TableDumpV2Type::RibIpv4Unicast,
+            afi: None,
+            safi: None,
             sequence_number: 42,
             prefix: "10.0.0.0/8".parse().unwrap(),
             rib_entries: vec![],
@@ -550,6 +595,8 @@ mod tests {
             MrtUpdate::TableDumpV2Entry(TableDumpV2Entry {
                 timestamp: 2.0,
                 rib_type: TableDumpV2Type::RibIpv6Unicast,
+                afi: None,
+                safi: None,
                 sequence_number: 1,
                 prefix: "2001:db8::/32".parse().unwrap(),
                 rib_entries: vec![],
@@ -597,6 +644,8 @@ mod tests {
         let entry = TableDumpV2Entry {
             timestamp: 1234567890.0,
             rib_type: TableDumpV2Type::RibIpv4Unicast,
+            afi: None,
+            safi: None,
             sequence_number: 42,
             prefix: "10.0.0.0/8".parse().unwrap(),
             rib_entries: vec![],

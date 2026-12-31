@@ -7,4 +7,4 @@ import type { RouteDistinguisher } from "./RouteDistinguisher";
  * [NextHopAddress] is used when parsing for next hops in [Nlri](crate::models::Nlri).
  * RFC 8950 extends this to support VPN next-hops with Route Distinguishers.
  */
-export type NextHopAddress = { "Ipv4": string } | { "Ipv6": string } | { "Ipv6LinkLocal": [string, string] } | { "VpnIpv6": [RouteDistinguisher, string] } | { "VpnIpv6LinkLocal": [RouteDistinguisher, string, RouteDistinguisher, string] };
+export type NextHopAddress = { "Ipv4": string } | { "Ipv6": string } | { "Ipv6LinkLocal": [string, string] } | { "VpnIpv4": [RouteDistinguisher, string] } | { "VpnIpv6": [RouteDistinguisher, string] } | { "VpnIpv6LinkLocal": [RouteDistinguisher, string, RouteDistinguisher, string] };

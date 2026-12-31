@@ -14,6 +14,7 @@ mod attr_24_traffic_engineering;
 mod attr_26_aigp;
 mod attr_29_linkstate;
 mod attr_32_large_communities;
+mod attr_33_bgpsec_path;
 mod attr_35_otc;
 mod attr_36_domain_path;
 mod attr_37_sfp;
@@ -53,8 +54,10 @@ use crate::parser::bgp::attributes::attr_09_originator::{
     encode_originator_id, parse_originator_id,
 };
 use crate::parser::bgp::attributes::attr_10_13_cluster::{encode_clusters, parse_clusters};
-use crate::parser::bgp::attributes::attr_14_15_nlri::encode_nlri;
 pub(crate) use crate::parser::bgp::attributes::attr_14_15_nlri::parse_nlri;
+use crate::parser::bgp::attributes::attr_14_15_nlri::{
+    encode_nlri, encode_rib_mp_reach, parse_nlri_with_warnings,
+};
 use crate::parser::bgp::attributes::attr_16_25_extended_communities::{
     encode_extended_communities, encode_ipv6_extended_communities, parse_extended_community,
     parse_ipv6_extended_community,
@@ -65,7 +68,7 @@ pub(crate) use crate::parser::bgp::attributes::attr_16_25_extended_communities::
     parse_ipv6_extended_community_one,
 };
 use crate::parser::bgp::attributes::attr_23_tunnel_encap::{
-    encode_tunnel_encapsulation_attribute, parse_tunnel_encapsulation_attribute,
+    encode_tunnel_encapsulation_attribute, parse_tunnel_encapsulation_attribute_with_context,
 };
 use crate::parser::bgp::attributes::attr_24_traffic_engineering::encode_traffic_engineering;
 pub(crate) use crate::parser::bgp::attributes::attr_24_traffic_engineering::parse_traffic_engineering;
@@ -77,6 +80,7 @@ pub(crate) use crate::parser::bgp::attributes::attr_32_large_communities::parse_
 use crate::parser::bgp::attributes::attr_32_large_communities::{
     encode_large_communities, parse_large_communities,
 };
+use crate::parser::bgp::attributes::attr_33_bgpsec_path::{encode_bgpsec_path, parse_bgpsec_path};
 use crate::parser::bgp::attributes::attr_35_otc::{
     encode_only_to_customer, parse_only_to_customer,
 };
@@ -85,9 +89,10 @@ use crate::parser::bgp::attributes::attr_37_sfp::{encode_sfp, parse_sfp};
 use crate::parser::bgp::attributes::attr_38_bfd_discriminator::{
     encode_bfd_discriminator, parse_bfd_discriminator,
 };
-use crate::parser::bgp::attributes::attr_39_nhc::{encode_nhc, parse_nhc};
+use crate::parser::bgp::attributes::attr_39_nhc::{encode_nhc, has_no_global_ipv6, parse_nhc};
 use crate::parser::bgp::attributes::attr_40_bgp_prefix_sid::{
-    encode_bgp_prefix_sid, parse_bgp_prefix_sid,
+    encode_bgp_prefix_sid, parse_bgp_prefix_sid_with_warnings, validate_bgp_prefix_sid_route,
+    PrefixSidRouteContext,
 };
 use crate::parser::bgp::attributes::attr_41_bier::{encode_bier, parse_bier};
 use crate::parser::ReadUtils;
@@ -160,7 +165,8 @@ fn validate_attribute_flags(
 
     // Check if flags match expected (ignoring EXTENDED and PARTIAL flags for this check)
     let relevant_flags = flags & (AttrFlags::OPTIONAL | AttrFlags::TRANSITIVE);
-    if relevant_flags != expected_flags {
+    let flags_mismatch = relevant_flags != expected_flags;
+    if flags_mismatch {
         warnings.push(BgpValidationWarning::AttributeFlagsError {
             attr_type,
             expected_flags: expected_flags.bits(),
@@ -168,8 +174,9 @@ fn validate_attribute_flags(
         });
     }
 
-    // Check partial flag constraint
-    if flags.contains(AttrFlags::PARTIAL) {
+    // Check partial flag constraint (skip when the Optional/Transitive check
+    // already reported this attribute: one finding per flag problem).
+    if flags.contains(AttrFlags::PARTIAL) && !flags_mismatch {
         match attr_type {
             // Partial bit MUST be 0 for well-known attributes and optional non-transitive
             AttrType::ORIGIN
@@ -197,13 +204,31 @@ fn validate_attribute_flags(
     }
 }
 
+/// Decoder findings that already stand for the structural failure that made the
+/// decoder return `Err`: the generic attribute error must not be added on top.
+fn decode_error_warning_reported(warning: &BgpValidationWarning, error: &ParserError) -> bool {
+    match warning {
+        BgpValidationWarning::TunnelEncapMalformedAttribute { .. }
+        | BgpValidationWarning::TunnelEncapMalformedTlv { .. }
+        | BgpValidationWarning::TunnelEncapNoValidTlvs { .. }
+        | BgpValidationWarning::PrefixSidMalformedTlv { .. }
+        | BgpValidationWarning::PrefixSidMalformedSrv6ServiceTlv { .. } => true,
+        // The non-zero next-hop warning accompanies an unsupported Flow-Spec
+        // next-hop width (raw fallback); a later MalformedFlowSpecNlri error is
+        // an independent finding and must still be reported.
+        BgpValidationWarning::FlowSpecNextHopLengthNonZero { .. } => {
+            matches!(error, ParserError::ParseError(_))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn is_raw_retained_attr(attr_type: AttrType) -> bool {
     matches!(
         attr_type,
         AttrType::RESERVED
             | AttrType::PMSI_TUNNEL
             | AttrType::PE_DISTINGUISHER_LABELS
-            | AttrType::BGPSEC_PATH
             | AttrType::ATTR_SET
     )
 }
@@ -308,7 +333,16 @@ impl AttributeValidationState {
                 }
                 AsPathSegment::AsSequence(asns) | AsPathSegment::ConfedSequence(asns) => asns,
             };
-            if !has_as0 && asns.contains(&Asn::RESERVED) {
+            // RFC 6793 §6: confederation segments in AS4_PATH are discarded
+            // before the merge, so their contents are not AS4_PATH findings.
+            let confed = matches!(
+                segment,
+                AsPathSegment::ConfedSet(_) | AsPathSegment::ConfedSequence(_)
+            );
+            if !has_as0
+                && !(confed && attr_type == AttrType::AS4_PATH)
+                && asns.contains(&Asn::RESERVED)
+            {
                 has_as0 = true;
             }
         }
@@ -324,28 +358,44 @@ impl AttributeValidationState {
             self.warnings
                 .push(BgpValidationWarning::AsPathContainsAsSet { attr_type });
         }
-        if has_confed_set {
+        // RFC 6793 §6: confederation segments in AS4_PATH are removed before the
+        // merge, not treated as a malformed AS_PATH.
+        if has_confed_set && attr_type != AttrType::AS4_PATH {
             self.warnings
                 .push(BgpValidationWarning::AsPathContainsConfedSet { attr_type });
         }
     }
 
-    pub(crate) fn observe_mp_reach_next_hop(&mut self, nlri: &Nlri) {
+    /// Record validation findings produced while decoding an MP NLRI value.
+    pub(crate) fn observe_nlri_warnings(&mut self, warnings: Vec<BgpValidationWarning>) {
+        self.warnings.extend(warnings);
+    }
+
+    pub(crate) fn observe_mp_reach_next_hop(&mut self, nlri: &Nlri, rib_entry: bool) {
+        // RFC 8955 §4: Flow-Spec next-hop bytes are ignored (the length MUST be
+        // 0; a non-zero length is reported during decoding), so no next-hop
+        // syntax finding is emitted for them.
+        if matches!(nlri.safi, Safi::FlowSpec | Safi::FlowSpecL3Vpn) {
+            return;
+        }
         if let Some(next_hop) = nlri.next_hop {
             self.warnings
                 .extend(validate_mp_next_hop(nlri.afi, nlri.safi, next_hop));
-        } else if nlri.afi == Afi::Ipv4
-            && matches!(
-                nlri.safi,
-                Safi::Unicast
-                    | Safi::Multicast
-                    | Safi::MplsLabel
-                    | Safi::MplsVpn
-                    | Safi::MulticastVpn
-            )
+        } else if !rib_entry
+            && ((nlri.afi == Afi::Ipv4
+                && matches!(
+                    nlri.safi,
+                    Safi::Unicast
+                        | Safi::Multicast
+                        | Safi::MplsLabel
+                        | Safi::MplsVpn
+                        | Safi::MulticastVpn
+                ))
+                || (nlri.afi == Afi::Ipv6
+                    && matches!(nlri.safi, Safi::Unicast | Safi::Multicast | Safi::MplsLabel)))
         {
             // A zero-length next hop is not a valid encoding for the RFC 8950
-            // families (RFC 8950 §3, RFC 7606 §7.11).
+            // families or for IPv6 NLRI (RFC 2545 §3, RFC 7606 §7.11).
             self.warnings
                 .push(BgpValidationWarning::InvalidMpReachNextHop {
                     afi: nlri.afi,
@@ -362,6 +412,19 @@ impl AttributeValidationState {
         }
     }
 
+    /// RFC 4271 §6.3 / RFC 4271bis §13.3.3.1: NEXT_HOP must represent a valid
+    /// IPv4 host address. Unspecified, loopback, multicast and reserved
+    /// addresses are syntactically invalid.
+    pub(crate) fn observe_next_hop(&mut self, next_hop: IpAddr) {
+        let IpAddr::V4(ip) = next_hop else {
+            return;
+        };
+        if let Some(reason) = invalid_ipv4_next_hop_reason(ip) {
+            self.warnings
+                .push(BgpValidationWarning::InvalidNextHopAttribute { reason });
+        }
+    }
+
     /// Record that the attribute's value is present in the section.
     ///
     /// Called only after the length check, so a header whose declared length runs past the end
@@ -370,13 +433,41 @@ impl AttributeValidationState {
         self.set_attr(raw_attr_type);
     }
 
+    /// Record a finding produced by an attribute decoder.
+    pub(crate) fn add_warning(&mut self, warning: BgpValidationWarning) {
+        self.warnings.push(warning);
+    }
+
+    /// Number of validation findings recorded so far.
+    pub(crate) fn warning_count(&self) -> usize {
+        self.warnings.len()
+    }
+
+    /// Findings recorded since `start` (used to decide whether a decoder
+    /// already reported the failure that made it return `Err`).
+    pub(crate) fn warnings_since(&self, start: usize) -> &[BgpValidationWarning] {
+        &self.warnings[start..]
+    }
+
     pub(crate) fn observe_parse_error(
         &mut self,
         attr_type: AttrType,
         partial: bool,
         error: &ParserError,
     ) {
-        if let ParserError::MpReachNextHopLengthMismatch {
+        if let ParserError::MalformedFlowSpecNlri { afi, safi, reason } = error {
+            self.warnings
+                .push(BgpValidationWarning::MalformedFlowSpecNlri {
+                    afi: *afi,
+                    safi: *safi,
+                    nlri_type: match attr_type {
+                        AttrType::MP_REACHABLE_NLRI => "mp_reach",
+                        _ => "mp_unreach",
+                    },
+                    reason: reason.clone(),
+                });
+            debug!("malformed Flow-Spec NLRI: {}", error);
+        } else if let ParserError::MpReachNextHopLengthMismatch {
             afi,
             safi,
             next_hop_length,
@@ -392,6 +483,25 @@ impl AttributeValidationState {
                     next_hop_length: *next_hop_length,
                 });
             debug!("MP_REACH_NLRI next hop length mismatch: {}", error);
+        } else if let ParserError::MalformedBgpsecPath { reason } = error {
+            self.warnings
+                .push(BgpValidationWarning::BgpsecPathMalformed {
+                    reason: reason.clone(),
+                });
+            debug!("malformed BGPsec_PATH attribute: {}", error);
+        } else if attr_type == AttrType::AS_PATH {
+            // RFC 4271 §6.3: Malformed AS_PATH (code 3, subcode 11).
+            self.warnings.push(BgpValidationWarning::MalformedAsPath {
+                reason: error.to_string(),
+            });
+            debug!("Malformed AS_PATH attribute: {}", error);
+        } else if attr_type == AttrType::NEXT_HOP {
+            // RFC 4271 §6.3: Invalid NEXT_HOP Attribute (code 3, subcode 8).
+            self.warnings
+                .push(BgpValidationWarning::InvalidNextHopAttribute {
+                    reason: error.to_string(),
+                });
+            debug!("Invalid NEXT_HOP attribute: {}", error);
         } else if partial {
             self.warnings
                 .push(BgpValidationWarning::PartialAttributeError {
@@ -457,12 +567,54 @@ impl AttributeValidationState {
     }
 }
 
+/// Whether an IPv4 address is unusable as a NEXT_HOP host address.
+fn invalid_ipv4_next_hop_reason(ip: std::net::Ipv4Addr) -> Option<String> {
+    let first = ip.octets()[0];
+    if ip.is_unspecified() {
+        Some("NEXT_HOP 0.0.0.0 is not a valid IPv4 host address".to_string())
+    } else if ip.is_multicast() {
+        Some(format!(
+            "NEXT_HOP {ip} is a multicast address, not a valid IPv4 host address"
+        ))
+    } else if ip.is_broadcast() {
+        Some(format!(
+            "NEXT_HOP {ip} is the limited broadcast address, not a valid IPv4 host address"
+        ))
+    } else if ip.is_loopback() {
+        Some(format!(
+            "NEXT_HOP {ip} is a loopback address, not a valid IPv4 host address"
+        ))
+    } else if first >= 240 {
+        Some(format!(
+            "NEXT_HOP {ip} is in the reserved 240.0.0.0/4 range, not a valid IPv4 host address"
+        ))
+    } else if first == 0 {
+        Some(format!(
+            "NEXT_HOP {ip} is in the reserved 0.0.0.0/8 range, not a valid IPv4 host address"
+        ))
+    } else {
+        None
+    }
+}
+
 /// Validate attribute length constraints
 fn validate_attribute_length(
     attr_type: AttrType,
     length: usize,
     warnings: &mut Vec<BgpValidationWarning>,
 ) {
+    // RFC 8092 §6: a BGP Large Communities attribute is malformed if its value
+    // length is not a non-zero multiple of 12 octets.
+    if attr_type == AttrType::LARGE_COMMUNITIES {
+        if length == 0 || !length.is_multiple_of(12) {
+            warnings.push(BgpValidationWarning::AttributeLengthError {
+                attr_type,
+                expected_length: None,
+                actual_length: length,
+            });
+        }
+        return;
+    }
     let expected_length = match attr_type {
         AttrType::ORIGIN => Some(1),
         AttrType::NEXT_HOP => Some(4), // IPv4 next hop
@@ -626,13 +778,360 @@ fn domain_path_family_warning(families: DomainPathFamilies) -> Option<BgpValidat
     })
 }
 
+/// The global and link-local parts of a route's next hop, comparable with the
+/// NHC header.
+struct RouteNextHopGlobal {
+    afi: u16,
+    /// Global address bytes; `None` when the route next hop has no global part
+    /// under the same rule as `has_no_global_ipv6`.
+    global: Option<Vec<u8>>,
+    /// Link-local part when the next hop carries one.
+    link_local: Option<Vec<u8>>,
+}
+
+fn v6_plain_parts(address: &std::net::Ipv6Addr) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let bytes = address.octets().to_vec();
+    if attr_39_nhc::is_ipv6_link_local(&bytes) || address.is_unspecified() {
+        let local = attr_39_nhc::is_ipv6_link_local(&bytes).then_some(bytes);
+        (None, local)
+    } else {
+        (Some(bytes), None)
+    }
+}
+
+/// The AFI, global and link-local parts of an MP_REACH_NLRI next hop
+/// (RFC 10093 §2.3 compares against the global part, or the link-local part
+/// when neither side has a global address).
+fn mp_next_hop_global(next_hop: &NextHopAddress) -> RouteNextHopGlobal {
+    let (afi, global, link_local) = match next_hop {
+        NextHopAddress::Ipv4(address) => (1u16, Some(address.octets().to_vec()), None),
+        NextHopAddress::Ipv6(address) => {
+            let (global, local) = v6_plain_parts(address);
+            (2, global, local)
+        }
+        NextHopAddress::Ipv6LinkLocal(_, _) => {
+            // RFC 2545 pairs are resolved by scope, not wire position: a
+            // reversed (link-local, global) pair still has its global address.
+            match next_hop.global_addr() {
+                std::net::IpAddr::V6(addr)
+                    if !addr.is_unicast_link_local() && !addr.is_unspecified() =>
+                {
+                    (
+                        2,
+                        Some(addr.octets().to_vec()),
+                        next_hop.link_local_addr().map(|a| a.octets().to_vec()),
+                    )
+                }
+                _ => (
+                    2,
+                    None,
+                    next_hop.link_local_addr().map(|a| a.octets().to_vec()),
+                ),
+            }
+        }
+        NextHopAddress::VpnIpv4(_, address) => (1, Some(address.octets().to_vec()), None),
+        NextHopAddress::VpnIpv6(_, address) => {
+            let bytes = address.octets().to_vec();
+            if address.is_unicast_link_local() || address.is_unspecified() {
+                let local = address.is_unicast_link_local().then_some(bytes);
+                (2, None, local)
+            } else {
+                (2, Some(bytes), None)
+            }
+        }
+        NextHopAddress::VpnIpv6LinkLocal(_, _, _, _) => {
+            let global = match next_hop.global_addr() {
+                std::net::IpAddr::V6(addr)
+                    if !addr.is_unicast_link_local() && !addr.is_unspecified() =>
+                {
+                    Some(addr.octets().to_vec())
+                }
+                _ => None,
+            };
+            let local = next_hop.link_local_addr().map(|a| a.octets().to_vec());
+            (2, global, local)
+        }
+    };
+    RouteNextHopGlobal {
+        afi,
+        global,
+        link_local,
+    }
+}
+
+/// The link-local address slot of a link-local-only NHC header next hop.
+fn pick_link_local<'a>(first: &'a [u8], second: &'a [u8]) -> Option<&'a [u8]> {
+    if attr_39_nhc::is_ipv6_link_local(second) {
+        Some(second)
+    } else if attr_39_nhc::is_ipv6_link_local(first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+fn nhc_link_local(next_hop: &[u8]) -> Option<&[u8]> {
+    match next_hop.len() {
+        16 => Some(&next_hop[..16]),
+        24 => Some(&next_hop[8..24]),
+        32 => pick_link_local(&next_hop[..16], &next_hop[16..32]),
+        48 => pick_link_local(&next_hop[8..24], &next_hop[32..48]),
+        _ => None,
+    }
+}
+
+fn route_next_hop_bytes(next_hop: &RouteNextHopGlobal) -> Vec<u8> {
+    next_hop
+        .global
+        .clone()
+        .or_else(|| next_hop.link_local.clone())
+        .unwrap_or_default()
+}
+
+/// The AFI and global address bytes of an NHC header next hop, decoded by
+/// length exactly like the MP_REACH_NLRI next hop encoding the header mirrors
+/// (RFC 10093 §2.2): 4 = IPv4; 12 = VPN-IPv4 (8-octet RD + IPv4); 16/32 =
+/// IPv6 (global, optionally plus link-local); 24/48 = VPN-IPv6 (RD + global,
+/// optionally plus RD + link-local).
+fn resolve_nhc_pair<'a>(first: &'a [u8], second: &'a [u8]) -> &'a [u8] {
+    if attr_39_nhc::has_no_global_ipv6(first) && !attr_39_nhc::has_no_global_ipv6(second) {
+        second
+    } else {
+        first
+    }
+}
+
+fn nhc_next_hop_global(nhc: &NhcAttribute) -> Option<(u16, &[u8])> {
+    let bytes = nhc.next_hop.as_slice();
+    match bytes.len() {
+        4 => Some((1, &bytes[..4])),
+        12 => Some((1, &bytes[8..12])),
+        16 => Some((2, &bytes[..16])),
+        24 => Some((2, &bytes[8..24])),
+        32 => Some((2, resolve_nhc_pair(&bytes[..16], &bytes[16..32]))),
+        48 => Some((2, resolve_nhc_pair(&bytes[8..24], &bytes[32..48]))),
+        _ => None,
+    }
+}
+
+/// Attribute-section findings that need the whole EXTENDED_COMMUNITIES list
+/// plus the rest of the attributes: an RFC 9832 Transport Class extended
+/// community with an unknown subtype (§7.14 treat-as-withdraw) and an RFC
+/// 10085 redirect-to-IPv4 community that is invalid and ignored because
+/// AS_PATH carries an AS_SET or AS_CONFED_SET segment (§2.1).
+fn extended_community_attribute_warnings(attributes: &[Attribute]) -> Vec<BgpValidationWarning> {
+    use BgpValidationWarning as W;
+    let mut warnings = Vec::new();
+    let mut redirect_to_ipv4 = false;
+    let mut redirect_to_ipv6 = false;
+    for attribute in attributes {
+        if let AttributeValue::ExtendedCommunities(communities) = &attribute.value {
+            for community in communities {
+                match community {
+                    // Types 0x0a and 0x4a with a subtype other than 0x02 stay
+                    // Raw because only subtype 0x02 is defined.
+                    ExtendedCommunity::Raw(bytes)
+                        if matches!(bytes[0], 0x0a | 0x4a) && bytes[1] != 0x02 =>
+                    {
+                        warnings.push(W::TransportClassInvalidExtendedCommunity {
+                            subtype: bytes[1],
+                            transitive: bytes[0] == 0x0a,
+                        });
+                    }
+                    ExtendedCommunity::FlowSpecRedirectToIpv4(_) => redirect_to_ipv4 = true,
+                    _ => {}
+                }
+            }
+        } else if let AttributeValue::Ipv6AddressSpecificExtendedCommunities(communities) =
+            &attribute.value
+        {
+            if communities
+                .iter()
+                .any(|community| community.flowspec_redirect_to_ipv6().is_some())
+            {
+                redirect_to_ipv6 = true;
+            }
+        }
+    }
+    if redirect_to_ipv4 || redirect_to_ipv6 {
+        let mut as_path = None;
+        let mut as4_path = None;
+        let mut aggregator_asn = None;
+        let mut as4_aggregator_present = false;
+        for attribute in attributes {
+            match &attribute.value {
+                AttributeValue::AsPath(path) => {
+                    as_path.get_or_insert(path);
+                }
+                AttributeValue::As4Path(path) => {
+                    as4_path.get_or_insert(path);
+                }
+                AttributeValue::Aggregator { asn, .. } => {
+                    aggregator_asn.get_or_insert(*asn);
+                }
+                AttributeValue::As4Aggregator { .. } => as4_aggregator_present = true,
+                _ => {}
+            }
+        }
+        let has_as_set = AsPath::resolve_effective_path(
+            as_path,
+            as4_path,
+            aggregator_asn,
+            as4_aggregator_present,
+        )
+        .is_some_and(|path| {
+            path.segments.iter().any(|segment| {
+                matches!(
+                    segment,
+                    AsPathSegment::AsSet(_) | AsPathSegment::ConfedSet(_)
+                )
+            })
+        });
+        if has_as_set {
+            if redirect_to_ipv4 {
+                warnings.push(W::FlowSpecRedirectToIpv4Ignored);
+            }
+            if redirect_to_ipv6 {
+                warnings.push(W::FlowSpecRedirectToIpv6Ignored);
+            }
+        }
+    }
+    warnings
+}
+
+/// RFC 10093 §2.2 and §2.3 findings that need the rest of the attribute section: the carried
+/// NLRI family (a next-hop-less family such as Flow-Spec must not carry an NHC) and the route's
+/// next hop (the NHC header next hop must match it).
+fn nhc_attribute_warnings(
+    attributes: &[Attribute],
+    declared: Option<(u16, u8)>,
+) -> Vec<BgpValidationWarning> {
+    let mut warnings = Vec::new();
+    let mp_reach = attributes
+        .iter()
+        .find_map(|attribute| match &attribute.value {
+            AttributeValue::MpReachNlri(nlri) => Some(nlri),
+            _ => None,
+        });
+    let announced = mp_reach
+        .map(|nlri| (nlri.afi as u16, nlri.safi as u8))
+        .or_else(|| {
+            attributes
+                .iter()
+                .find_map(|attribute| match &attribute.value {
+                    AttributeValue::Raw(raw) | AttributeValue::Unknown(raw)
+                        if raw.code == u8::from(AttrType::MP_REACHABLE_NLRI) =>
+                    {
+                        mp_reach_family(&raw.bytes)
+                    }
+                    _ => None,
+                })
+        });
+    let family = announced.or(declared);
+    let route_next_hop = mp_reach
+        .and_then(|nlri| nlri.next_hop.as_ref().map(mp_next_hop_global))
+        .or_else(|| {
+            attributes
+                .iter()
+                .find_map(|attribute| match &attribute.value {
+                    AttributeValue::NextHop(IpAddr::V4(address)) => Some(RouteNextHopGlobal {
+                        afi: 1,
+                        global: Some(address.octets().to_vec()),
+                        link_local: None,
+                    }),
+                    AttributeValue::NextHop(IpAddr::V6(address)) => {
+                        let (global, link_local) = v6_plain_parts(address);
+                        Some(RouteNextHopGlobal {
+                            afi: 2,
+                            global,
+                            link_local,
+                        })
+                    }
+                    _ => None,
+                })
+        });
+
+    for attribute in attributes {
+        let AttributeValue::Nhc(nhc) = &attribute.value else {
+            continue;
+        };
+        // RFC 10093 §2.2: certain NLRI formats carry no next hop at all, such as
+        // Flow-Spec; the NHC MUST NOT be sent with them.
+        if let Some((afi, safi)) = family {
+            if matches!(safi, 133 | 134) {
+                warnings.push(BgpValidationWarning::NhcNextHopLessNlri { afi, safi });
+            }
+        }
+        let Some(route_next_hop) = &route_next_hop else {
+            continue;
+        };
+        let route_family = mp_reach
+            .map(|nlri| (nlri.afi as u16, nlri.safi as u8))
+            .or(declared);
+        if let Some((afi, safi)) = route_family {
+            if (nhc.afi, nhc.safi) != (afi, safi) {
+                warnings.push(BgpValidationWarning::NhcNextHopMismatch {
+                    update_next_hop: route_next_hop_bytes(route_next_hop),
+                    nhc_next_hop: nhc.next_hop.clone(),
+                });
+                continue;
+            }
+        }
+        // A link-local-only NHC next hop is judged during decoding (§2.2.1,
+        // §3.3.1); when a BGPID is present, matching needs the peer's OPEN
+        // identity, which the offline parser does not see. It still mismatches
+        // a route whose own next hop carries a global address (RFC 10093 §2.3).
+        if has_no_global_ipv6(&nhc.next_hop) {
+            // Compare the link-local parts; when both sides are link-local only
+            // the match still depends on the addresses themselves.
+            let nhc_local = nhc_link_local(&nhc.next_hop);
+            let matched = route_next_hop.global.is_none()
+                && nhc_local.is_some()
+                && route_next_hop.link_local.as_deref() == nhc_local;
+            if !matched {
+                warnings.push(BgpValidationWarning::NhcNextHopMismatch {
+                    update_next_hop: route_next_hop_bytes(route_next_hop),
+                    nhc_next_hop: nhc.next_hop.clone(),
+                });
+            }
+            continue;
+        }
+        let Some((nhc_afi, nhc_global)) = nhc_next_hop_global(nhc) else {
+            // An unrecognized NHC next-hop length cannot match the route's
+            // next hop (RFC 10093 §2.3): report the mismatch rather than
+            // skipping the check.
+            warnings.push(BgpValidationWarning::NhcNextHopMismatch {
+                update_next_hop: route_next_hop_bytes(route_next_hop),
+                nhc_next_hop: nhc.next_hop.clone(),
+            });
+            continue;
+        };
+        // RFC 10093 §2.3: compare the header next hop to the route's next hop.
+        let matched =
+            nhc_afi == route_next_hop.afi && route_next_hop.global.as_deref() == Some(nhc_global);
+        if !matched {
+            warnings.push(BgpValidationWarning::NhcNextHopMismatch {
+                update_next_hop: route_next_hop_bytes(route_next_hop),
+                nhc_next_hop: nhc.next_hop.clone(),
+            });
+        }
+    }
+    warnings
+}
+
 /// Attribute types a route-only consumer needs: the effective AS path and the MP-REACH /
 /// MP-UNREACH prefixes. Everything else is skipped by the shared attribute walker without
 /// decoding its value.
 ///
-/// Bit mask over the attribute type code (AS_PATH 2, MP_REACH_NLRI 14, MP_UNREACH_NLRI 15,
-/// AS4_PATH 17), one bit per code across four 64-bit words like the validation masks.
-const ROUTE_ATTRIBUTE_MASK: [u64; 4] = [(1 << 2) | (1 << 14) | (1 << 15) | (1 << 17), 0, 0, 0];
+/// Bit mask over the attribute type code (AS_PATH 2, AGGREGATOR 7, MP_REACH_NLRI 14,
+/// MP_UNREACH_NLRI 15, AS4_PATH 17, AS4_AGGREGATOR 18), one bit per code across four 64-bit
+/// words like the validation masks.
+const ROUTE_ATTRIBUTE_MASK: [u64; 4] = [
+    (1 << 2) | (1 << 7) | (1 << 14) | (1 << 15) | (1 << 17) | (1 << 18),
+    0,
+    0,
+    0,
+];
 
 /// The attribute values a route projection keeps: the first decodable AS_PATH, AS4_PATH,
 /// MP_REACH_NLRI and MP_UNREACH_NLRI.
@@ -640,6 +1139,8 @@ const ROUTE_ATTRIBUTE_MASK: [u64; 4] = [(1 << 2) | (1 << 14) | (1 << 15) | (1 <<
 pub(crate) struct RouteAttributeParts {
     as_path: Option<AsPath>,
     as4_path: Option<AsPath>,
+    aggregator_asn: Option<Asn>,
+    as4_aggregator_present: bool,
     announced: Vec<NetworkPrefix>,
     withdrawn: Vec<NetworkPrefix>,
 }
@@ -649,11 +1150,12 @@ impl RouteAttributeParts {
     pub(crate) fn into_route_parts(
         self,
     ) -> (Option<AsPath>, Vec<NetworkPrefix>, Vec<NetworkPrefix>) {
-        let as_path = match (self.as_path, self.as4_path) {
-            (None, None) => None,
-            (Some(path), None) | (None, Some(path)) => Some(path),
-            (Some(path), Some(as4_path)) => Some(AsPath::merge_aspath_as4path(&path, &as4_path)),
-        };
+        let as_path = AsPath::resolve_effective_path(
+            self.as_path.as_ref(),
+            self.as4_path.as_ref(),
+            self.aggregator_asn,
+            self.as4_aggregator_present,
+        );
         (as_path, self.announced, self.withdrawn)
     }
 }
@@ -669,6 +1171,75 @@ pub fn parse_attributes(
     afi: Option<Afi>,
     safi: Option<Safi>,
     prefixes: Option<&[NetworkPrefix]>,
+) -> Result<Attributes, ParserError> {
+    let family = afi
+        .zip(safi)
+        .or_else(|| peek_update_family(data.as_ref(), false));
+    parse_attributes_core(data, asn_len, add_path, afi, safi, prefixes, family)
+}
+
+/// Parse a BGP UPDATE attribute section with a route family hint derived from
+/// the UPDATE's NLRI/MP_REACH, without switching the MP NLRI decoder into its
+/// RIB-entry abbreviation mode.
+pub(crate) fn parse_attributes_for_update(
+    data: Bytes,
+    asn_len: &AsnLength,
+    add_path: bool,
+    family: Option<(Afi, Safi)>,
+) -> Result<Attributes, ParserError> {
+    parse_attributes_core(data, asn_len, add_path, None, None, None, family)
+}
+
+/// The AFI/SAFI of the first MP_REACH_NLRI attribute header in an UPDATE, or
+/// classic IPv4 unicast when the UPDATE carries classic NLRI only.
+pub(crate) fn peek_update_family(
+    mut data: &[u8],
+    announced_bytes_present: bool,
+) -> Option<(Afi, Safi)> {
+    while data.len() >= 3 {
+        let extended = data[0] & 0x10 != 0;
+        let code = data[1];
+        let (length, header): (usize, usize) = if extended {
+            if data.len() < 4 {
+                break;
+            }
+            (u16::from_be_bytes([data[2], data[3]]) as usize, 4)
+        } else {
+            (data[2] as usize, 3)
+        };
+        let Some(end) = header.checked_add(length) else {
+            break;
+        };
+        if end > data.len() {
+            break;
+        }
+        if code == u8::from(AttrType::MP_REACHABLE_NLRI) && length >= 3 {
+            let value = &data[header..end];
+            let afi = u16::from_be_bytes([value[0], value[1]]);
+            let safi = value[2];
+            return match (Afi::try_from(afi), Safi::try_from(safi)) {
+                (Ok(afi), Ok(safi)) => Some((afi, safi)),
+                _ => None,
+            };
+        }
+        data = &data[end..];
+    }
+    if announced_bytes_present {
+        Some((Afi::Ipv4, Safi::Unicast))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_attributes_core(
+    data: Bytes,
+    asn_len: &AsnLength,
+    add_path: bool,
+    afi: Option<Afi>,
+    safi: Option<Safi>,
+    prefixes: Option<&[NetworkPrefix]>,
+    family: Option<(Afi, Safi)>,
 ) -> Result<Attributes, ParserError> {
     // Estimate capacity from data size. A wire attribute is at least three bytes (flags, type,
     // length) and real attributes average far larger, so `len / 3` claimed one slot per three
@@ -689,19 +1260,46 @@ pub fn parse_attributes(
             afi,
             safi,
             prefixes,
+            family,
         },
         None,
         |value, flag| inner.push(Attribute { value, flag }),
     )?;
-    if inner
-        .iter()
-        .any(|attribute| matches!(attribute.value, AttributeValue::DomainPath(_)))
+    // The wire walker already recorded every attribute type code in `attr_mask`,
+    // so the post-parse family/NHC/community checks run only for attribute types
+    // that are present instead of rescanning `inner` on every parsed message.
+    let has_attr = |ty: AttrType| {
+        let code = u8::from(ty) as usize;
+        (attr_mask[code / 64] & (1u64 << (code % 64))) != 0
+    };
+    if has_attr(AttrType::BGP_DOMAIN_PATH)
+        && inner
+            .iter()
+            .any(|attribute| matches!(attribute.value, AttributeValue::DomainPath(_)))
     {
         let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
         let families = DomainPathFamilies::from_attributes(&inner, declared);
         if let Some(warning) = domain_path_family_warning(families) {
             validation_warnings.push(warning);
         }
+    }
+    if has_attr(AttrType::BGP_PREFIX_SID) {
+        let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
+        let context = PrefixSidRouteContext::from_attributes(&inner, declared);
+        for attribute in &inner {
+            if let AttributeValue::BgpPrefixSid(prefix_sid) = &attribute.value {
+                validate_bgp_prefix_sid_route(prefix_sid, &context, &mut validation_warnings);
+            }
+        }
+    }
+    if has_attr(AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC) {
+        let declared = afi.zip(safi).map(|(afi, safi)| (afi as u16, safi as u8));
+        validation_warnings.extend(nhc_attribute_warnings(&inner, declared));
+    }
+    if has_attr(AttrType::EXTENDED_COMMUNITIES)
+        || has_attr(AttrType::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES)
+    {
+        validation_warnings.extend(extended_community_attribute_warnings(&inner));
     }
 
     Ok(Attributes {
@@ -734,6 +1332,7 @@ pub(crate) fn parse_route_attributes(
             afi,
             safi,
             prefixes,
+            family: afi.zip(safi),
         },
         Some(ROUTE_ATTRIBUTE_MASK),
         |value, _flag| match value {
@@ -741,6 +1340,10 @@ pub(crate) fn parse_route_attributes(
             AttributeValue::As4Path(path) if parts.as4_path.is_none() => {
                 parts.as4_path = Some(path)
             }
+            AttributeValue::Aggregator { asn, .. } if parts.aggregator_asn.is_none() => {
+                parts.aggregator_asn = Some(asn);
+            }
+            AttributeValue::As4Aggregator { .. } => parts.as4_aggregator_present = true,
             AttributeValue::MpReachNlri(nlri) if !seen_announced => {
                 seen_announced = true;
                 parts.announced = nlri.prefixes;
@@ -764,6 +1367,9 @@ pub(crate) struct AttributeParseContext<'a> {
     afi: Option<Afi>,
     safi: Option<Safi>,
     prefixes: Option<&'a [NetworkPrefix]>,
+    /// Route family for attribute rules that need it even when the MP NLRI
+    /// decoder reads the family from the attribute itself (BGP UPDATE).
+    family: Option<(Afi, Safi)>,
 }
 
 pub(crate) fn parse_attributes_with<F>(
@@ -781,7 +1387,9 @@ where
         afi,
         safi,
         prefixes,
+        family,
     } = ctx;
+    let route_family = family.or(afi.zip(safi));
     // MRT TABLE_DUMP and TABLE_DUMP_V2 RIB entries pass explicit AFI/SAFI/prefix
     // context; BGP UPDATE attribute sections pass `(None, None, None)`.
     let is_update = afi.is_none() && safi.is_none() && prefixes.is_none();
@@ -846,6 +1454,7 @@ where
         // The attributes that make up nearly every record decode from a borrowed slice, which
         // skips the per-attribute `Bytes` split and its refcount traffic. Each stays in its own
         // branch: routing them through one dispatcher costs more than the split it saves.
+        let warnings_before = validation.warning_count();
         let attr = if matches!(attr_type, AttrType::AS_PATH | AttrType::AS4_PATH) {
             let value = &section[value_start..value_start + attr_length];
             let path_len = match attr_type {
@@ -921,10 +1530,36 @@ where
                 AttrType::ORIGINATOR_ID => parse_originator_id(attr_data),
                 AttrType::CLUSTER_LIST => parse_clusters(attr_data),
                 AttrType::MP_REACHABLE_NLRI => {
-                    parse_nlri(attr_data, &afi, &safi, &prefixes, true, add_path)
+                    let mut nlri_warnings = Vec::new();
+                    let result = parse_nlri_with_warnings(
+                        attr_data,
+                        &afi,
+                        &safi,
+                        &prefixes,
+                        true,
+                        add_path,
+                        &mut nlri_warnings,
+                    );
+                    if keep_mask.is_none() {
+                        validation.observe_nlri_warnings(nlri_warnings);
+                    }
+                    result
                 }
                 AttrType::MP_UNREACHABLE_NLRI => {
-                    parse_nlri(attr_data, &afi, &safi, &prefixes, false, add_path)
+                    let mut nlri_warnings = Vec::new();
+                    let result = parse_nlri_with_warnings(
+                        attr_data,
+                        &afi,
+                        &safi,
+                        &prefixes,
+                        false,
+                        add_path,
+                        &mut nlri_warnings,
+                    );
+                    if keep_mask.is_none() {
+                        validation.observe_nlri_warnings(nlri_warnings);
+                    }
+                    result
                 }
                 AttrType::AS4_AGGREGATOR => parse_as4_aggregator(attr_data)
                     .map(|(asn, id)| AttributeValue::As4Aggregator { asn, id }),
@@ -932,6 +1567,9 @@ where
                 // communities
                 AttrType::COMMUNITIES => parse_regular_communities(attr_data),
                 AttrType::LARGE_COMMUNITIES => parse_large_communities(attr_data),
+                AttrType::EXTENDED_COMMUNITIES if attr_length == 0 => Err(ParserError::ParseError(
+                    "zero-length EXTENDED_COMMUNITIES attribute".to_string(),
+                )),
                 AttrType::EXTENDED_COMMUNITIES => parse_extended_community(attr_data),
                 AttrType::IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITIES => {
                     parse_ipv6_extended_community(attr_data)
@@ -944,16 +1582,28 @@ where
                     Ok(AttributeValue::Development(value))
                 }
                 AttrType::ONLY_TO_CUSTOMER => parse_only_to_customer(attr_data),
-                AttrType::AIGP => parse_aigp(attr_data),
-                AttrType::TUNNEL_ENCAPSULATION => parse_tunnel_encapsulation_attribute(attr_data),
+                AttrType::AIGP => parse_aigp(attr_data, &mut validation.warnings),
+                AttrType::TUNNEL_ENCAPSULATION => {
+                    parse_tunnel_encapsulation_attribute_with_context(
+                        attr_data,
+                        route_family.map(|(afi, _)| afi),
+                        route_family.map(|(_, safi)| safi),
+                        &mut validation.warnings,
+                    )
+                }
                 AttrType::TRAFFIC_ENGINEERING => parse_traffic_engineering(attr_data),
                 AttrType::BGP_LS_ATTRIBUTE => parse_link_state_attribute(attr_data),
                 AttrType::BGP_DOMAIN_PATH => parse_domain_path(attr_data),
-                AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC => parse_nhc(attr_data),
+                AttrType::BGPSEC_PATH => parse_bgpsec_path(attr_data, &mut validation.warnings),
+                AttrType::NEXT_HOP_DEPENDENT_CHARACTERISTIC => {
+                    parse_nhc(attr_data, &mut validation.warnings)
+                }
                 AttrType::SFP_ATTRIBUTE => parse_sfp(attr_data),
                 AttrType::BFD_DISCRIMINATOR => parse_bfd_discriminator(attr_data),
-                AttrType::BGP_PREFIX_SID => parse_bgp_prefix_sid(attr_data),
-                AttrType::BIER => parse_bier(attr_data),
+                AttrType::BGP_PREFIX_SID => {
+                    parse_bgp_prefix_sid_with_warnings(attr_data, &mut validation.warnings)
+                }
+                AttrType::BIER => parse_bier(attr_data, &mut validation.warnings),
                 _ => Err(ParserError::Unsupported(format!(
                     "unsupported attribute type: {attr_type:?}"
                 ))),
@@ -972,6 +1622,30 @@ where
                         }
                         AttributeValue::As4Path(path) => {
                             validation.observe_as_path(AttrType::AS4_PATH, path);
+                            // RFC 6793 §6: confederation segments are discarded
+                            // from AS4_PATH at merge time; keep the attribute
+                            // lossless and report the count instead.
+                            let removed = path
+                                .segments
+                                .iter()
+                                .filter(|segment| {
+                                    matches!(
+                                        segment,
+                                        AsPathSegment::ConfedSequence(_)
+                                            | AsPathSegment::ConfedSet(_)
+                                    )
+                                })
+                                .count();
+                            if removed > 0 {
+                                validation.add_warning(
+                                    BgpValidationWarning::As4PathConfedSegmentsDiscarded {
+                                        removed,
+                                    },
+                                );
+                            }
+                        }
+                        AttributeValue::NextHop(next_hop) => {
+                            validation.observe_next_hop(*next_hop);
                         }
                         AttributeValue::Aggregator { asn, .. } => {
                             validation.observe_aggregator(AttrType::AGGREGATOR, *asn);
@@ -980,7 +1654,7 @@ where
                             validation.observe_aggregator(AttrType::AS4_AGGREGATOR, *asn);
                         }
                         AttributeValue::MpReachNlri(nlri) => {
-                            validation.observe_mp_reach_next_hop(nlri);
+                            validation.observe_mp_reach_next_hop(nlri, prefixes.is_some());
                         }
                         _ => {}
                     }
@@ -988,7 +1662,19 @@ where
                 emit(value, flag);
             }
             Err(e) => {
-                validation.observe_parse_error(attr_type, partial, &e);
+                // A decoder that already recorded its specific structural
+                // failure warning for this error (for example a TruncatedMsg
+                // paired with a treat-as-withdraw warning) does not also get
+                // the generic attribute error with a different action. Other
+                // warnings recorded earlier (for example a SHOULD-level
+                // finding on a previous NLRI entry) do not suppress it.
+                let specific_failure = validation
+                    .warnings_since(warnings_before)
+                    .iter()
+                    .any(|warning| decode_error_warning_reported(warning, &e));
+                if !specific_failure {
+                    validation.observe_parse_error(attr_type, partial, &e);
+                }
                 emit(
                     AttributeValue::Raw(AttrRaw {
                         code: raw_code,
@@ -1012,6 +1698,25 @@ where
     Ok((validation_warnings, attr_mask))
 }
 
+/// Re-run the family-dependent Prefix-SID rules for an UPDATE that carries
+/// classic IPv4 unicast NLRI without MP_REACH_NLRI: the attribute section was
+/// decoded before the NLRI family was known, so the family is (1, 1) here.
+pub(crate) fn validate_prefix_sid_classic_nlri(attributes: &mut crate::models::Attributes) {
+    if !attributes.has_attr(AttrType::BGP_PREFIX_SID) {
+        return;
+    }
+    let context = PrefixSidRouteContext::from_attributes(&attributes.inner, Some((1, 1)));
+    let mut warnings = Vec::new();
+    for attribute in &attributes.inner {
+        if let AttributeValue::BgpPrefixSid(prefix_sid) = &attribute.value {
+            validate_bgp_prefix_sid_route(prefix_sid, &context, &mut warnings);
+        }
+    }
+    for warning in warnings {
+        attributes.add_validation_warning(warning);
+    }
+}
+
 /// Whether any route in this NLRI carries an ADD-PATH identifier (RFC 7911).
 ///
 /// The wire format has no flag for it: the encoder has to infer the state from
@@ -1026,6 +1731,66 @@ fn has_path_id(nlri: &Nlri) -> bool {
             .evpn_nlris
             .as_ref()
             .is_some_and(|routes| routes.iter().any(|r| r.path_id.is_some()))
+        || nlri
+            .ct_nlris
+            .as_ref()
+            .is_some_and(|routes| routes.iter().any(|r| r.path_id.is_some()))
+        || nlri
+            .flowspec_nlris
+            .as_ref()
+            .is_some_and(|rules| rules.iter().any(|r| r.path_id.is_some()))
+}
+
+/// The record context a TABLE_DUMP_V2 RIB entry provides to decide whether an
+/// `MP_REACH_NLRI` attribute can be written in the abbreviated RFC 6396 §4.3.4
+/// form (next-hop length + next hop only) without losing decoded content.
+#[derive(Clone, Copy)]
+pub(crate) struct RibMpReachOuter<'a> {
+    pub afi: Afi,
+    pub safi: Safi,
+    pub prefix: &'a NetworkPrefix,
+    pub entry_path_id: Option<u32>,
+}
+
+/// Whether a decoded `MP_REACH_NLRI` inside a TABLE_DUMP_V2 RIB entry can be
+/// written in the abbreviated RFC 6396 §4.3.4 form.
+///
+/// It must carry the same family as the record, no other NLRI collection, and
+/// exactly the outer prefix with the path identifier the record header (or RIB
+/// entry header, for the AFI-specific ADD-PATH subtypes) carries. Anything
+/// else is written in full UPDATE form so the decoded value round-trips.
+fn rib_mp_reach_is_abbreviated(nlri: &Nlri, outer: Option<&RibMpReachOuter<'_>>) -> bool {
+    let Some(outer) = outer else {
+        return false;
+    };
+    if nlri.afi != outer.afi || nlri.safi != outer.safi {
+        return false;
+    }
+    let only_prefixes = nlri.labeled_prefixes.as_ref().is_none_or(|v| v.is_empty())
+        && nlri.link_state_nlris.as_ref().is_none_or(|v| v.is_empty())
+        && nlri.flowspec_nlris.as_ref().is_none_or(|v| v.is_empty())
+        && nlri.evpn_nlris.as_ref().is_none_or(|v| v.is_empty())
+        && nlri.ct_nlris.as_ref().is_none_or(|v| v.is_empty());
+    if !only_prefixes {
+        return false;
+    }
+    let [prefix] = nlri.prefixes.as_slice() else {
+        return false;
+    };
+    // RIB_*_ADDPATH carries the path id in the RIB entry header rather than
+    // the record prefix; abbreviated MP_REACH decoding copies the record
+    // prefix with path_id None. Accept either form only when it agrees with
+    // the header path id; a differing inner id stays in full UPDATE form.
+    let path_id_matches = match outer.prefix.path_id {
+        Some(path_id) => prefix.path_id == Some(path_id),
+        None => match outer.entry_path_id {
+            Some(entry_path_id) => {
+                prefix.path_id.is_none() || prefix.path_id == Some(entry_path_id)
+            }
+            None => prefix.path_id.is_none(),
+        },
+    };
+    prefix.prefix == outer.prefix.prefix && path_id_matches
 }
 
 impl Attribute {
@@ -1045,6 +1810,27 @@ impl Attribute {
     /// before the descriptor bytes are appended where practical, but this
     /// generic API does not promise transactional semantics.
     pub fn encode_to(&self, asn_len: AsnLength, buf: &mut BytesMut) -> Result<(), EncodingError> {
+        self.encode_to_impl(asn_len, buf, false, None)
+    }
+
+    /// Encode for a TABLE_DUMP_V2 RIB entry: MP_REACH_NLRI uses the abbreviated
+    /// RIB form of RFC 6396 §4.3.4.
+    pub(crate) fn encode_to_rib(
+        &self,
+        asn_len: AsnLength,
+        buf: &mut BytesMut,
+        outer: Option<RibMpReachOuter<'_>>,
+    ) -> Result<(), EncodingError> {
+        self.encode_to_impl(asn_len, buf, true, outer)
+    }
+
+    fn encode_to_impl(
+        &self,
+        asn_len: AsnLength,
+        buf: &mut BytesMut,
+        rib_form: bool,
+        outer: Option<RibMpReachOuter<'_>>,
+    ) -> Result<(), EncodingError> {
         buf.put_u8(self.flag.bits());
         buf.put_u8(self.value.attr_code());
 
@@ -1088,11 +1874,25 @@ impl Attribute {
                 }
                 AttributeValue::Clusters(v) => b.put_slice(&encode_clusters(v)),
                 AttributeValue::MpReachNlri(v) => {
-                    encode_nlri(v, true, has_path_id(v), b)?;
+                    if rib_form && rib_mp_reach_is_abbreviated(v, outer.as_ref()) {
+                        encode_rib_mp_reach(v, b)?;
+                    } else {
+                        let outer_add_path = rib_form
+                            && outer.as_ref().is_some_and(|outer| {
+                                outer.prefix.path_id.is_some() || outer.entry_path_id.is_some()
+                            });
+                        let add_path = if outer_add_path
+                            && matches!(v.afi, Afi::Ipv4 | Afi::Ipv6)
+                            && !matches!(v.safi, Safi::LinkState | Safi::LinkStateVpn)
+                        {
+                            true
+                        } else {
+                            has_path_id(v)
+                        };
+                        encode_nlri(v, true, add_path, b)?;
+                    }
                 }
                 AttributeValue::MpUnreachNlri(v) => {
-                    // Labeled and EVPN withdrawals can carry ADD-PATH identifiers
-                    // (RFC 7911), so the state follows the NLRI either way.
                     encode_nlri(v, false, has_path_id(v), b)?;
                 }
                 AttributeValue::LinkState(v) => encode_link_state_attribute(v, b)?,
@@ -1101,6 +1901,7 @@ impl Attribute {
                 }
                 AttributeValue::TrafficEngineering(v) => encode_traffic_engineering(v, b)?,
                 AttributeValue::DomainPath(v) => encode_domain_path(v, b)?,
+                AttributeValue::BgpsecPath(v) => encode_bgpsec_path(v, b)?,
                 AttributeValue::Nhc(v) => encode_nhc(v, b)?,
                 AttributeValue::BfdDiscriminator(v) => encode_bfd_discriminator(v, b)?,
                 AttributeValue::BgpPrefixSid(v) => encode_bgp_prefix_sid(v, b)?,
@@ -1110,7 +1911,7 @@ impl Attribute {
                 AttributeValue::Raw(v) => b.put_slice(&v.bytes),
                 AttributeValue::Deprecated(v) => b.put_slice(&v.bytes),
                 AttributeValue::Unknown(v) => b.put_slice(&v.bytes),
-                AttributeValue::Aigp(v) => b.put_slice(&encode_aigp(v)),
+                AttributeValue::Aigp(v) => b.put_slice(&encode_aigp(v)?),
                 AttributeValue::AttrSet(_v) => {
                     return Err(EncodingError::unencodable(
                         "ATTR_SET attribute",
@@ -1143,7 +1944,30 @@ impl Attributes {
     /// [`Attributes::encode`] when an error must leave no output.
     pub fn encode_to(&self, asn_len: AsnLength, buf: &mut BytesMut) -> Result<(), EncodingError> {
         for attr in &self.inner {
+            // RFC 10005 §4: a sole negative Link Bandwidth community is
+            // ignored; omit the emptied attribute instead of emitting an
+            // invalid zero-length EXTENDED_COMMUNITIES attribute.
+            if matches!(&attr.value, AttributeValue::ExtendedCommunities(v) if v.is_empty()) {
+                continue;
+            }
             attr.encode_to(asn_len, buf)?;
+        }
+        Ok(())
+    }
+
+    /// Append the TABLE_DUMP_V2 RIB-entry attribute encoding to `buf`
+    /// (MP_REACH_NLRI in the abbreviated RFC 6396 §4.3.4 form).
+    pub(crate) fn encode_to_rib(
+        &self,
+        asn_len: AsnLength,
+        buf: &mut BytesMut,
+        outer: Option<RibMpReachOuter<'_>>,
+    ) -> Result<(), EncodingError> {
+        for attr in &self.inner {
+            if matches!(&attr.value, AttributeValue::ExtendedCommunities(v) if v.is_empty()) {
+                continue;
+            }
+            attr.encode_to_rib(asn_len, buf, outer)?;
         }
         Ok(())
     }
@@ -1547,7 +2371,7 @@ mod tests {
 
     #[test]
     fn test_all_raw_retained_attribute_codes_parse_and_round_trip() {
-        let raw_codes = [0, 22, 24, 27, 33, 128];
+        let raw_codes = [0, 22, 24, 27, 128];
 
         for code in raw_codes {
             let wire = vec![0xc0, code, 0x02, 0xaa, 0xbb];
@@ -1642,6 +2466,20 @@ mod tests {
                 ],
                 "NHC",
             ),
+            (
+                vec![
+                    0x80, 0x21, 0x25, // BGPsec_PATH, 37-octet value
+                    0x00, 0x08, // Secure_Path Length: 8 (2 + one 6-octet segment)
+                    0x01, 0x00, 0x00, 0x00, 0xfc, 0x00, // pCount 1, Flags 0, AS 64512
+                    0x00, 0x1d, // Signature_Block Length: 29 (2 + 1 + 26)
+                    0x01, // Algorithm Suite 1
+                    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+                    0x11, // SKI (20 octets)
+                    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x00, 0x04, 0xaa,
+                    0xbb, 0xcc, 0xdd, // Signature Length 4 + signature
+                ],
+                "BGPsec_PATH",
+            ),
         ];
 
         for (wire, name) in cases {
@@ -1655,7 +2493,8 @@ mod tests {
                 | ("BIER", AttributeValue::Bier(_))
                 | ("SFP", AttributeValue::Sfp(_))
                 | ("BGP Domain Path", AttributeValue::DomainPath(_))
-                | ("NHC", AttributeValue::Nhc(_)) => {}
+                | ("NHC", AttributeValue::Nhc(_))
+                | ("BGPsec_PATH", AttributeValue::BgpsecPath(_)) => {}
                 (_, value) => panic!("unexpected value for {name}: {value:?}"),
             }
             assert_eq!(

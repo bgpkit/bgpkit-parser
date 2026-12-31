@@ -122,7 +122,7 @@ impl<R: Read> Iterator for DiagnosticIterator<R> {
             self.parser.warn_zebra_compat_once();
         }
 
-        let warnings = record_validation_warnings(&record);
+        let warnings = record_validation_warnings_with_raw(&record, &raw_record);
         Some(DiagnosticEvent::Record {
             record,
             raw: raw_record,
@@ -202,6 +202,40 @@ impl<R: Read> Iterator for DissectingDiagnosticIterator<R> {
     }
 }
 
+/// Collect the RFC 7606 validation findings of an MRT record together with the
+/// BGP message-header findings that the raw record carries.
+///
+/// [`record_validation_warnings`] only sees the decoded [`MrtRecord`]; header
+/// findings for OPEN, NOTIFICATION, KEEPALIVE and ROUTE-REFRESH messages are
+/// not stored in the models, so the raw bytes are needed to recover them.
+pub fn record_validation_warnings_with_raw(
+    record: &MrtRecord,
+    raw: &RawMrtRecord,
+) -> Vec<BgpValidationWarning> {
+    let mut warnings = record_validation_warnings(record);
+    let is_update = match &record.message {
+        MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(message)) => {
+            matches!(message.bgp_message, BgpMessage::Update(_))
+        }
+        MrtMessage::LegacyBgp(LegacyBgp::Message(message)) => {
+            matches!(message.bgp_message, BgpMessage::Update(_))
+        }
+        _ => false,
+    };
+    if !is_update {
+        if let Some(mut bgp_bytes) = raw_bgp_message_bytes(raw) {
+            if let Ok((_, _, header_warnings)) =
+                crate::parser::bgp::messages::read_bgp_message_header_with_warnings(&mut bgp_bytes)
+            {
+                let mut all = header_warnings;
+                all.append(&mut warnings);
+                warnings = all;
+            }
+        }
+    }
+    warnings
+}
+
 /// Collect the RFC 7606 validation findings of an MRT record.
 ///
 /// This is the taxonomy walk the [`DiagnosticIterator`] applies per record;
@@ -220,6 +254,14 @@ pub fn record_validation_warnings(record: &MrtRecord) -> Vec<BgpValidationWarnin
             .iter()
             .flat_map(|entry| entry.attributes.validation_warnings().iter().cloned())
             .collect(),
+        MrtMessage::TableDumpV2Message(TableDumpV2Message::RibGeneric(rib)) => rib
+            .rib_entries
+            .iter()
+            .flat_map(|entry| entry.attributes.validation_warnings().iter().cloned())
+            .collect(),
+        MrtMessage::TableDumpV2Message(TableDumpV2Message::GeoPeerTable(table)) => {
+            table.validation_warnings()
+        }
         _ => Vec::new(),
     }
 }
@@ -229,8 +271,52 @@ fn update_warnings(message: &BgpMessage) -> Vec<BgpValidationWarning> {
         BgpMessage::Open(open) => open.validation_warnings(),
         BgpMessage::Update(update) => update.attributes.validation_warnings().to_vec(),
         BgpMessage::RouteRefresh(refresh) => refresh.validation_warnings(),
+        BgpMessage::Notification(notification) => notification.validation_warnings(),
         _ => Vec::new(),
     }
+}
+
+/// The raw BGP message bytes inside a BGP4MP / BGP4MP_ET record body.
+///
+/// Only message-carrying subtypes are handled (State Change carries no BGP
+/// message); the legacy BGP entry type is not a full 19-octet-header message.
+fn raw_bgp_message_bytes(raw: &RawMrtRecord) -> Option<bytes::Bytes> {
+    use crate::parser::mrt::frame::bgp4mp_asn_len;
+    use crate::parser::mrt::messages::bgp4mp::is_short_zebra_open;
+    use crate::parser::ReadUtils;
+    let entry_type = raw.common_header.entry_type as u16;
+    let subtype = raw.common_header.entry_subtype;
+    // BGP4MP_ET (17) strips the microsecond timestamp into the common header,
+    // so its body has the same layout as BGP4MP (16).
+    if !matches!(entry_type, 16 | 17) {
+        return None;
+    }
+    let asn_len = bgp4mp_asn_len(subtype)?;
+    let msg_type = Bgp4MpType::try_from(subtype).ok()?;
+    if !matches!(
+        msg_type,
+        Bgp4MpType::Message
+            | Bgp4MpType::MessageAs4
+            | Bgp4MpType::MessageLocal
+            | Bgp4MpType::MessageAs4Local
+            | Bgp4MpType::MessageAddpath
+            | Bgp4MpType::MessageLocalAddpath
+            | Bgp4MpType::MessageAs4Addpath
+            | Bgp4MpType::MessageLocalAs4Addpath
+    ) {
+        return None;
+    }
+    if is_short_zebra_open(&raw.message_bytes, &asn_len) {
+        return Some(raw.message_bytes.slice(asn_len.bytes() * 2..));
+    }
+    let mut data = raw.message_bytes.clone();
+    data.read_asn(asn_len).ok()?;
+    data.read_asn(asn_len).ok()?;
+    data.read_u16().ok()?; // interface index
+    let afi = data.read_afi().ok()?;
+    data.read_address(&afi).ok()?;
+    data.read_address(&afi).ok()?;
+    Some(data)
 }
 
 /// Anchor validation warnings to the byte ranges they concern.
@@ -333,9 +419,20 @@ fn locate_warning_span(
         W::InvalidNextHopAttribute { .. } | W::NextHopWithOnlyMpReach => current_attr_span(3),
         W::InvalidMpReachNextHop { .. }
         | W::VpnNextHopNonZeroRd { .. }
-        | W::MpReachNextHopLengthMismatch { .. } => {
+        | W::MpReachNextHopLengthMismatch { .. }
+        | W::FlowSpecNextHopLengthNonZero { .. } => {
             current_attr_span(14).or_else(|| section_span("bgp.update.path_attributes"))
         }
+        W::MalformedFlowSpecNlri { nlri_type, .. } => match *nlri_type {
+            "mp_unreach" => current_attr_span(15),
+            _ => current_attr_span(14),
+        }
+        .or_else(|| section_span("bgp.update.path_attributes")),
+        W::FlowSpecNonRecommendedValueLength { nlri_type, .. } => match *nlri_type {
+            "mp_unreach" => current_attr_span(15),
+            _ => current_attr_span(14),
+        }
+        .or_else(|| section_span("bgp.update.path_attributes")),
         W::MalformedAsPath { .. } | W::AsPathContainsAs0 => current_attr_span(2),
         W::As4PathContainsAs0 => current_attr_span(17),
         W::UnrecognizedWellKnownAttribute { attr_type_code } => current_attr_span(*attr_type_code)
@@ -387,6 +484,106 @@ fn locate_warning_span(
         W::MultipleAddPathCapabilities { .. }
         | W::DuplicateRoleCapability { .. }
         | W::ConflictingRoleCapabilities { .. } => section_span("bgp.open"),
+        W::TunnelEncapMalformedAttribute { .. }
+        | W::TunnelEncapMalformedTlv { .. }
+        | W::TunnelEncapNoValidTlvs { .. }
+        | W::TunnelEncapMalformedEgressEndpoint { .. }
+        | W::TunnelEncapMalformedSubTlv { .. }
+        | W::TunnelEncapDuplicateSubTlv { .. }
+        | W::TunnelEncapDisregardedSubTlv { .. } => {
+            current_attr_span(23).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::PrefixSidMissingLabelIndex
+        | W::PrefixSidMalformedTlv { .. }
+        | W::PrefixSidTlvIgnoredForFamily { .. }
+        | W::PrefixSidDuplicateTlv { .. }
+        | W::PrefixSidMalformedSrv6ServiceTlv { .. }
+        | W::PrefixSidInvalidSidStructure { .. }
+        | W::PrefixSidIgnoredSidWithArguments { .. } => {
+            current_attr_span(40).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::BierDuplicateSubDomain { .. }
+        | W::BierMissingEncapsulationSubTlv { .. }
+        | W::BierEncapSubTlvIgnored { .. }
+        | W::BierEncapSubTlvsIgnored { .. }
+        | W::BierTlvIgnored { .. }
+        | W::BierDuplicateNexthopSubTlv { .. } => {
+            current_attr_span(41).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::AigpMaxMetricValue => {
+            current_attr_span(26).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::NhcDuplicateCharacteristic { .. }
+        | W::NhcCharacteristicsOutOfOrder
+        | W::NhcNextHopLessNlri { .. }
+        | W::NhcLinkLocalNextHopWithoutBgpId
+        | W::NhcNextHopMismatch { .. }
+        | W::NhcMalformedCharacteristic { .. }
+        | W::NhcDuplicateBgpId => {
+            current_attr_span(39).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::MessageHeaderConnectionNotSynchronized => index
+            .nth("bgp.header.marker", 0)
+            .or_else(|| section_span("bgp.header")),
+        W::MessageHeaderLengthTooLarge { .. } | W::MessageHeaderLengthMismatch { .. } => index
+            .nth("bgp.header.length", 0)
+            .or_else(|| section_span("bgp.header")),
+        W::DuplicateCapability { .. }
+        | W::MultipleCapabilitiesParameters { .. }
+        | W::MultipleGracefulRestartCapabilities { .. }
+        | W::UnsupportedOptionalParameter { .. }
+        | W::MalformedCapabilityValue { .. }
+        | W::LlgrWithoutGracefulRestart => section_span("bgp.open"),
+        W::As4PathConfedSegmentsDiscarded { .. } => current_attr_span(17),
+        W::NextHopWithMpReach | W::NextHopWithoutLegacyNlri => current_attr_span(3),
+        W::InvalidShutdownCommunicationSubcode { .. }
+        | W::ShutdownCommunicationMalformedLength { .. }
+        | W::ShutdownCommunicationInvalidUtf8 { .. }
+        | W::UnexpectedMessageTypeDataLength { .. } => {
+            section_span("bgp.notification.data").or_else(|| section_span("bgp.notification"))
+        }
+        W::TransportClassInvalidExtendedCommunity { .. } | W::FlowSpecRedirectToIpv4Ignored => {
+            current_attr_span(16).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::FlowSpecRedirectToIpv6Ignored => {
+            current_attr_span(25).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::ClassfulTransportPrefixSidTransposition => {
+            current_attr_span(40).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::BmpMissingRequiredTlv { .. }
+        | W::BmpRouteMirroringNoTlvs
+        | W::BmpRouteMirroringErroredPduWithoutBgpMessage
+        | W::BmpStatsReportEmpty
+        | W::BmpStatsInvalidLength { .. }
+        | W::BmpStatsDuplicateGlobal { .. }
+        | W::BmpStatsDuplicateAfiSafi { .. }
+        | W::BmpStatsPeerTypeMismatch { .. }
+        | W::BmpStatsCountDiscrepancy { .. }
+        | W::BmpPeerUpInvalidVrTableNameLength { .. }
+        | W::BmpPeerUpInvalidVrTableNameUtf8 { .. }
+        | W::BmpLocalRibPeerUpMissingFourOctetAs
+        | W::BmpLocalRibPeerUpMissingAddressFamily
+        | W::BmpLocalRibPeerDownInvalidReason { .. }
+        | W::BmpLocallySourcedRouteNotLocalRib => None,
+        W::RouteRefreshOrfInvalidMaxLen { .. } | W::RouteRefreshOrfMalformed { .. } => {
+            section_span("bgp.route_refresh")
+        }
+        W::GeoPeerTableMixedNanCoordinates { .. } => None,
+        W::BgpsecPathMalformed { .. }
+        | W::BgpsecSecurePathUnassignedFlags { .. }
+        | W::BgpsecSignatureSegmentCountMismatch { .. } => {
+            current_attr_span(33).or_else(|| section_span("bgp.update.path_attributes"))
+        }
+        W::BgpsecPathWithAsPath => current_attr_span(33)
+            .or_else(|| current_attr_span(2))
+            .or_else(|| section_span("bgp.update.path_attributes")),
+        W::BgpsecPrefixNotInMpReach => {
+            current_attr_span(33).or_else(|| section_span("bgp.update.nlri"))
+        }
+        W::BgpsecUpdateMultiplePrefixes { .. } => current_attr_span(33)
+            .or_else(|| current_attr_span(14))
+            .or_else(|| section_span("bgp.update.path_attributes")),
     }
 }
 
@@ -535,7 +732,7 @@ mod tests {
     #[test]
     fn diagnostic_iterator_passes_normal_route_refresh_with_orf_data_clean() {
         // A normal (subtype 0) refresh may carry ORF data (RFC 5291)
-        let wire = bgp4mp_route_refresh_wire(0, &[0x01, 0x80, 0x00, 0x00]);
+        let wire = bgp4mp_route_refresh_wire(0, &[0x01, 0x80, 0x00, 0x01, 0xaa]);
         let mut iter = BgpkitParser::from_reader(Cursor::new(wire)).into_diagnostic_iter();
         match iter.next().unwrap() {
             DiagnosticEvent::Record {
@@ -918,7 +1115,7 @@ mod tests {
         ];
         assert_wire_validation(
             bgp4mp_update_wire(&[], &malformed_as_path, &announced),
-            |warning| matches!(warning, BgpValidationWarning::MalformedAttributeList { .. }),
+            |warning| matches!(warning, BgpValidationWarning::MalformedAsPath { .. }),
         );
 
         let invalid_next_hop = vec![

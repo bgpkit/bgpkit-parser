@@ -66,6 +66,8 @@ pub(super) fn mp_reach_next_hop(
 pub(super) enum AsPathSource<'a> {
     Absent,
     Single(&'a [u8]),
+    /// Only an AS4_PATH was present: confederation segments are removed (RFC 6793 §6).
+    SingleAs4(&'a [u8]),
     Merged {
         as_path: &'a [u8],
         as4_path: &'a [u8],
@@ -152,16 +154,25 @@ impl<'a> AsPathView<'a> {
                 lead: &[],
                 lead_remaining: 0,
                 tail: &[],
+                tail_is_as4: false,
             },
             AsPathSource::Single(wire) => AsPathSegments {
                 lead: &[],
                 lead_remaining: 0,
                 tail: wire,
+                tail_is_as4: false,
+            },
+            AsPathSource::SingleAs4(wire) => AsPathSegments {
+                lead: &[],
+                lead_remaining: 0,
+                tail: wire,
+                tail_is_as4: true,
             },
             AsPathSource::Merged { as_path, as4_path } => AsPathSegments {
                 lead: as_path,
                 lead_remaining: wire_route_len(as_path) - wire_route_len(as4_path),
                 tail: as4_path,
+                tail_is_as4: true,
             },
         }
     }
@@ -177,6 +188,7 @@ impl<'a> AsPathView<'a> {
                     lead: &[],
                     lead_remaining: 0,
                     tail: &[],
+                    tail_is_as4: false,
                 },
             },
             AsPathSource::Single(wire) => {
@@ -189,6 +201,7 @@ impl<'a> AsPathView<'a> {
                             lead: &[],
                             lead_remaining: 0,
                             tail: &wire[end..],
+                            tail_is_as4: false,
                         },
                     }
                 } else {
@@ -198,11 +211,12 @@ impl<'a> AsPathView<'a> {
                             lead: &[],
                             lead_remaining: 0,
                             tail: &[],
+                            tail_is_as4: false,
                         },
                     }
                 }
             }
-            AsPathSource::Merged { .. } => AsPathIter {
+            AsPathSource::SingleAs4(_) | AsPathSource::Merged { .. } => AsPathIter {
                 cur_words: &[],
                 segs: self.wire_segments(),
             },
@@ -219,6 +233,7 @@ impl<'a> AsPathView<'a> {
         match self.source {
             AsPathSource::Absent => None,
             AsPathSource::Single(wire) => Some(wire_to_owned_as_path(wire)),
+            AsPathSource::SingleAs4(wire) => Some(wire_to_owned_as4_path(wire)),
             AsPathSource::Merged { as_path, as4_path } => {
                 let p1 = wire_to_owned_as_path(as_path);
                 let p2 = wire_to_owned_as_path(as4_path);
@@ -256,6 +271,10 @@ fn wire_to_owned_as_path(wire: &[u8]) -> AsPath {
     out
 }
 
+fn wire_to_owned_as4_path(wire: &[u8]) -> AsPath {
+    AsPath::without_confed_segments(&wire_to_owned_as_path(wire))
+}
+
 impl<'a> IntoIterator for AsPathView<'a> {
     type Item = Asn;
     type IntoIter = AsPathIter<'a>;
@@ -282,6 +301,8 @@ pub(super) struct AsPathSegments<'a> {
     lead: &'a [u8],
     lead_remaining: usize,
     tail: &'a [u8],
+    /// Tail is AS4_PATH: RFC 6793 §6 removes confederation segments.
+    tail_is_as4: bool,
 }
 
 impl<'a> AsPathSegments<'a> {
@@ -364,19 +385,35 @@ impl<'a> Iterator for AsPathSegments<'a> {
             return Some(segment);
         }
 
-        if self.tail.len() >= 2 {
+        // RFC 6793 §6 removes confederation segments from AS4_PATH before the
+        // merge, so skip them while walking the tail.
+        loop {
+            if self.tail.len() < 2 {
+                return None;
+            }
             let code = self.tail[0];
             let count = self.tail[1] as usize;
             let end = 2 + count * 4;
+            if end > self.tail.len() {
+                self.tail = &[];
+                return None;
+            }
             let asn_bytes = &self.tail[2..end];
             self.tail = &self.tail[end..];
+            let seg_type = AsPathSegmentType::from_wire(code);
+            if self.tail_is_as4
+                && matches!(
+                    seg_type,
+                    AsPathSegmentType::ConfedSequence | AsPathSegmentType::ConfedSet
+                )
+            {
+                continue;
+            }
             return Some(AsPathSegmentRef {
-                seg_type: AsPathSegmentType::from_wire(code),
+                seg_type,
                 asn_bytes,
             });
         }
-
-        None
     }
 }
 
@@ -456,6 +493,43 @@ pub(super) fn single_wire_origins(wire: &[u8]) -> AsnsView<'_> {
     AsnsView { repr }
 }
 
+/// Zero-allocation origins of an AS4_PATH-only element: confederation segments are skipped.
+#[inline]
+pub(super) fn single_as4_wire_origins(wire: &[u8]) -> AsnsView<'_> {
+    let mut rest = wire;
+    let mut last_seg: Option<(u8, &[u8])> = None;
+    while rest.len() >= 2 {
+        let code = rest[0];
+        let count = rest[1] as usize;
+        let end = 2 + count * 4;
+        if end > rest.len() {
+            break;
+        }
+        let bytes = &rest[2..end];
+        rest = &rest[end..];
+        if matches!(code, AS_PATH_CONFED_SEQUENCE | AS_PATH_CONFED_SET) {
+            continue;
+        }
+        last_seg = Some((code, bytes));
+    }
+    let repr = match last_seg {
+        Some((AS_PATH_AS_SEQUENCE, bytes)) if bytes.len() >= 4 => {
+            let i = bytes.len() - 4;
+            OriginsRepr::One(Asn::new_32bit(u32::from_be_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+            ])))
+        }
+        Some((AS_PATH_AS_SET, bytes)) if !bytes.is_empty() => {
+            OriginsRepr::Set(bytes_as_be_u32_words(bytes))
+        }
+        _ => OriginsRepr::Empty,
+    };
+    AsnsView { repr }
+}
+
 /// Compute exact post-`coalesce()` origin ASNs of RFC 6793 merged `(as_path, as4_path)` without
 /// allocating.
 #[cold]
@@ -474,6 +548,7 @@ pub(super) fn merged_wire_origins<'a>(as_path: &'a [u8], as4_path: &'a [u8]) -> 
         lead: as_path,
         lead_remaining: wire_route_len(as_path) - wire_route_len(as4_path),
         tail: as4_path,
+        tail_is_as4: true,
     };
 
     let mut state = LastCoalesced::None;
@@ -825,7 +900,13 @@ enum ActiveCommunityAttr<'a> {
     Plain(&'a [BeU32]),
     Extended(&'a [u8]),
     Ipv6Extended(&'a [u8]),
-    Large(&'a [BeU32]),
+    /// `all` is the complete large-community attribute and `words` the
+    /// unprocessed remainder; duplicates are detected by scanning `all`
+    /// without allocating.
+    Large {
+        all: &'a [BeU32],
+        words: &'a [BeU32],
+    },
 }
 
 /// Iterator over all [`MetaCommunity`] items in wire attribute order.
@@ -854,12 +935,20 @@ impl Iterator for CommunitiesIter<'_> {
                     if bytes.len() >= 8 {
                         let mut chunk = &bytes[..8];
                         *bytes = &bytes[8..];
-                        return Some(MetaCommunity::Extended(
+                        let community =
                             crate::parser::bgp::attributes::parse_extended_community_one(
                                 &mut chunk,
                             )
-                            .unwrap_or(ExtendedCommunity::Raw([0u8; 8])),
-                        ));
+                            .unwrap_or(ExtendedCommunity::Raw([0u8; 8]));
+                        // RFC 10005 §4: ignore a negative Link Bandwidth community.
+                        if matches!(
+                            &community,
+                            ExtendedCommunity::LinkBandwidth(link_bandwidth)
+                                if link_bandwidth.bandwidth < 0.0
+                        ) {
+                            continue;
+                        }
+                        return Some(MetaCommunity::Extended(community));
                     }
                 }
                 ActiveCommunityAttr::Ipv6Extended(bytes) => {
@@ -875,12 +964,28 @@ impl Iterator for CommunitiesIter<'_> {
                         }
                     }
                 }
-                ActiveCommunityAttr::Large(words) => {
+                ActiveCommunityAttr::Large { all, words } => {
                     if words.len() >= 3 {
                         let ga = words[0].get();
                         let d0 = words[1].get();
                         let d1 = words[2].get();
+                        let start = all.len() - words.len();
                         *words = &words[3..];
+                        let mut duplicate = false;
+                        let mut index = 0;
+                        while index + 2 < start {
+                            if all[index].get() == ga
+                                && all[index + 1].get() == d0
+                                && all[index + 2].get() == d1
+                            {
+                                duplicate = true;
+                                break;
+                            }
+                            index += 3;
+                        }
+                        if duplicate {
+                            continue;
+                        }
                         return Some(MetaCommunity::Large(LargeCommunity::new(ga, [d0, d1])));
                     }
                 }
@@ -903,7 +1008,8 @@ impl Iterator for CommunitiesIter<'_> {
                     self.cur_kind = ActiveCommunityAttr::Ipv6Extended(val);
                 }
                 AttrType::LARGE_COMMUNITIES if val.len().is_multiple_of(12) => {
-                    self.cur_kind = ActiveCommunityAttr::Large(bytes_as_be_u32_words(val));
+                    let words = bytes_as_be_u32_words(val);
+                    self.cur_kind = ActiveCommunityAttr::Large { all: words, words };
                 }
                 _ => {}
             }
@@ -956,6 +1062,7 @@ mod merged_lead_tests {
             lead: as_path,
             lead_remaining: wire_route_len(as_path) - wire_route_len(as4_path),
             tail: as4_path,
+            tail_is_as4: true,
         };
         segs.map(|seg| (seg_type_code(seg.seg_type), words(seg.asn_bytes)))
             .collect()

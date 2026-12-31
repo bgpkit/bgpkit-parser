@@ -19,11 +19,21 @@ impl MrtMessage {
             MrtMessage::TableDumpV2Message(m) => match m {
                 TableDumpV2Message::PeerIndexTable(p) => p.encode()?,
                 TableDumpV2Message::RibAfi(r) => r.encode()?,
-                TableDumpV2Message::RibGeneric(_) => {
-                    return Err(EncodingError::unencodable(
-                        "MRT TABLE_DUMP_V2 RIB_GENERIC message",
-                        "encoding not implemented",
-                    ));
+                TableDumpV2Message::RibGeneric(rib) => {
+                    let expected = if rib.path_id.is_some() {
+                        crate::models::TableDumpV2Type::RibGenericAddPath as u16
+                    } else {
+                        crate::models::TableDumpV2Type::RibGeneric as u16
+                    };
+                    if sub_type != expected {
+                        return Err(EncodingError::unencodable(
+                            "TABLE_DUMP_V2 subtype",
+                            format!(
+                                "subtype {sub_type} does not match the RIB_GENERIC record type {expected}"
+                            ),
+                        ));
+                    }
+                    rib.encode()?
                 }
                 TableDumpV2Message::GeoPeerTable(g) => g.encode()?,
             },
@@ -38,7 +48,18 @@ impl MrtMessage {
 
                 match m {
                     Bgp4MpEnum::StateChange(msg) => msg.encode(asn_len),
-                    Bgp4MpEnum::Message(msg) => msg.encode(asn_len)?,
+                    Bgp4MpEnum::Message(msg) => {
+                        let expected = msg.msg_type as u16;
+                        if sub_type != expected {
+                            return Err(EncodingError::unencodable(
+                                "BGP4MP subtype",
+                                format!(
+                                    "entry subtype {sub_type} does not match the message subtype {expected}"
+                                ),
+                            ));
+                        }
+                        msg.encode(asn_len)?
+                    }
                 }
             }
             MrtMessage::LegacyBgp(m) => {

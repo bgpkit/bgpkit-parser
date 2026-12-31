@@ -12,7 +12,7 @@ use std::str::FromStr;
 pub enum TableDumpV2Message {
     PeerIndexTable(PeerIndexTable),
     RibAfi(RibAfiEntries),
-    /// Currently unsupported
+    /// RIB_GENERIC (subtype 6) or RIB_GENERIC_ADDPATH (subtype 12) entries.
     RibGeneric(RibGenericEntries),
     /// RFC 6397: Geo-location peer table
     GeoPeerTable(GeoPeerTable),
@@ -23,7 +23,13 @@ impl TableDumpV2Message {
         match self {
             TableDumpV2Message::PeerIndexTable(_) => TableDumpV2Type::PeerIndexTable,
             TableDumpV2Message::RibAfi(x) => x.rib_type,
-            TableDumpV2Message::RibGeneric(_) => TableDumpV2Type::RibGeneric,
+            TableDumpV2Message::RibGeneric(x) => {
+                if x.path_id.is_some() {
+                    TableDumpV2Type::RibGenericAddPath
+                } else {
+                    TableDumpV2Type::RibGeneric
+                }
+            }
             TableDumpV2Message::GeoPeerTable(_) => TableDumpV2Type::GeoPeerTable,
         }
     }
@@ -115,6 +121,10 @@ pub struct RibGenericEntries {
     pub afi: Afi,
     pub safi: Safi,
     pub nlri: NetworkPrefix,
+    /// ADD-PATH path identifier carried by the RIB_GENERIC_ADDPATH NLRI
+    /// (RFC 8050 §4.2); the RIB entries themselves carry no path identifier.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub path_id: Option<u32>,
     pub rib_entries: Vec<RibEntry>,
 }
 
@@ -261,6 +271,30 @@ impl GeoPeerTable {
     pub fn add_geo_peer(&mut self, geo_peer: GeoPeer) {
         self.geo_peers.push(geo_peer);
     }
+
+    /// RFC 6397 §4.1 findings: the Collector latitude/longitude pair and each
+    /// Peer latitude/longitude pair MUST NOT mix WGS84 coordinates with NAN
+    /// values.
+    pub fn validation_warnings(&self) -> Vec<crate::error::BgpValidationWarning> {
+        let mut warnings = Vec::new();
+        if self.collector_latitude.is_nan() != self.collector_longitude.is_nan() {
+            warnings.push(
+                crate::error::BgpValidationWarning::GeoPeerTableMixedNanCoordinates {
+                    peer_index: None,
+                },
+            );
+        }
+        for (index, peer) in self.geo_peers.iter().enumerate() {
+            if peer.peer_latitude.is_nan() != peer.peer_longitude.is_nan() {
+                warnings.push(
+                    crate::error::BgpValidationWarning::GeoPeerTableMixedNanCoordinates {
+                        peer_index: Some(index),
+                    },
+                );
+            }
+        }
+        warnings
+    }
 }
 
 /// Peer struct.
@@ -403,6 +437,7 @@ mod tests {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             nlri: NetworkPrefix::from_str("10.0.0.0/24").unwrap(),
+            path_id: None,
             rib_entries: vec![],
         });
         assert_eq!(rib_generic.dump_type(), TableDumpV2Type::RibGeneric);
@@ -437,6 +472,7 @@ mod tests {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             nlri: NetworkPrefix::from_str("10.0.0.0/24").unwrap(),
+            path_id: None,
             rib_entries: vec![],
         });
         let serialized = serde_json::to_string(&rib_generic).unwrap();

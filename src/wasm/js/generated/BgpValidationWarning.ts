@@ -42,4 +42,40 @@ attr_occurrence: number, affected_prefixes: number, } } | { "DuplicateRoleCapabi
  * True when the non-zero RD belongs to the link-local half of a
  * 48-octet next hop.
  */
-link_local: boolean, } };
+link_local: boolean, } } | { "TunnelEncapMalformedAttribute": { reason: string, } } | { "TunnelEncapMalformedTlv": { tunnel_type: number, reason: string, } } | { "TunnelEncapNoValidTlvs": { reason: string, } } | { "TunnelEncapMalformedEgressEndpoint": { tunnel_type: number, reason: string, } } | { "TunnelEncapMalformedSubTlv": { tunnel_type: number, sub_tlv_type: number, reason: string, } } | { "TunnelEncapDuplicateSubTlv": { tunnel_type: number, sub_tlv_type: number, } } | { "TunnelEncapDisregardedSubTlv": { tunnel_type: number, sub_tlv_type: number, reason: string, } } | { "FlowSpecNextHopLengthNonZero": { afi: Afi, safi: Safi, next_hop_length: number, } } | { "MalformedFlowSpecNlri": { afi: Afi, safi: Safi, 
+/**
+ * "mp_reach" or "mp_unreach"
+ */
+nlri_type: string, reason: string, } } | { "FlowSpecNonRecommendedValueLength": { afi: Afi, safi: Safi, 
+/**
+ * "mp_reach", "mp_unreach", or "unknown" for the standalone decoder
+ */
+nlri_type: string, component_type: number, value_length: number, } } | "PrefixSidMissingLabelIndex" | { "PrefixSidMalformedTlv": { tlv_type: number, reason: string, } } | { "PrefixSidTlvIgnoredForFamily": { tlv_type: number, afi: number, safi: number, } } | { "PrefixSidDuplicateTlv": { tlv_type: number, } } | { "PrefixSidMalformedSrv6ServiceTlv": { tlv_type: number, reason: string, } } | { "PrefixSidInvalidSidStructure": { reason: string, } } | { "PrefixSidIgnoredSidWithArguments": { endpoint_behavior: number, argument_length: number, } } | { "BierDuplicateSubDomain": { sub_domain: number, } } | { "BierEncapSubTlvIgnored": { sub_domain: number, sub_tlv_type: number, reason: string, } } | { "BierEncapSubTlvsIgnored": { sub_domain: number | null, sub_tlv_type: number, reason: string, } } | { "BierTlvIgnored": { sub_domain: number, reason: string, } } | { "BierDuplicateNexthopSubTlv": { sub_domain: number, } } | { "BierMissingEncapsulationSubTlv": { sub_domain: number, } } | "AigpMaxMetricValue" | { "NhcDuplicateCharacteristic": { code: number, } } | "NhcCharacteristicsOutOfOrder" | { "NhcNextHopLessNlri": { afi: number, safi: number, } } | "NhcLinkLocalNextHopWithoutBgpId" | { "NhcNextHopMismatch": { update_next_hop: Array<number>, nhc_next_hop: Array<number>, } } | { "NhcMalformedCharacteristic": { code: number, reason: string, } } | "NhcDuplicateBgpId" | "MessageHeaderConnectionNotSynchronized" | { "MessageHeaderLengthTooLarge": { length: number, } } | { "MessageHeaderLengthMismatch": { declared: number, actual: number, } } | { "DuplicateCapability": { capability_code: number, } } | { "MultipleCapabilitiesParameters": { parameter_count: number, } } | { "MultipleGracefulRestartCapabilities": { capability_count: number, } } | { "UnsupportedOptionalParameter": { parameter_type: number, } } | { "MalformedCapabilityValue": { capability_code: number, } } | { "As4PathConfedSegmentsDiscarded": { removed: number, } } | "NextHopWithMpReach" | "NextHopWithoutLegacyNlri" | { "BmpMissingRequiredTlv": { 
+/**
+ * "initiation" or "termination"
+ */
+message: string, tlv_type: number, } } | "BmpRouteMirroringNoTlvs" | "BmpRouteMirroringErroredPduWithoutBgpMessage" | "BmpStatsReportEmpty" | { "BgpsecPathMalformed": { 
+/**
+ * Human-readable description of the structural failure
+ */
+reason: string, } } | "BgpsecPathWithAsPath" | { "BgpsecUpdateMultiplePrefixes": { 
+/**
+ * Number of prefixes carried by the UPDATE
+ */
+prefix_count: number, } } | "BgpsecPrefixNotInMpReach" | { "BgpsecSignatureSegmentCountMismatch": { 
+/**
+ * Algorithm Suite Identifier of the mismatched Signature_Block
+ */
+algorithm_suite: number, 
+/**
+ * Number of Secure_Path Segments in the Secure_Path
+ */
+secure_path_segments: number, 
+/**
+ * Number of Signature Segments carried in the block
+ */
+signature_segments: number, } } | { "BgpsecSecurePathUnassignedFlags": { 
+/**
+ * Raw Flags octet of the first offending Secure_Path Segment
+ */
+flags: number, } } | "LlgrWithoutGracefulRestart" | { "InvalidShutdownCommunicationSubcode": { subcode: number, } } | { "ShutdownCommunicationMalformedLength": { declared: number, actual: number, } } | { "ShutdownCommunicationInvalidUtf8": { reason: string, } } | { "UnexpectedMessageTypeDataLength": { subcode: number, length: number, } } | { "TransportClassInvalidExtendedCommunity": { subtype: number, transitive: boolean, } } | "FlowSpecRedirectToIpv4Ignored" | "FlowSpecRedirectToIpv6Ignored" | "ClassfulTransportPrefixSidTransposition" | { "BmpStatsInvalidLength": { stat_type: number, stat_len: number, expected: number, } } | { "BmpStatsDuplicateGlobal": { stat_type: number, } } | { "BmpStatsDuplicateAfiSafi": { stat_type: number, afi: number, safi: number, } } | { "BmpStatsPeerTypeMismatch": { stat_type: number, } } | { "BmpStatsCountDiscrepancy": { global_stat_type: number, global_value: number, per_afi_sum: number, } } | { "BmpPeerUpInvalidVrTableNameLength": { info_len: number, } } | { "BmpPeerUpInvalidVrTableNameUtf8": { info_len: number, } } | "BmpLocalRibPeerUpMissingFourOctetAs" | "BmpLocalRibPeerUpMissingAddressFamily" | { "BmpLocalRibPeerDownInvalidReason": { reason: number, } } | "BmpLocallySourcedRouteNotLocalRib" | { "RouteRefreshOrfInvalidMaxLen": { orf_type: number, max_len: number, max_afi_len: number, } } | { "RouteRefreshOrfMalformed": { reason: string, } } | { "GeoPeerTableMixedNanCoordinates": { peer_index: number | null, } };

@@ -9,6 +9,8 @@ pub mod error;
 pub mod evpn;
 pub mod flowspec;
 pub mod linkstate;
+pub mod orf;
+pub mod prefix_sid;
 pub mod tunnel_encap;
 
 pub use attributes::*;
@@ -18,12 +20,15 @@ pub use error::*;
 pub use evpn::*;
 pub use flowspec::*;
 pub use linkstate::*;
+pub use orf::*;
+pub use prefix_sid::*;
 pub use tunnel_encap::*;
 
 use crate::models::network::*;
 use capabilities::{
     AddPathCapability, BgpCapabilityType, BgpExtendedMessageCapability, BgpRoleCapability,
-    ExtendedNextHopCapability, FourOctetAsCapability, GracefulRestartCapability,
+    BgpsecCapability, EnhancedRouteRefreshCapability, ExtendedNextHopCapability,
+    FourOctetAsCapability, GracefulRestartCapability, LongLivedGracefulRestartCapability,
     MultiprotocolExtensionsCapability, RouteRefreshCapability,
 };
 use num_enum::{IntoPrimitive, TryFromPrimitive};
@@ -101,6 +106,20 @@ impl BgpRouteRefreshMessage {
         Safi::try_from(self.safi).ok()
     }
 
+    /// Decode the ORF data carried in the trailing bytes of this
+    /// ROUTE-REFRESH message (RFC 5291 §4, RFC 5292 §3).
+    ///
+    /// Returns `Ok(None)` when the message carries no trailing ORF data. ORF
+    /// blocks of the modeled Address Prefix ORF type (64) have their entries
+    /// decoded; other ORF types keep their entry bytes in
+    /// [`RouteRefreshOrfBlock::raw_entries`].
+    pub fn orfs(&self) -> Result<Option<RouteRefreshOrf>, crate::error::ParserError> {
+        if self.subtype != 0 {
+            return Ok(None);
+        }
+        crate::models::bgp::orf::parse_route_refresh_orfs(&self.data, self.afi)
+    }
+
     /// RFC 7313 Section 5 validation findings for this message.
     ///
     /// A subtype other than 0-2 MUST be ignored (and SHOULD be logged) by a
@@ -126,7 +145,88 @@ impl BgpRouteRefreshMessage {
                 warnings.push(BgpValidationWarning::UnknownRouteRefreshSubtype { subtype });
             }
         }
+        // RFC 5292 §2: the Address Prefix ORF Maxlen must not exceed the host
+        // address length of the address family.
+        if self.subtype == 0 {
+            match self.orfs() {
+                Ok(Some(orfs)) => {
+                    let max_bits: Option<usize> = match self.afi {
+                        1 => Some(32),
+                        2 => Some(128),
+                        _ => None,
+                    };
+                    if let Some(max_bits) = max_bits {
+                        for block in &orfs.orf_blocks {
+                            for entry in &block.entries {
+                                if let RouteRefreshOrfValue::AddressPrefix {
+                                    min_len,
+                                    max_len,
+                                    ..
+                                } = &entry.value
+                                {
+                                    // Maxlen is bounded by the host length; a Minlen
+                                    // above it with Maxlen unspecified is equally
+                                    // impossible to match.
+                                    let offending = if *max_len != 0 {
+                                        Some(*max_len)
+                                    } else if *min_len != 0 {
+                                        Some(*min_len)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(len) = offending {
+                                        if usize::from(len) > max_bits {
+                                            warnings.push(
+                                            BgpValidationWarning::RouteRefreshOrfInvalidMaxLen {
+                                                orf_type: block.orf_type,
+                                                max_len: len,
+                                                max_afi_len: max_bits as u8,
+                                            },
+                                        );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                // An unmodeled AFI for the Address Prefix ORF is not malformed
+                // ORF data.
+                Err(crate::error::ParserError::Unsupported(_)) => {}
+                Err(error) => {
+                    warnings.push(BgpValidationWarning::RouteRefreshOrfMalformed {
+                        reason: error.to_string(),
+                    });
+                }
+            }
+        }
         warnings
+    }
+
+    /// Build the NOTIFICATION a conformant receiver sends for an invalid-length
+    /// BoRR/EoRR ROUTE-REFRESH message (RFC 7313 §5): error code 7 (ROUTE-REFRESH
+    /// Message Error), subcode 1 (Invalid Message Length), with the complete
+    /// 19-octet-header ROUTE-REFRESH message in the Data field.
+    ///
+    /// Returns `None` for a valid-length message or a subtype other than 1 or 2.
+    pub fn invalid_length_notification(&self) -> Option<BgpNotificationMessage> {
+        if !matches!(self.subtype, 1 | 2) || self.data.is_empty() {
+            return None;
+        }
+        let length = 19 + 4 + self.data.len();
+        let mut data = Vec::with_capacity(length);
+        data.extend_from_slice(&[0xFF; 16]);
+        data.extend_from_slice(&(length as u16).to_be_bytes());
+        data.push(BgpMessageType::ROUTE_REFRESH as u8);
+        data.extend_from_slice(&self.afi.to_be_bytes());
+        data.push(self.subtype);
+        data.push(self.safi);
+        data.extend_from_slice(&self.data);
+        Some(BgpNotificationMessage {
+            error: BgpError::RouteFreshError(RouteRefreshError::INVALID_MESSAGE_LENGTH),
+            data,
+        })
     }
 }
 
@@ -151,6 +251,17 @@ impl BgpRouteRefreshMessage {
 ///  |                                                               |
 ///  +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 /// ```
+/// A Graceful Restart capability is valid when decoded, or when it is a Raw
+/// capability with the RFC 4724 2-octet header plus 4-octet AFI/SAFI entries
+/// (unmodeled AFI/SAFI values stay Raw but are valid).
+fn capability_is_valid_graceful_restart(value: &CapabilityValue) -> bool {
+    match value {
+        CapabilityValue::GracefulRestart(_) => true,
+        CapabilityValue::Raw(data) => data.len() >= 2 && (data.len() - 2).is_multiple_of(4),
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BgpOpenMessage {
@@ -186,6 +297,49 @@ impl BgpOpenMessage {
     pub fn validation_warnings(&self) -> Vec<crate::error::BgpValidationWarning> {
         use crate::error::BgpValidationWarning;
         let mut warnings = Vec::new();
+        let mut peer_as_zero = self.asn.to_u32() == 0;
+        let mut capabilities_parameter_count = 0usize;
+        let mut capability_instances: Vec<(u8, &Capability)> = Vec::new();
+        let mut add_path_count = 0usize;
+        let mut roles: Vec<u8> = Vec::new();
+        let mut unsupported_params: Vec<u8> = Vec::new();
+        for param in &self.opt_params {
+            if param.param_type != 2 {
+                unsupported_params.push(param.param_type);
+            } else {
+                capabilities_parameter_count += 1;
+            }
+            if let ParamValue::Capacities(capabilities) = &param.param_value {
+                for capability in capabilities {
+                    let code: u8 = capability.ty.into();
+                    match code {
+                        65 => {
+                            if let CapabilityValue::FourOctetAs(cap) = &capability.value {
+                                if cap.asn == 0 {
+                                    peer_as_zero = true;
+                                }
+                            }
+                        }
+                        69 => add_path_count += 1,
+                        _ => {}
+                    }
+                    if param.param_type != 2 {
+                        continue;
+                    }
+                    capability_instances.push((code, capability));
+                    if code == 9 {
+                        match &capability.value {
+                            CapabilityValue::BgpRole(role) => roles.push(role.role as u8),
+                            // A code-9 capability whose value failed typed parsing is kept
+                            // raw; a one-octet value (e.g. unassigned role 5-255) still
+                            // carries a Role value for duplicate detection.
+                            CapabilityValue::Raw(bytes) if bytes.len() == 1 => roles.push(bytes[0]),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         if self.version != 4 {
             warnings.push(BgpValidationWarning::OpenUnsupportedVersion {
                 version: self.version,
@@ -193,21 +347,6 @@ impl BgpOpenMessage {
         }
         if self.bgp_identifier.is_unspecified() {
             warnings.push(BgpValidationWarning::OpenBgpIdentifierZero);
-        }
-        let mut peer_as_zero = self.asn.to_u32() == 0;
-        for param in &self.opt_params {
-            let ParamValue::Capacities(capabilities) = &param.param_value else {
-                continue;
-            };
-            for capability in capabilities {
-                if capability.ty == BgpCapabilityType::SUPPORT_FOR_4_OCTET_AS_NUMBER_CAPABILITY {
-                    if let CapabilityValue::FourOctetAs(cap) = &capability.value {
-                        if cap.asn == 0 {
-                            peer_as_zero = true;
-                        }
-                    }
-                }
-            }
         }
         if peer_as_zero {
             warnings.push(BgpValidationWarning::OpenMyAsZero);
@@ -217,40 +356,10 @@ impl BgpOpenMessage {
                 hold_time: self.hold_time,
             });
         }
-        let capability_count = self
-            .opt_params
-            .iter()
-            .filter_map(|param| match &param.param_value {
-                ParamValue::Capacities(capabilities) => Some(capabilities.as_slice()),
-                ParamValue::Raw(_) => None,
-            })
-            .flatten()
-            .filter(|capability| capability.ty == BgpCapabilityType::ADD_PATH_CAPABILITY)
-            .count();
-        if capability_count > 1 {
-            warnings.push(BgpValidationWarning::MultipleAddPathCapabilities { capability_count });
-        }
-        let mut roles: Vec<u8> = Vec::new();
-        for param in &self.opt_params {
-            if param.param_type != 2 {
-                continue;
-            }
-            let ParamValue::Capacities(capabilities) = &param.param_value else {
-                continue;
-            };
-            for capability in capabilities {
-                if capability.ty != BgpCapabilityType::BGP_ROLE {
-                    continue;
-                }
-                match &capability.value {
-                    CapabilityValue::BgpRole(role) => roles.push(role.role as u8),
-                    // A code-9 capability whose value failed typed parsing is kept
-                    // raw; a one-octet value (e.g. unassigned role 5-255) still
-                    // carries a Role value for duplicate detection.
-                    CapabilityValue::Raw(bytes) if bytes.len() == 1 => roles.push(bytes[0]),
-                    _ => {}
-                }
-            }
+        if add_path_count > 1 {
+            warnings.push(BgpValidationWarning::MultipleAddPathCapabilities {
+                capability_count: add_path_count,
+            });
         }
         if let Some(&first) = roles.first() {
             if roles.iter().all(|&role| role == first) {
@@ -261,7 +370,125 @@ impl BgpOpenMessage {
                 warnings.push(BgpValidationWarning::ConflictingRoleCapabilities { roles });
             }
         }
+        for parameter_type in unsupported_params {
+            warnings.push(BgpValidationWarning::UnsupportedOptionalParameter { parameter_type });
+        }
+        // RFC 4271bis §5.2.2.1: the Capabilities Optional Parameter MUST occur
+        // only once; receivers must accept multiple instances.
+        if capabilities_parameter_count > 1 {
+            warnings.push(BgpValidationWarning::MultipleCapabilitiesParameters {
+                parameter_count: capabilities_parameter_count,
+            });
+        }
+
+        // RFC 4271 §6.2 / RFC 4271bis §8.3: a recognized capability whose value
+        // failed typed decoding is retained raw and reported as malformed.
+        // Values the model does not support (for example an unmodeled AFI/SAFI)
+        // are not malformed and are not reported.
+        for (code, capability) in &capability_instances {
+            if let CapabilityValue::Raw(data) = &capability.value {
+                if capabilities::capability_raw_is_malformed(*code, data) {
+                    warnings.push(BgpValidationWarning::MalformedCapabilityValue {
+                        capability_code: *code,
+                    });
+                }
+            }
+        }
+
+        // RFC 4724 §3: at most one Graceful Restart capability (code 64).
+        let graceful_restart_count = capability_instances
+            .iter()
+            .filter(|(code, capability)| {
+                *code == u8::from(BgpCapabilityType::GRACEFUL_RESTART_CAPABILITY)
+                    && capability_is_valid_graceful_restart(&capability.value)
+            })
+            .count();
+        if graceful_restart_count > 1 {
+            warnings.push(BgpValidationWarning::MultipleGracefulRestartCapabilities {
+                capability_count: graceful_restart_count,
+            });
+        }
+
+        // RFC 9494 §3.1 / §4.1 / §4.5: an LLGR capability (code 71) without a
+        // Graceful Restart capability (code 64) MUST be disregarded.
+        let llgr_count = capability_instances
+            .iter()
+            .filter(|(code, _)| {
+                *code == u8::from(BgpCapabilityType::LONG_LIVED_GRACEFUL_RESTART_CAPABILITY)
+            })
+            .count();
+        if llgr_count > 0 && graceful_restart_count == 0 {
+            warnings.push(BgpValidationWarning::LlgrWithoutGracefulRestart);
+        }
+
+        // RFC 4271bis §5.2.2.1: identical capability instances (same code,
+        // length and value) SHOULD NOT be repeated. Codes 9, 64 and 69 have
+        // dedicated duplicate rules above and below.
+        let mut duplicate_reported: Vec<u8> = Vec::new();
+        for (index, (code, capability)) in capability_instances.iter().enumerate() {
+            if matches!(*code, 9 | 64 | 69) || duplicate_reported.contains(code) {
+                continue;
+            }
+            let repeated = capability_instances[..index]
+                .iter()
+                .any(|(other_code, other)| other_code == code && other.value == capability.value);
+            if repeated {
+                duplicate_reported.push(*code);
+                warnings.push(BgpValidationWarning::DuplicateCapability {
+                    capability_code: *code,
+                });
+            }
+        }
         warnings
+    }
+
+    /// Effective peer AS number per RFC 6793 §4.1: the AS number in the
+    /// 4-octet AS capability (code 65) value when present, otherwise the
+    /// 2-octet My AS field of the OPEN message.
+    pub fn effective_asn(&self) -> Asn {
+        for param in &self.opt_params {
+            if let ParamValue::Capacities(capabilities) = &param.param_value {
+                for capability in capabilities {
+                    if let CapabilityValue::FourOctetAs(capability) = &capability.value {
+                        return Asn::new_32bit(capability.asn);
+                    }
+                }
+            }
+        }
+        self.asn
+    }
+
+    /// Iterate over the capability instances carried by this OPEN message.
+    pub fn capabilities(&self) -> impl Iterator<Item = &Capability> {
+        self.opt_params
+            .iter()
+            .filter_map(|param| match &param.param_value {
+                ParamValue::Capacities(capabilities) => Some(capabilities.iter()),
+                ParamValue::Raw(_) => None,
+            })
+            .flatten()
+    }
+
+    /// The Long-Lived Graceful Restart capability when it is in effect.
+    ///
+    /// RFC 9494 §3.1, §4.1 and §4.5: an LLGR capability (code 71) received
+    /// without an accompanying Graceful Restart capability (code 64) MUST be
+    /// disregarded, as though it had not been received. Returns the first
+    /// decoded LLGR capability only when a code 64 capability is present.
+    pub fn long_lived_graceful_restart_capability(
+        &self,
+    ) -> Option<&LongLivedGracefulRestartCapability> {
+        let has_graceful_restart = self.capabilities().any(|cap| {
+            cap.ty == BgpCapabilityType::GRACEFUL_RESTART_CAPABILITY
+                && capability_is_valid_graceful_restart(&cap.value)
+        });
+        if !has_graceful_restart {
+            return None;
+        }
+        self.capabilities().find_map(|cap| match &cap.value {
+            CapabilityValue::LongLivedGracefulRestart(llgr) => Some(llgr),
+            _ => None,
+        })
     }
 }
 
@@ -300,6 +527,8 @@ pub enum CapabilityValue {
     MultiprotocolExtensions(MultiprotocolExtensionsCapability),
     /// Route Refresh capability - RFC 2918
     RouteRefresh(RouteRefreshCapability),
+    /// Enhanced Route Refresh capability - RFC 7313
+    EnhancedRouteRefresh(EnhancedRouteRefreshCapability),
     /// Extended Next Hop capability - RFC 8950, Section 3
     ExtendedNextHop(ExtendedNextHopCapability),
     /// Graceful Restart capability - RFC 4724
@@ -312,6 +541,10 @@ pub enum CapabilityValue {
     BgpRole(BgpRoleCapability),
     /// BGP Extended Message capability - RFC 8654
     BgpExtendedMessage(BgpExtendedMessageCapability),
+    /// BGPsec capability - RFC 8205 §2.1
+    Bgpsec(BgpsecCapability),
+    /// Long-Lived Graceful Restart capability - RFC 9494
+    LongLivedGracefulRestart(LongLivedGracefulRestartCapability),
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Eq)]
@@ -370,6 +603,195 @@ pub struct BgpNotificationMessage {
     pub data: Vec<u8>,
 }
 
+impl BgpNotificationMessage {
+    /// Decode the Data field of an Unsupported Capability NOTIFICATION (OPEN
+    /// Message Error code 2, subcode 7) as the list of Capability TLVs that
+    /// caused the notification (RFC 5492 §3, §5).
+    ///
+    /// Returns `Ok(None)` when this NOTIFICATION carries another error
+    /// code/subcode, and `Err` when the Data field is not a well-formed
+    /// capability list.
+    #[cfg(feature = "parser")]
+    pub fn unsupported_capabilities(
+        &self,
+    ) -> Result<Option<Vec<Capability>>, crate::error::ParserError> {
+        if self.error.get_codes() != (2, 7) {
+            return Ok(None);
+        }
+        let mut data = bytes::Bytes::from(self.data.clone());
+        let capabilities = crate::parser::bgp::messages::parse_capability_tlvs(&mut data)?;
+        if !data.is_empty() {
+            return Err(crate::error::ParserError::ParseError(format!(
+                "NOTIFICATION capability data has {} trailing byte(s)",
+                data.len()
+            )));
+        }
+        Ok(Some(capabilities))
+    }
+
+    /// Decode the RFC 9003 Shutdown Communication carried by a Cease
+    /// Administrative Shutdown (subcode 2) or Administrative Reset (subcode 4)
+    /// NOTIFICATION.
+    ///
+    /// Returns `None` when the NOTIFICATION is not one of those Cease subcodes
+    /// or carries no Data field. The Data field starts with the 8-bit Length
+    /// octet followed by the Shutdown Communication bytes; a declared length
+    /// longer than the bytes present is clamped so the raw payload stays
+    /// inspectable, and `validation_warnings()` reports the framing finding.
+    pub fn shutdown_communication(&self) -> Option<ShutdownCommunication> {
+        let (code, subcode) = self.error.get_codes();
+        if code != 6 || !matches!(subcode, 2 | 4) || self.data.is_empty() {
+            return None;
+        }
+        let declared = self.data[0] as usize;
+        let available = &self.data[1..];
+        let payload = &available[..declared.min(available.len())];
+        let text = std::str::from_utf8(payload).ok().map(str::to_string);
+        Some(ShutdownCommunication {
+            text,
+            raw: payload.to_vec(),
+        })
+    }
+
+    /// Decode the BGP NOTIFICATION encapsulated in a Cease Hard Reset
+    /// NOTIFICATION (RFC 8538 §5.2) as an inner `BgpNotificationMessage`.
+    ///
+    /// The Hard Reset Data field is the inner Error Code, Error Subcode and
+    /// remaining Data (RFC 8538 §3). Returns `None` when this is not a Cease
+    /// Hard Reset (subcode 9) with at least an inner code and subcode octet.
+    pub fn encapsulated_notification(&self) -> Option<BgpNotificationMessage> {
+        let (code, subcode) = self.error.get_codes();
+        if code != 6 || subcode != 9 || self.data.len() < 2 {
+            return None;
+        }
+        Some(BgpNotificationMessage {
+            error: BgpError::new(self.data[0], self.data[1]),
+            data: self.data[2..].to_vec(),
+        })
+    }
+
+    /// Decode the optional Address Family and Prefix Upper Bound carried in the
+    /// Data field of a Cease Maximum Number of Prefixes Reached NOTIFICATION
+    /// (subcode 1, RFC 4486 §4).
+    ///
+    /// Returns `None` when the error is not Cease subcode 1 or the Data field
+    /// is not the optional 7-octet `<AFI, SAFI, Prefix upper bound>` encoding.
+    pub fn max_prefixes_reached(&self) -> Option<MaxPrefixesReached> {
+        let (code, subcode) = self.error.get_codes();
+        if code != 6 || subcode != 1 || self.data.len() != 7 {
+            return None;
+        }
+        Some(MaxPrefixesReached {
+            afi: u16::from_be_bytes([self.data[0], self.data[1]]),
+            safi: self.data[2],
+            prefix_upper_bound: u32::from_be_bytes([
+                self.data[3],
+                self.data[4],
+                self.data[5],
+                self.data[6],
+            ]),
+        })
+    }
+
+    /// Decode the unexpected message type carried in the 1-octet Data field of
+    /// a Finite State Machine Error NOTIFICATION subcodes 1-3 (RFC 6608 §4).
+    ///
+    /// Returns `None` when the error is not such a NOTIFICATION, the Data field
+    /// is not exactly 1 octet, or the octet is not a known BGP message type.
+    pub fn unexpected_message_type(&self) -> Option<BgpMessageType> {
+        let (code, subcode) = self.error.get_codes();
+        if code != 5 || !matches!(subcode, 1..=3) || self.data.len() != 1 {
+            return None;
+        }
+        BgpMessageType::try_from(self.data[0]).ok()
+    }
+
+    /// Validation findings for this NOTIFICATION message: RFC 9003 Shutdown
+    /// Communication framing/encoding and RFC 6608 unexpected message Data
+    /// length.
+    pub fn validation_warnings(&self) -> Vec<crate::error::BgpValidationWarning> {
+        self.validation_warnings_nested(0)
+    }
+
+    fn validation_warnings_nested(&self, depth: u8) -> Vec<crate::error::BgpValidationWarning> {
+        use crate::error::BgpValidationWarning;
+        let mut warnings = Vec::new();
+        let (code, subcode) = self.error.get_codes();
+        if code == 5 && matches!(subcode, 1..=3) && self.data.len() != 1 {
+            warnings.push(BgpValidationWarning::UnexpectedMessageTypeDataLength {
+                subcode,
+                length: self.data.len(),
+            });
+        }
+        if code != 6 {
+            return warnings;
+        }
+        match subcode {
+            // RFC 9003: Administrative Shutdown / Administrative Reset may carry
+            // a Length octet followed by the UTF-8 Shutdown Communication.
+            2 | 4 => {
+                if let Some(&length_octet) = self.data.first() {
+                    let declared = length_octet as usize;
+                    let actual = self.data.len() - 1;
+                    if declared != actual {
+                        warnings.push(BgpValidationWarning::ShutdownCommunicationMalformedLength {
+                            declared: length_octet,
+                            actual,
+                        });
+                    }
+                    let payload = &self.data[1..1 + declared.min(actual)];
+                    if let Err(error) = std::str::from_utf8(payload) {
+                        warnings.push(BgpValidationWarning::ShutdownCommunicationInvalidUtf8 {
+                            reason: error.to_string(),
+                        });
+                    }
+                }
+            }
+            // Subcode 1 carries the RFC 4486 prefix-limit data.
+            1 => {}
+            // Subcode 9 carries the RFC 8538 encapsulated NOTIFICATION; validate
+            // it with the same rules, bounded so nested headers cannot recurse
+            // without limit.
+            9 => {
+                if depth < 3 {
+                    if let Some(inner) = self.encapsulated_notification() {
+                        warnings.extend(inner.validation_warnings_nested(depth + 1));
+                    }
+                }
+            }
+            _ if !self.data.is_empty() => {
+                warnings
+                    .push(BgpValidationWarning::InvalidShutdownCommunicationSubcode { subcode });
+            }
+            _ => {}
+        }
+        warnings
+    }
+}
+
+/// Shutdown Communication decoded from a Cease NOTIFICATION (RFC 9003).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ShutdownCommunication {
+    /// UTF-8 text when the payload is valid UTF-8; `None` for invalid UTF-8.
+    pub text: Option<String>,
+    /// Raw Shutdown Communication payload bytes as carried.
+    pub raw: Vec<u8>,
+}
+
+/// Optional Data field of a Cease Maximum Number of Prefixes Reached
+/// NOTIFICATION (RFC 4486 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MaxPrefixesReached {
+    /// Address Family Identifier
+    pub afi: u16,
+    /// Subsequent Address Family Identifier
+    pub safi: u8,
+    /// Prefix upper bound
+    pub prefix_upper_bound: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,11 +808,15 @@ mod tests {
 
     #[test]
     fn test_route_refresh_validation_warnings() {
-        // Normal refreshes carry no findings, with or without ORF data
+        // Normal refreshes without ORF data carry no findings
         assert!(route_refresh(0, vec![]).validation_warnings().is_empty());
-        assert!(route_refresh(0, vec![0x01])
-            .validation_warnings()
-            .is_empty());
+        // ORF data with only a When-to-refresh octet and no ORF block is malformed
+        assert!(matches!(
+            route_refresh(0, vec![0x01])
+                .validation_warnings()
+                .as_slice(),
+            [BgpValidationWarning::RouteRefreshOrfMalformed { .. }]
+        ));
 
         // BoRR/EoRR with an exactly 4-byte body are clean
         assert!(route_refresh(1, vec![]).validation_warnings().is_empty());

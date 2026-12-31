@@ -224,7 +224,9 @@ mod rfc_examples {
             0x00, 0x01, 0x23, 0x45, // Flow Label value (20-bit in 4-byte field)
         ];
 
-        let nlri = parse_flowspec_nlri(&data).unwrap();
+        let nlri = parse_flowspec_nlri_for_family(&data, Afi::Ipv6, Safi::FlowSpec)
+            .unwrap()
+            .nlri;
         assert_eq!(nlri.components.len(), 1);
 
         match &nlri.components[0] {
@@ -335,12 +337,12 @@ mod error_handling {
         // 12-bit wire length field: encoding it would corrupt the length byte
         // (e.g. 5000 = 0x1388 encodes as 0xF3 0x88, decoding back as 904).
         // 2500 numeric operators encode to 2 bytes each, plus the type byte.
-        let nlri = FlowSpecNlri::new(vec![FlowSpecComponent::Port(vec![
-            NumericOperator::equal_to(
-                80
-            );
-            2500
-        ])]);
+        let mut operators: Vec<NumericOperator> =
+            (0..2500).map(|_| NumericOperator::equal_to(80)).collect();
+        for operator in &mut operators[..2499] {
+            operator.end_of_list = false;
+        }
+        let nlri = FlowSpecNlri::new(vec![FlowSpecComponent::Port(operators)]);
         let err = encode_flowspec_nlri(&nlri).unwrap_err();
         assert_eq!(
             err,
@@ -352,12 +354,12 @@ mod error_handling {
         );
 
         // 2000 operators (4001 bytes) still fit within the 12-bit bound
-        let nlri = FlowSpecNlri::new(vec![FlowSpecComponent::Port(vec![
-            NumericOperator::equal_to(
-                80
-            );
-            2000
-        ])]);
+        let mut operators: Vec<NumericOperator> =
+            (0..2000).map(|_| NumericOperator::equal_to(80)).collect();
+        for operator in &mut operators[..1999] {
+            operator.end_of_list = false;
+        }
+        let nlri = FlowSpecNlri::new(vec![FlowSpecComponent::Port(operators)]);
         let encoded = encode_flowspec_nlri(&nlri).unwrap();
         let mut offset = 0;
         assert_eq!(parse_length(&encoded, &mut offset).unwrap(), 4001);
@@ -863,7 +865,7 @@ mod nlri_parsing_tests {
             (8, "ICMP Code"),
             (10, "Packet Length"),
             (11, "DSCP"),
-            (13, "Flow Label"),
+            // Type 13 (Flow Label) is IPv6-only; see test_ipv6_flow_label.
         ];
 
         for (component_type, description) in test_cases {
