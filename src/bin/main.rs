@@ -511,17 +511,26 @@ fn main() {
             std::process::exit(1);
         })
     });
-    if let Some(file) = &diagnostics_file {
-        if let Err(error) = file.set_len(0) {
-            eprintln!("Error truncating diagnostics output: {error}");
-            std::process::exit(1);
+    fn truncate_regular_file(file: &File, label: &str) {
+        match file.metadata() {
+            Ok(metadata) if metadata.is_file() => {
+                if let Err(error) = file.set_len(0) {
+                    eprintln!("Error truncating {label}: {error}");
+                    std::process::exit(1);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("Error inspecting {label}: {error}");
+                std::process::exit(1);
+            }
         }
     }
+    if let Some(file) = &diagnostics_file {
+        truncate_regular_file(file, "diagnostics output");
+    }
     if let Some(file) = &stats_file {
-        if let Err(error) = file.set_len(0) {
-            eprintln!("Error truncating diagnostics stats output: {error}");
-            std::process::exit(1);
-        }
+        truncate_regular_file(file, "diagnostics stats output");
     }
     let mut sinks: Vec<Arc<dyn DiagnosticSink>> = Vec::new();
     let diagnostics_sink = diagnostics_file.map(|file| {

@@ -631,7 +631,6 @@ fn stats_sink_counts_error_rows() {
     )));
 }
 
-#[cfg(feature = "oneio")]
 #[test]
 fn shared_stats_keeps_peer_tables_local_to_each_parser() {
     let stats = Arc::new(DiagnosticStats::new(Some("shared".to_string())));
@@ -666,6 +665,7 @@ fn shared_stats_keeps_peer_tables_local_to_each_parser() {
     }
 }
 
+#[cfg(feature = "oneio")]
 #[test]
 fn stats_sink_counts_legacy_table_dump_warnings_with_peer_context() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
