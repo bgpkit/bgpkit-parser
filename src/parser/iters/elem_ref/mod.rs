@@ -218,7 +218,10 @@ pub(crate) fn frame_body_record<R: Read>(
         let body = &parser.elem_view_state.body_buf[..body_len];
         match classify(&header, body) {
             RecordKind::PeerIndex => match parse_peer_index_vec(body) {
-                Ok(peers) => parser.elem_view_state.peers = Some(peers),
+                Ok(peers) => {
+                    parser.diagnostics.set_peer_table(&peers);
+                    parser.elem_view_state.peers = Some(peers);
+                }
                 Err(err) => {
                     let raw = parser
                         .core_dump

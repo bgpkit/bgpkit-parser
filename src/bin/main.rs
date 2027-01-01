@@ -268,12 +268,14 @@ impl DiagnosticSink for TeeSink {
         }
     }
 
-    fn observe_peer_table(
+    fn emit_record_with_peer_table(
         &self,
+        record: &MrtRecord,
+        diagnostics: &[ParserDiagnostic],
         peer_table: &std::collections::HashMap<u16, bgpkit_parser::models::Peer>,
     ) {
         for sink in &self.sinks {
-            sink.observe_peer_table(peer_table);
+            sink.emit_record_with_peer_table(record, diagnostics, peer_table);
         }
     }
 }
@@ -293,17 +295,37 @@ fn write_stats_output(stats: &DiagnosticStats, file: &File) -> Result<(), String
 }
 
 fn canonical_output_path(path: &Path) -> PathBuf {
-    if let Ok(path) = path.canonicalize() {
+    let mut resolved = path.to_path_buf();
+    for _ in 0..16 {
+        let Ok(metadata) = std::fs::symlink_metadata(&resolved) else {
+            break;
+        };
+        if !metadata.file_type().is_symlink() {
+            break;
+        }
+        let Ok(target) = std::fs::read_link(&resolved) else {
+            break;
+        };
+        resolved = if target.is_absolute() {
+            target
+        } else {
+            resolved
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(target)
+        };
+    }
+    if let Ok(path) = resolved.canonicalize() {
         return path;
     }
-    let parent = path
+    let parent = resolved
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let parent = parent
         .canonicalize()
         .unwrap_or_else(|_| parent.to_path_buf());
-    match path.file_name() {
+    match resolved.file_name() {
         Some(name) => parent.join(name),
         None => parent,
     }

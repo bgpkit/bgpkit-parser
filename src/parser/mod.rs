@@ -85,17 +85,19 @@ impl DiagnosticState {
             &record.message
         {
             self.peer_table = table.id_peer_map.clone();
-            if let Some(sink) = self.sink.as_ref() {
-                sink.observe_peer_table(&self.peer_table);
-            }
         }
+    }
+
+    pub(crate) fn set_peer_table(&mut self, peers: &[Peer]) {
+        self.peer_table = peers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, peer)| u16::try_from(index).ok().map(|index| (index, *peer)))
+            .collect();
     }
 
     pub(crate) fn set_sink(&mut self, sink: Option<Arc<dyn iters::DiagnosticSink>>) {
         self.sink = sink;
-        if let Some(sink) = self.sink.as_ref() {
-            sink.observe_peer_table(&self.peer_table);
-        }
     }
 
     pub(crate) fn build_record_diagnostics(
@@ -140,7 +142,7 @@ impl DiagnosticState {
 
     pub(crate) fn emit_record(&self, record: &MrtRecord, diagnostics: &[iters::ParserDiagnostic]) {
         if let Some(sink) = self.sink.as_ref() {
-            sink.emit_record(record, diagnostics);
+            sink.emit_record_with_peer_table(record, diagnostics, &self.peer_table);
         }
     }
 
@@ -189,9 +191,9 @@ impl DiagnosticState {
         body: &[u8],
         record_offset: u64,
     ) {
-        let Some(sink) = self.sink.as_ref() else {
+        if self.sink.is_none() {
             return;
-        };
+        }
         let diagnostics = self.build_record_diagnostics(record, header, body);
         // `record_offset` equals stream_offset at the record boundary; use the
         // explicit argument so callers that captured it before state changes
@@ -205,9 +207,9 @@ impl DiagnosticState {
                     diagnostic
                 })
                 .collect::<Vec<_>>();
-            sink.emit_record(record, &diagnostics);
+            self.emit_record(record, &diagnostics);
         } else {
-            sink.emit_record(record, &diagnostics);
+            self.emit_record(record, &diagnostics);
         }
     }
 }

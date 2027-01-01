@@ -121,10 +121,17 @@ pub trait DiagnosticSink: Send + Sync {
         }
     }
 
-    /// Called when a TABLE_DUMP_V2 PeerIndexTable is observed or a sink is
-    /// attached mid-stream, so stats can keep peer resolution aligned with
-    /// the owning parser.
-    fn observe_peer_table(&self, _peer_table: &HashMap<u16, Peer>) {}
+    /// Record-level callback with the owning parser's current TABLE_DUMP_V2
+    /// peer table, so stats can resolve RIB entry peers per parser without
+    /// sharing mutable peer-table state across parsers.
+    fn emit_record_with_peer_table(
+        &self,
+        record: &MrtRecord,
+        diagnostics: &[ParserDiagnostic],
+        _peer_table: &HashMap<u16, Peer>,
+    ) {
+        self.emit_record(record, diagnostics);
+    }
 }
 
 /// Counting unit for diagnostic statistics: one BGP message type or one RIB entry.
@@ -206,7 +213,6 @@ struct StatWarningAgg {
 
 #[derive(Debug, Default)]
 struct DiagnosticStatsInner {
-    peer_table: HashMap<u16, Peer>,
     totals: BTreeMap<StatBaseKey, u64>,
     warnings: BTreeMap<StatWarningKey, StatWarningAgg>,
     errors: BTreeMap<&'static str, u64>,
@@ -385,10 +391,6 @@ fn record_totals_for(record: &MrtRecord) -> Vec<RecordTotal> {
 }
 
 impl DiagnosticSink for DiagnosticStats {
-    fn observe_peer_table(&self, peer_table: &HashMap<u16, Peer>) {
-        self.lock().peer_table = peer_table.clone();
-    }
-
     fn emit(&self, diagnostic: &ParserDiagnostic) {
         if diagnostic.severity != DiagnosticSeverity::Error {
             return;
@@ -398,12 +400,16 @@ impl DiagnosticSink for DiagnosticStats {
     }
 
     fn emit_record(&self, record: &MrtRecord, diagnostics: &[ParserDiagnostic]) {
+        self.emit_record_with_peer_table(record, diagnostics, &HashMap::new());
+    }
+
+    fn emit_record_with_peer_table(
+        &self,
+        record: &MrtRecord,
+        diagnostics: &[ParserDiagnostic],
+        peer_table: &HashMap<u16, Peer>,
+    ) {
         let mut inner = self.lock();
-        if let MrtMessage::TableDumpV2Message(TableDumpV2Message::PeerIndexTable(table)) =
-            &record.message
-        {
-            inner.peer_table = table.id_peer_map.clone();
-        }
         let record_type = Some(record.common_header.entry_type as u16);
         let record_subtype = Some(record.common_header.entry_subtype);
         let mut totals = record_totals_for(record);
@@ -411,7 +417,7 @@ impl DiagnosticSink for DiagnosticStats {
             match &record.message {
                 MrtMessage::TableDumpV2Message(TableDumpV2Message::RibAfi(rib)) => {
                     for entry in &rib.rib_entries {
-                        let peer = inner.peer_table.get(&entry.peer_index);
+                        let peer = peer_table.get(&entry.peer_index);
                         totals.push((
                             DiagnosticUnit::RibEntry,
                             peer.map(|peer| peer.peer_asn.to_u32()),
@@ -422,7 +428,7 @@ impl DiagnosticSink for DiagnosticStats {
                 }
                 MrtMessage::TableDumpV2Message(TableDumpV2Message::RibGeneric(rib)) => {
                     for entry in &rib.rib_entries {
-                        let peer = inner.peer_table.get(&entry.peer_index);
+                        let peer = peer_table.get(&entry.peer_index);
                         totals.push((
                             DiagnosticUnit::RibEntry,
                             peer.map(|peer| peer.peer_asn.to_u32()),
@@ -451,6 +457,9 @@ impl DiagnosticSink for DiagnosticStats {
         let mut local: BTreeMap<StatWarningKey, LocalWarningEntities> = BTreeMap::new();
         let record_unit = unit_for_record(record);
         for diagnostic in diagnostics {
+            if diagnostic.severity != DiagnosticSeverity::Warning {
+                continue;
+            }
             let action = match &diagnostic.details {
                 Some(DiagnosticDetails::Validation { action, .. }) => *action,
                 _ => ValidationAction::None,
@@ -608,20 +617,22 @@ impl<R: Read> DiagnosticIterator<R> {
                 diagnostics,
                 ..
             } => {
-                let diagnostics = if record_offset == self.parser.diagnostics.stream_offset {
-                    diagnostics.clone()
-                } else {
-                    diagnostics
-                        .iter()
-                        .cloned()
-                        .map(|mut diagnostic| {
-                            diagnostic.record_offset = record_offset;
-                            diagnostic.byte_offset = record_offset;
-                            diagnostic
-                        })
-                        .collect()
-                };
-                self.parser.diagnostics.emit_record(record, &diagnostics);
+                if self.parser.has_diagnostic_sink() {
+                    let diagnostics = if record_offset == self.parser.diagnostics.stream_offset {
+                        diagnostics.clone()
+                    } else {
+                        diagnostics
+                            .iter()
+                            .cloned()
+                            .map(|mut diagnostic| {
+                                diagnostic.record_offset = record_offset;
+                                diagnostic.byte_offset = record_offset;
+                                diagnostic
+                            })
+                            .collect()
+                    };
+                    self.parser.diagnostics.emit_record(record, &diagnostics);
+                }
                 self.parser
                     .diagnostics
                     .advance(raw.total_bytes_len() as u64);
