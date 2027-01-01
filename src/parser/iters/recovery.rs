@@ -257,6 +257,7 @@ impl<R: Read> Iterator for RecoveringRecordIterator<R> {
                 Ok(record) => {
                     // Emit diagnostics before filtering: the stream covers every
                     // decoded physical record, independent of element filters.
+                    self.diagnostics.observe_record(&record);
                     self.diagnostics.emit_warnings(
                         &record,
                         &header,

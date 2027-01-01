@@ -587,6 +587,7 @@ fn rfc9793_4_21_diagnostic_iterator_reports_bier_attribute_discard() {
             record,
             raw,
             warnings,
+            ..
         } => {
             let w = warnings
                 .iter()

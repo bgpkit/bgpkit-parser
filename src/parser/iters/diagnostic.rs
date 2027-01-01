@@ -17,8 +17,10 @@ use crate::parser::mrt::dissect::{dissect_mrt_bytes, dissect_mrt_record};
 use crate::parser::mrt::mrt_record::{chunk_mrt_record_with_context, raw_record_uses_zebra_compat};
 use crate::parser::mrt::RawMrtRecord;
 use crate::parser::BgpkitParser;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
+use std::net::IpAddr;
+use std::sync::Mutex;
 
 /// Severity of one parser diagnostic. The schema is shared by both levels;
 /// warnings never change parser control flow, errors follow the iterator's
@@ -67,6 +69,18 @@ pub struct ParserDiagnostic {
     pub record_type: Option<u16>,
     /// MRT entry subtype code.
     pub record_subtype: Option<u16>,
+    /// Peer ASN when the finding belongs to a BGP4MP/BGP/RIB entry context.
+    pub peer_asn: Option<u32>,
+    /// Peer IP address when the finding belongs to a BGP4MP/BGP/RIB entry context.
+    pub peer_ip: Option<IpAddr>,
+    /// TABLE_DUMP_V2 peer index; resolved peer fields are set when the peer table is present.
+    pub peer_index: Option<u16>,
+    /// 0-based RIB entry/batch index inside the record; `None` for UPDATE/OPEN messages.
+    pub entry_index: Option<u32>,
+    /// Prefix carried by the RIB record or batch entry.
+    pub prefix: Option<NetworkPrefix>,
+    /// Embedded BGP message type for message-carrying records.
+    pub message_type: Option<BgpMessageType>,
     /// Structured payload; `None` for errors.
     pub details: Option<DiagnosticDetails>,
 }
@@ -92,6 +106,375 @@ pub trait DiagnosticSink: Send + Sync {
     fn accepts(&self, _severity: DiagnosticSeverity) -> bool {
         true
     }
+
+    /// Called once per parsed MRT record with all diagnostics belonging to it
+    /// and the parser-local TABLE_DUMP_V2 peer table (for resolving RIB peer
+    /// indexes without shared mutable state). Implementations that only
+    /// implement `emit` keep the previous per-event behavior through the
+    /// default forwarding loop.
+    fn emit_record(
+        &self,
+        _record: &MrtRecord,
+        diagnostics: &[ParserDiagnostic],
+        _peer_table: &HashMap<u16, Peer>,
+    ) {
+        for diagnostic in diagnostics {
+            if self.accepts(diagnostic.severity) {
+                self.emit(diagnostic);
+            }
+        }
+    }
+}
+
+/// Counting unit for diagnostic statistics: one BGP message type or one RIB entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+#[non_exhaustive]
+pub enum DiagnosticUnit {
+    Update,
+    Open,
+    Notification,
+    Keepalive,
+    RouteRefresh,
+    RibEntry,
+    StateChange,
+    Other,
+}
+
+/// One JSON-serializable row of aggregated MRT diagnostic statistics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(tag = "kind", rename_all = "snake_case"))]
+#[non_exhaustive]
+pub enum DiagnosticStatRow {
+    Total {
+        source: Option<String>,
+        unit: DiagnosticUnit,
+        peer_asn: Option<u32>,
+        peer_ip: Option<IpAddr>,
+        peer_index: Option<u16>,
+        record_type: Option<u16>,
+        record_subtype: Option<u16>,
+        total: u64,
+    },
+    Warning {
+        source: Option<String>,
+        unit: DiagnosticUnit,
+        peer_asn: Option<u32>,
+        peer_ip: Option<IpAddr>,
+        peer_index: Option<u16>,
+        record_type: Option<u16>,
+        record_subtype: Option<u16>,
+        code: &'static str,
+        action: ValidationAction,
+        severity: DiagnosticSeverity,
+        warnings: u64,
+        affected: u64,
+        total: u64,
+    },
+    Error {
+        source: Option<String>,
+        code: &'static str,
+        count: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct StatBaseKey {
+    unit: DiagnosticUnit,
+    peer_asn: Option<u32>,
+    peer_ip: Option<IpAddr>,
+    peer_index: Option<u16>,
+    record_type: Option<u16>,
+    record_subtype: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct StatWarningKey {
+    base: StatBaseKey,
+    code: &'static str,
+    action: ValidationAction,
+}
+
+#[derive(Debug, Default)]
+struct StatWarningAgg {
+    warnings: u64,
+    affected: u64,
+}
+
+#[derive(Debug, Default)]
+struct DiagnosticStatsInner {
+    totals: BTreeMap<StatBaseKey, u64>,
+    warnings: BTreeMap<StatWarningKey, StatWarningAgg>,
+    errors: BTreeMap<&'static str, u64>,
+}
+
+/// Aggregated MRT diagnostic statistics suitable for a sink attached to a
+/// parser. `emit_record` counts every decoded message/RIB entry (including
+/// clean ones) so warning rates have a real denominator; `emit` counts
+/// error diagnostics.
+#[derive(Debug)]
+pub struct DiagnosticStats {
+    source: Option<String>,
+    inner: Mutex<DiagnosticStatsInner>,
+}
+
+impl Default for DiagnosticStats {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl DiagnosticStats {
+    pub fn new(source: Option<String>) -> Self {
+        Self {
+            source,
+            inner: Mutex::new(DiagnosticStatsInner::default()),
+        }
+    }
+
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DiagnosticStatsInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Build normalized JSON-serializable rows from the accumulated stats.
+    pub fn rows(&self) -> Vec<DiagnosticStatRow> {
+        let inner = self.lock();
+        let source = self.source.clone();
+        let mut rows = Vec::new();
+        for (key, total) in &inner.totals {
+            rows.push(DiagnosticStatRow::Total {
+                source: source.clone(),
+                unit: key.unit,
+                peer_asn: key.peer_asn,
+                peer_ip: key.peer_ip,
+                peer_index: key.peer_index,
+                record_type: key.record_type,
+                record_subtype: key.record_subtype,
+                total: *total,
+            });
+        }
+        for (key, agg) in &inner.warnings {
+            rows.push(DiagnosticStatRow::Warning {
+                source: source.clone(),
+                unit: key.base.unit,
+                peer_asn: key.base.peer_asn,
+                peer_ip: key.base.peer_ip,
+                peer_index: key.base.peer_index,
+                record_type: key.base.record_type,
+                record_subtype: key.base.record_subtype,
+                code: key.code,
+                action: key.action,
+                severity: DiagnosticSeverity::Warning,
+                warnings: agg.warnings,
+                affected: agg.affected,
+                total: inner.totals.get(&key.base).copied().unwrap_or(0),
+            });
+        }
+        for (code, count) in &inner.errors {
+            rows.push(DiagnosticStatRow::Error {
+                source: source.clone(),
+                code,
+                count: *count,
+            });
+        }
+        rows
+    }
+}
+
+fn unit_for_message_type(message_type: BgpMessageType) -> DiagnosticUnit {
+    match message_type {
+        BgpMessageType::OPEN => DiagnosticUnit::Open,
+        BgpMessageType::UPDATE => DiagnosticUnit::Update,
+        BgpMessageType::NOTIFICATION => DiagnosticUnit::Notification,
+        BgpMessageType::KEEPALIVE => DiagnosticUnit::Keepalive,
+        BgpMessageType::ROUTE_REFRESH => DiagnosticUnit::RouteRefresh,
+    }
+}
+
+fn unit_for_record(record: &MrtRecord) -> DiagnosticUnit {
+    match &record.message {
+        MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(message)) => {
+            unit_for_message_type(message.bgp_message.msg_type())
+        }
+        MrtMessage::Bgp4Mp(Bgp4MpEnum::StateChange(_)) => DiagnosticUnit::StateChange,
+        MrtMessage::LegacyBgp(LegacyBgp::Message(message)) => {
+            unit_for_message_type(message.bgp_message.msg_type())
+        }
+        MrtMessage::LegacyBgp(LegacyBgp::StateChange(_)) => DiagnosticUnit::StateChange,
+        MrtMessage::TableDumpMessage(_)
+        | MrtMessage::TableDumpMessageBatch(_)
+        | MrtMessage::TableDumpV2Message(TableDumpV2Message::RibAfi(_))
+        | MrtMessage::TableDumpV2Message(TableDumpV2Message::RibGeneric(_)) => {
+            DiagnosticUnit::RibEntry
+        }
+        _ => DiagnosticUnit::Other,
+    }
+}
+
+type RecordTotal = (DiagnosticUnit, Option<u32>, Option<IpAddr>, Option<u16>);
+type LocalWarningEntities = (u64, HashSet<(Option<u32>, Option<NetworkPrefix>)>);
+
+fn record_totals_for(record: &MrtRecord) -> Vec<RecordTotal> {
+    match &record.message {
+        MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(message)) => vec![(
+            unit_for_message_type(message.bgp_message.msg_type()),
+            Some(message.peer_asn.to_u32()),
+            Some(message.peer_ip),
+            None,
+        )],
+        MrtMessage::Bgp4Mp(Bgp4MpEnum::StateChange(message)) => vec![(
+            DiagnosticUnit::StateChange,
+            Some(message.peer_asn.to_u32()),
+            Some(message.peer_ip),
+            None,
+        )],
+        MrtMessage::LegacyBgp(LegacyBgp::Message(message)) => vec![(
+            unit_for_message_type(message.bgp_message.msg_type()),
+            Some(message.peer_asn.to_u32()),
+            Some(message.peer_ip),
+            None,
+        )],
+        MrtMessage::LegacyBgp(LegacyBgp::StateChange(message)) => vec![(
+            DiagnosticUnit::StateChange,
+            Some(message.peer_asn.to_u32()),
+            Some(message.peer_ip),
+            None,
+        )],
+        MrtMessage::TableDumpMessage(message) => vec![(
+            DiagnosticUnit::RibEntry,
+            Some(message.peer_asn.to_u32()),
+            Some(message.peer_ip),
+            None,
+        )],
+        MrtMessage::TableDumpMessageBatch(messages) => messages
+            .iter()
+            .map(|message| {
+                (
+                    DiagnosticUnit::RibEntry,
+                    Some(message.peer_asn.to_u32()),
+                    Some(message.peer_ip),
+                    None,
+                )
+            })
+            .collect(),
+        MrtMessage::TableDumpV2Message(TableDumpV2Message::GeoPeerTable(table)) => {
+            let mut totals = vec![(DiagnosticUnit::Other, None, None, None)];
+            for (index, geo) in table.geo_peers.iter().enumerate() {
+                totals.push((
+                    DiagnosticUnit::Other,
+                    Some(geo.peer.peer_asn.to_u32()),
+                    Some(geo.peer.peer_ip),
+                    u16::try_from(index).ok(),
+                ));
+            }
+            totals
+        }
+        _ => Vec::new(),
+    }
+}
+
+impl DiagnosticSink for DiagnosticStats {
+    fn emit(&self, diagnostic: &ParserDiagnostic) {
+        if diagnostic.severity != DiagnosticSeverity::Error {
+            return;
+        }
+        let mut inner = self.lock();
+        *inner.errors.entry(diagnostic.code).or_default() += 1;
+    }
+
+    fn emit_record(
+        &self,
+        record: &MrtRecord,
+        diagnostics: &[ParserDiagnostic],
+        peer_table: &HashMap<u16, Peer>,
+    ) {
+        let mut inner = self.lock();
+        let record_type = Some(record.common_header.entry_type as u16);
+        let record_subtype = Some(record.common_header.entry_subtype);
+        let mut totals = record_totals_for(record);
+        if totals.is_empty() {
+            match &record.message {
+                MrtMessage::TableDumpV2Message(TableDumpV2Message::RibAfi(rib)) => {
+                    for entry in &rib.rib_entries {
+                        let peer = peer_table.get(&entry.peer_index);
+                        totals.push((
+                            DiagnosticUnit::RibEntry,
+                            peer.map(|peer| peer.peer_asn.to_u32()),
+                            peer.map(|peer| peer.peer_ip),
+                            Some(entry.peer_index),
+                        ));
+                    }
+                }
+                MrtMessage::TableDumpV2Message(TableDumpV2Message::RibGeneric(rib)) => {
+                    for entry in &rib.rib_entries {
+                        let peer = peer_table.get(&entry.peer_index);
+                        totals.push((
+                            DiagnosticUnit::RibEntry,
+                            peer.map(|peer| peer.peer_asn.to_u32()),
+                            peer.map(|peer| peer.peer_ip),
+                            Some(entry.peer_index),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (unit, peer_asn, peer_ip, peer_index) in totals {
+            let key = StatBaseKey {
+                unit,
+                peer_asn,
+                peer_ip,
+                peer_index,
+                record_type,
+                record_subtype,
+            };
+            *inner.totals.entry(key).or_default() += 1;
+        }
+        if diagnostics.is_empty() {
+            return;
+        }
+        let mut local: BTreeMap<StatWarningKey, LocalWarningEntities> = BTreeMap::new();
+        let record_unit = unit_for_record(record);
+        for diagnostic in diagnostics {
+            if diagnostic.severity != DiagnosticSeverity::Warning {
+                continue;
+            }
+            let action = match &diagnostic.details {
+                Some(DiagnosticDetails::Validation { action, .. }) => *action,
+                _ => ValidationAction::None,
+            };
+            let base = StatBaseKey {
+                unit: record_unit,
+                peer_asn: diagnostic.peer_asn,
+                peer_ip: diagnostic.peer_ip,
+                peer_index: diagnostic.peer_index,
+                record_type: diagnostic.record_type.or(record_type),
+                record_subtype: diagnostic.record_subtype.or(record_subtype),
+            };
+            let key = StatWarningKey {
+                base,
+                code: diagnostic.code,
+                action,
+            };
+            let entry = local.entry(key).or_default();
+            entry.0 += 1;
+            entry.1.insert((diagnostic.entry_index, diagnostic.prefix));
+        }
+        for (key, (warnings, entities)) in local {
+            let entry = inner.warnings.entry(key).or_default();
+            entry.warnings += warnings;
+            entry.affected += entities.len() as u64;
+        }
+    }
 }
 
 /// A record-level parsing outcome for malformed-data investigation.
@@ -100,6 +483,7 @@ pub trait DiagnosticSink: Send + Sync {
 pub enum DiagnosticEvent {
     /// A parsed record, with its raw bytes and any recoverable validation
     /// findings. An empty `warnings` vector means the record parsed clean.
+    #[non_exhaustive]
     Record {
         /// The parsed MRT record.
         record: MrtRecord,
@@ -107,6 +491,8 @@ pub enum DiagnosticEvent {
         raw: RawMrtRecord,
         /// RFC 7606 validation findings in record traversal order.
         warnings: Vec<BgpValidationWarning>,
+        /// Structured diagnostics with peer/entry context for message linkage.
+        diagnostics: Vec<ParserDiagnostic>,
     },
     /// A record that could not be fully parsed.
     ParseError {
@@ -196,22 +582,51 @@ impl<R: Read> DiagnosticIterator<R> {
             self.parser.warn_zebra_compat_once();
         }
 
-        let warnings = record_validation_warnings_with_raw(&record, &raw_record);
+        self.parser.diagnostics.observe_record(&record);
+        let diagnostics = self.parser.diagnostics.build_record_diagnostics(
+            &record,
+            &raw_record.common_header,
+            &raw_record.message_bytes,
+        );
+        let warnings = diagnostics
+            .iter()
+            .filter_map(|diagnostic| match &diagnostic.details {
+                Some(DiagnosticDetails::Validation { warning, .. }) => Some(warning.clone()),
+                _ => None,
+            })
+            .collect();
         Some(DiagnosticEvent::Record {
             record,
             raw: raw_record,
             warnings,
+            diagnostics,
         })
     }
 
     fn emit_event_diagnostics(&mut self, event: &DiagnosticEvent, record_offset: u64) {
         match event {
-            DiagnosticEvent::Record { raw, warnings, .. } => {
-                self.parser.diagnostics.emit_warning_values(
-                    warnings,
-                    &raw.common_header,
-                    record_offset,
-                );
+            DiagnosticEvent::Record {
+                record,
+                raw,
+                diagnostics,
+                ..
+            } => {
+                if self.parser.has_diagnostic_sink() {
+                    let diagnostics = if record_offset == self.parser.diagnostics.stream_offset {
+                        diagnostics.clone()
+                    } else {
+                        diagnostics
+                            .iter()
+                            .cloned()
+                            .map(|mut diagnostic| {
+                                diagnostic.record_offset = record_offset;
+                                diagnostic.byte_offset = record_offset;
+                                diagnostic
+                            })
+                            .collect()
+                    };
+                    self.parser.diagnostics.emit_record(record, &diagnostics);
+                }
                 self.parser
                     .diagnostics
                     .advance(raw.total_bytes_len() as u64);
@@ -252,6 +667,7 @@ impl<R: Read> Iterator for DiagnosticIterator<R> {
 #[non_exhaustive]
 pub enum DissectedDiagnosticEvent {
     /// A parsed record with its dissection tree and spanned warnings.
+    #[non_exhaustive]
     Record {
         /// The parsed MRT record.
         record: MrtRecord,
@@ -261,6 +677,8 @@ pub enum DissectedDiagnosticEvent {
         warnings: Vec<SpannedWarning>,
         /// Wireshark-style field tree over the whole record.
         tree: DissectionNode,
+        /// Structured diagnostics with peer/entry context.
+        diagnostics: Vec<ParserDiagnostic>,
     },
     /// A record that could not be fully parsed; `partial` shows how far the
     /// structure could be walked.
@@ -292,14 +710,27 @@ impl<R: Read> Iterator for DissectingDiagnosticIterator<R> {
                 record,
                 raw,
                 warnings,
+                mut diagnostics,
             } => {
                 let tree = dissect_mrt_record(&raw);
                 let warnings = span_record_warnings(&warnings, &tree);
-                self.inner.parser.diagnostics.emit_spanned_warnings(
-                    &warnings,
-                    &raw.common_header,
-                    record_start,
-                );
+                if diagnostics.len() == warnings.len() {
+                    for (diagnostic, spanned) in diagnostics.iter_mut().zip(&warnings) {
+                        diagnostic.byte_offset =
+                            record_start.saturating_add(u64::from(spanned.span.offset));
+                        diagnostic.byte_length = Some(spanned.span.length);
+                        diagnostic.record_offset = record_start;
+                    }
+                } else {
+                    for diagnostic in &mut diagnostics {
+                        diagnostic.record_offset = record_start;
+                        diagnostic.byte_offset = record_start;
+                    }
+                }
+                self.inner
+                    .parser
+                    .diagnostics
+                    .emit_record(&record, &diagnostics);
                 self.inner
                     .parser
                     .diagnostics
@@ -309,6 +740,7 @@ impl<R: Read> Iterator for DissectingDiagnosticIterator<R> {
                     raw,
                     warnings,
                     tree,
+                    diagnostics,
                 })
             }
             DiagnosticEvent::ParseError {
@@ -382,6 +814,201 @@ pub fn record_validation_warnings_with_body(
         }
     }
     warnings
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DiagnosticOccurrence {
+    pub warning: BgpValidationWarning,
+    pub peer_asn: Option<u32>,
+    pub peer_ip: Option<IpAddr>,
+    pub peer_index: Option<u16>,
+    pub entry_index: Option<u32>,
+    pub prefix: Option<NetworkPrefix>,
+    pub message_type: Option<BgpMessageType>,
+}
+
+#[derive(Clone, Copy)]
+struct OccurrenceContext {
+    peer_asn: Option<u32>,
+    peer_ip: Option<IpAddr>,
+    peer_index: Option<u16>,
+    entry_index: Option<u32>,
+    prefix: Option<NetworkPrefix>,
+    message_type: Option<BgpMessageType>,
+}
+
+fn extend_occurrences(
+    output: &mut Vec<DiagnosticOccurrence>,
+    warnings: impl IntoIterator<Item = BgpValidationWarning>,
+    context: OccurrenceContext,
+) {
+    for warning in warnings {
+        output.push(DiagnosticOccurrence {
+            warning,
+            peer_asn: context.peer_asn,
+            peer_ip: context.peer_ip,
+            peer_index: context.peer_index,
+            entry_index: context.entry_index,
+            prefix: context.prefix,
+            message_type: context.message_type,
+        });
+    }
+}
+
+/// Collect warnings with their message/entry and peer context for diagnostics
+/// export, stats, and message linkage.
+pub(crate) fn collect_record_diagnostics_occurrences(
+    record: &MrtRecord,
+    header: &CommonHeader,
+    body: &[u8],
+    peer_table: &HashMap<u16, Peer>,
+) -> Vec<DiagnosticOccurrence> {
+    let mut output = Vec::new();
+    match &record.message {
+        MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(message)) => {
+            let context = OccurrenceContext {
+                peer_asn: Some(message.peer_asn.to_u32()),
+                peer_ip: Some(message.peer_ip),
+                peer_index: None,
+                entry_index: None,
+                prefix: None,
+                message_type: Some(message.bgp_message.msg_type()),
+            };
+            let mut warnings = update_warnings(&message.bgp_message);
+            if !matches!(message.bgp_message, BgpMessage::Update(_)) {
+                if let Some(mut bgp_bytes) = bgp_message_bytes_from_body(header, body) {
+                    if let Ok((_, _, header_warnings)) =
+                        crate::parser::bgp::messages::read_bgp_message_header_with_warnings_quiet(
+                            &mut bgp_bytes,
+                        )
+                    {
+                        let mut all = header_warnings;
+                        all.append(&mut warnings);
+                        warnings = all;
+                    }
+                }
+            }
+            extend_occurrences(&mut output, warnings, context);
+        }
+        MrtMessage::Bgp4Mp(Bgp4MpEnum::StateChange(_)) => {}
+        MrtMessage::LegacyBgp(LegacyBgp::Message(message)) => {
+            let context = OccurrenceContext {
+                peer_asn: Some(message.peer_asn.to_u32()),
+                peer_ip: Some(message.peer_ip),
+                peer_index: None,
+                entry_index: None,
+                prefix: None,
+                message_type: Some(message.bgp_message.msg_type()),
+            };
+            extend_occurrences(&mut output, update_warnings(&message.bgp_message), context);
+        }
+        MrtMessage::LegacyBgp(LegacyBgp::StateChange(_)) => {}
+        MrtMessage::TableDumpMessage(message) => {
+            let context = OccurrenceContext {
+                peer_asn: Some(message.peer_asn.to_u32()),
+                peer_ip: Some(message.peer_ip),
+                peer_index: None,
+                entry_index: None,
+                prefix: Some(message.prefix),
+                message_type: None,
+            };
+            extend_occurrences(
+                &mut output,
+                message.attributes.validation_warnings().iter().cloned(),
+                context,
+            );
+        }
+        MrtMessage::TableDumpMessageBatch(messages) => {
+            for (entry_index, message) in messages.iter().enumerate() {
+                let context = OccurrenceContext {
+                    peer_asn: Some(message.peer_asn.to_u32()),
+                    peer_ip: Some(message.peer_ip),
+                    peer_index: None,
+                    entry_index: Some(entry_index as u32),
+                    prefix: Some(message.prefix),
+                    message_type: None,
+                };
+                extend_occurrences(
+                    &mut output,
+                    message.attributes.validation_warnings().iter().cloned(),
+                    context,
+                );
+            }
+        }
+        MrtMessage::TableDumpV2Message(TableDumpV2Message::RibAfi(rib)) => {
+            for (entry_index, entry) in rib.rib_entries.iter().enumerate() {
+                let peer = peer_table.get(&entry.peer_index);
+                let context = OccurrenceContext {
+                    peer_asn: peer.map(|peer| peer.peer_asn.to_u32()),
+                    peer_ip: peer.map(|peer| peer.peer_ip),
+                    peer_index: Some(entry.peer_index),
+                    entry_index: Some(entry_index as u32),
+                    prefix: Some({
+                        let mut prefix = rib.prefix;
+                        prefix.path_id = entry.path_id.or(rib.prefix.path_id);
+                        prefix
+                    }),
+                    message_type: None,
+                };
+                extend_occurrences(
+                    &mut output,
+                    entry.attributes.validation_warnings().iter().cloned(),
+                    context,
+                );
+            }
+        }
+        MrtMessage::TableDumpV2Message(TableDumpV2Message::RibGeneric(rib)) => {
+            for (entry_index, entry) in rib.rib_entries.iter().enumerate() {
+                let peer = peer_table.get(&entry.peer_index);
+                let context = OccurrenceContext {
+                    peer_asn: peer.map(|peer| peer.peer_asn.to_u32()),
+                    peer_ip: peer.map(|peer| peer.peer_ip),
+                    peer_index: Some(entry.peer_index),
+                    entry_index: Some(entry_index as u32),
+                    prefix: Some({
+                        let mut prefix = rib.nlri;
+                        prefix.path_id = entry.path_id.or(rib.nlri.path_id);
+                        prefix
+                    }),
+                    message_type: None,
+                };
+                extend_occurrences(
+                    &mut output,
+                    entry.attributes.validation_warnings().iter().cloned(),
+                    context,
+                );
+            }
+        }
+        MrtMessage::TableDumpV2Message(TableDumpV2Message::GeoPeerTable(table)) => {
+            for warning in table.validation_warnings() {
+                let geo_peer = match &warning {
+                    BgpValidationWarning::GeoPeerTableMixedNanCoordinates {
+                        peer_index: Some(index),
+                    } => table.geo_peers.get(*index).map(|geo| (*index, geo.peer)),
+                    _ => None,
+                };
+                let context = OccurrenceContext {
+                    peer_asn: geo_peer.map(|(_, peer)| peer.peer_asn.to_u32()),
+                    peer_ip: geo_peer.map(|(_, peer)| peer.peer_ip),
+                    peer_index: geo_peer.and_then(|(index, _)| u16::try_from(index).ok()),
+                    entry_index: None,
+                    prefix: None,
+                    message_type: None,
+                };
+                output.push(DiagnosticOccurrence {
+                    warning,
+                    peer_asn: context.peer_asn,
+                    peer_ip: context.peer_ip,
+                    peer_index: context.peer_index,
+                    entry_index: context.entry_index,
+                    prefix: context.prefix,
+                    message_type: context.message_type,
+                });
+            }
+        }
+        _ => {}
+    }
+    output
 }
 
 /// Collect the RFC 7606 validation findings of an MRT record.
@@ -931,6 +1558,7 @@ mod tests {
                 record,
                 warnings,
                 raw,
+                ..
             } => {
                 assert!(matches!(record.message, MrtMessage::Bgp4Mp(_)));
                 assert!(warnings.iter().any(|warning| {

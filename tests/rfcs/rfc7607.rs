@@ -55,6 +55,7 @@ fn rfc7607_2_4_diagnostic_iterator_flags_open_my_as_zero_and_keeps_raw_bytes() {
             record,
             raw,
             warnings,
+            ..
         } => {
             assert_eq!(warnings, vec![BgpValidationWarning::OpenMyAsZero]);
             assert_eq!(warnings[0].action(), ValidationAction::SessionReset);

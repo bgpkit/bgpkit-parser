@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use bgpkit_parser::render::text::Style;
 use bgpkit_parser::{
-    BgpElem, BgpkitParser, DiagnosticSink, Elementor, ParserDiagnostic, RecoveryConfig,
-    RecoveryEvent, RecoveryGap,
+    BgpElem, BgpkitParser, DiagnosticSeverity, DiagnosticSink, DiagnosticStats, Elementor,
+    MrtRecord, ParserDiagnostic, RecoveryConfig, RecoveryEvent, RecoveryGap,
 };
 use clap::{Parser, ValueEnum};
 use ipnet::IpNet;
@@ -115,6 +115,10 @@ struct Opts {
     /// Write MRT parse diagnostics (warnings and errors) as JSON Lines
     #[clap(long, value_name = "PATH")]
     diagnostics_json: Option<PathBuf>,
+
+    /// Write aggregated MRT diagnostic statistics as JSON Lines
+    #[clap(long, value_name = "PATH")]
+    diagnostics_stats: Option<PathBuf>,
 
     #[clap(flatten)]
     filters: Filters,
@@ -241,15 +245,81 @@ impl DiagnosticSink for JsonLinesSink {
     }
 }
 
+struct TeeSink {
+    sinks: Vec<Arc<dyn DiagnosticSink>>,
+}
+
+impl DiagnosticSink for TeeSink {
+    fn emit(&self, diagnostic: &ParserDiagnostic) {
+        for sink in &self.sinks {
+            if sink.accepts(diagnostic.severity) {
+                sink.emit(diagnostic);
+            }
+        }
+    }
+
+    fn accepts(&self, severity: DiagnosticSeverity) -> bool {
+        self.sinks.iter().any(|sink| sink.accepts(severity))
+    }
+
+    fn emit_record(
+        &self,
+        record: &MrtRecord,
+        diagnostics: &[ParserDiagnostic],
+        peer_table: &std::collections::HashMap<u16, bgpkit_parser::models::Peer>,
+    ) {
+        for sink in &self.sinks {
+            sink.emit_record(record, diagnostics, peer_table);
+        }
+    }
+}
+
+fn write_stats_output(stats: &DiagnosticStats, file: &File) -> Result<(), String> {
+    let mut writer = BufWriter::new(file);
+    for row in stats.rows() {
+        serde_json::to_writer(&mut writer, &row)
+            .map_err(|error| format!("write diagnostics stats: {error}"))?;
+        writer
+            .write_all(b"\n")
+            .map_err(|error| format!("write diagnostics stats: {error}"))?;
+    }
+    writer
+        .flush()
+        .map_err(|error| format!("write diagnostics stats: {error}"))
+}
+
 fn canonical_output_path(path: &Path) -> PathBuf {
-    if let Ok(path) = path.canonicalize() {
+    let mut resolved = path.to_path_buf();
+    for _ in 0..64 {
+        let Ok(metadata) = std::fs::symlink_metadata(&resolved) else {
+            break;
+        };
+        if !metadata.file_type().is_symlink() {
+            break;
+        }
+        let Ok(target) = std::fs::read_link(&resolved) else {
+            break;
+        };
+        resolved = if target.is_absolute() {
+            target
+        } else {
+            resolved
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(target)
+        };
+    }
+    if let Ok(path) = resolved.canonicalize() {
         return path;
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = resolved
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let parent = parent
         .canonicalize()
         .unwrap_or_else(|_| parent.to_path_buf());
-    match path.file_name() {
+    match resolved.file_name() {
         Some(name) => parent.join(name),
         None => parent,
     }
@@ -395,27 +465,89 @@ fn main() {
         }
     }
 
-    let diagnostics_sink = if let Some(path) = opts.diagnostics_json.as_ref() {
+    let diagnostics_json_path = opts.diagnostics_json.as_ref();
+    let diagnostics_stats_path = opts.diagnostics_stats.as_ref();
+    if let Some(path) = diagnostics_json_path {
         if same_file(path, &opts.file_path) {
             eprintln!("Error: --diagnostics-json output must not overwrite the input file");
             std::process::exit(1);
         }
-        let file = match File::create(path) {
-            Ok(file) => file,
+    }
+    if let Some(path) = diagnostics_stats_path {
+        if same_file(path, &opts.file_path) {
+            eprintln!("Error: --diagnostics-stats output must not overwrite the input file");
+            std::process::exit(1);
+        }
+    }
+    if let (Some(json_path), Some(stats_path)) = (diagnostics_json_path, diagnostics_stats_path) {
+        if same_file(json_path, stats_path) {
+            eprintln!("Error: --diagnostics-json and --diagnostics-stats must use different paths");
+            std::process::exit(1);
+        }
+    }
+    fn open_output_file(path: &Path) -> Result<File, std::io::Error> {
+        use std::fs::OpenOptions;
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+    }
+    let diagnostics_file = diagnostics_json_path.map(|path| {
+        open_output_file(path).unwrap_or_else(|error| {
+            eprintln!(
+                "Error creating diagnostics output {}: {error}",
+                path.display()
+            );
+            std::process::exit(1);
+        })
+    });
+    let stats_file = diagnostics_stats_path.map(|path| {
+        open_output_file(path).unwrap_or_else(|error| {
+            eprintln!(
+                "Error creating diagnostics stats output {}: {error}",
+                path.display()
+            );
+            std::process::exit(1);
+        })
+    });
+    fn truncate_regular_file(file: &File, label: &str) {
+        match file.metadata() {
+            Ok(metadata) if metadata.is_file() => {
+                if let Err(error) = file.set_len(0) {
+                    eprintln!("Error truncating {label}: {error}");
+                    std::process::exit(1);
+                }
+            }
+            Ok(_) => {}
             Err(error) => {
-                eprintln!(
-                    "Error creating diagnostics output {}: {error}",
-                    path.display()
-                );
+                eprintln!("Error inspecting {label}: {error}");
                 std::process::exit(1);
             }
-        };
+        }
+    }
+    if let Some(file) = &diagnostics_file {
+        truncate_regular_file(file, "diagnostics output");
+    }
+    if let Some(file) = &stats_file {
+        truncate_regular_file(file, "diagnostics stats output");
+    }
+    let mut sinks: Vec<Arc<dyn DiagnosticSink>> = Vec::new();
+    let diagnostics_sink = diagnostics_file.map(|file| {
         let sink = Arc::new(JsonLinesSink::new(file));
-        parser = parser.with_diagnostic_sink(sink.clone() as Arc<dyn DiagnosticSink>);
-        Some(sink)
-    } else {
-        None
-    };
+        sinks.push(sink.clone() as Arc<dyn DiagnosticSink>);
+        sink
+    });
+    let stats_output = stats_file.map(|file| {
+        let stats = Arc::new(DiagnosticStats::new(Some(
+            opts.file_path.to_string_lossy().into_owned(),
+        )));
+        sinks.push(stats.clone() as Arc<dyn DiagnosticSink>);
+        (stats, file)
+    });
+    if !sinks.is_empty() {
+        parser = parser.with_diagnostic_sink(Arc::new(TeeSink { sinks }));
+    }
 
     // Counting elements only, with no filters and no recovery, does not need an owned element per
     // entry: the borrowed view counts the same elements without decoding an attribute. A parser the
@@ -491,14 +623,25 @@ fn main() {
     let diagnostics_result = diagnostics_sink
         .as_ref()
         .map_or(Ok(()), |sink| sink.finish());
+    let stats_result = stats_output
+        .as_ref()
+        .map_or(Ok(()), |(stats, file)| write_stats_output(stats, file));
+    let mut final_error: Option<String> = None;
     if let Err(error) = result {
-        eprintln!("{error}");
-        if let Err(diag_error) = diagnostics_result {
-            eprintln!("{diag_error}");
-        }
-        std::process::exit(1);
+        final_error = Some(error);
     }
-    if let Err(error) = diagnostics_result {
+    for extra in [diagnostics_result, stats_result] {
+        if let Err(error) = extra {
+            match final_error {
+                Some(ref mut existing) => {
+                    existing.push('\n');
+                    existing.push_str(&error);
+                }
+                None => final_error = Some(error),
+            }
+        }
+    }
+    if let Some(error) = final_error {
         eprintln!("{error}");
         std::process::exit(1);
     }

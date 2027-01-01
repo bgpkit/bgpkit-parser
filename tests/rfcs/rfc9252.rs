@@ -1155,6 +1155,7 @@ fn rfc9252_7_62_diagnostic_iterator_reports_malformed_srv6_tlv() {
             record,
             raw,
             warnings,
+            ..
         } => {
             let w = warnings
                 .iter()

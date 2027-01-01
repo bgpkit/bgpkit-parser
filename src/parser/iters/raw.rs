@@ -140,6 +140,7 @@ impl<R: Read> FilteredRawRecordIterator<R> {
                     continue;
                 }
             };
+            parser.diagnostics.observe_record(&record);
             parser.emit_diagnostic_warnings(&record, &header, &raw.message_bytes, record_start);
             parser.advance_diagnostics_consumed(consumed);
             if used_zebra {
