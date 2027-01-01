@@ -753,13 +753,17 @@ const fn same_family(prefix_1: &IpNet, prefix_2: &IpNet) -> bool {
 }
 
 fn prefix_match(match_prefix: &IpNet, input_prefix: &IpNet, t: &PrefixMatchType) -> bool {
-    let exact = input_prefix.eq(match_prefix);
+    // Overlapping prefixes compare networks, not the trailing bits kept from
+    // the wire, so canonicalize both before testing containment.
+    let match_prefix = match_prefix.trunc();
+    let input_prefix = input_prefix.trunc();
+    let exact = input_prefix.eq(&match_prefix);
     match t {
         PrefixMatchType::Exact => exact,
         PrefixMatchType::IncludeSuper => {
             if exact {
                 exact
-            } else if !same_family(match_prefix, input_prefix) {
+            } else if !same_family(&match_prefix, &input_prefix) {
                 false
             } else {
                 match_prefix.addr() >= input_prefix.addr()
@@ -769,7 +773,7 @@ fn prefix_match(match_prefix: &IpNet, input_prefix: &IpNet, t: &PrefixMatchType)
         PrefixMatchType::IncludeSub => {
             if exact {
                 exact
-            } else if !same_family(match_prefix, input_prefix) {
+            } else if !same_family(&match_prefix, &input_prefix) {
                 false
             } else {
                 match_prefix.addr() <= input_prefix.addr()
@@ -779,7 +783,7 @@ fn prefix_match(match_prefix: &IpNet, input_prefix: &IpNet, t: &PrefixMatchType)
         PrefixMatchType::IncludeSuperSub => {
             if exact {
                 exact
-            } else if !same_family(match_prefix, input_prefix) {
+            } else if !same_family(&match_prefix, &input_prefix) {
                 false
             } else {
                 (match_prefix.addr() >= input_prefix.addr()
@@ -1390,6 +1394,28 @@ mod tests {
             &PrefixMatchType::IncludeSuperSub
         ));
         assert!(!prefix_match(&p1, &p2, &PrefixMatchType::IncludeSuperSub));
+    }
+
+    #[test]
+    fn test_prefix_match_ignores_host_bits() {
+        let dirty = IpNet::from_str("10.0.15.0/20").unwrap();
+        let clean = IpNet::from_str("10.0.0.0/20").unwrap();
+
+        for kind in [
+            PrefixMatchType::Exact,
+            PrefixMatchType::IncludeSuper,
+            PrefixMatchType::IncludeSub,
+            PrefixMatchType::IncludeSuperSub,
+        ] {
+            assert!(prefix_match(&clean, &dirty, &kind));
+            assert!(prefix_match(&dirty, &clean, &kind));
+            assert!(prefix_match(&dirty, &dirty, &kind));
+        }
+        assert!(!prefix_match(
+            &clean,
+            &IpNet::from_str("10.0.16.0/20").unwrap(),
+            &PrefixMatchType::IncludeSuperSub
+        ));
     }
 
     #[test]
