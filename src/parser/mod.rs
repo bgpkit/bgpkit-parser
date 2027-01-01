@@ -142,7 +142,7 @@ impl DiagnosticState {
 
     pub(crate) fn emit_record(&self, record: &MrtRecord, diagnostics: &[iters::ParserDiagnostic]) {
         if let Some(sink) = self.sink.as_ref() {
-            sink.emit_record_with_peer_table(record, diagnostics, &self.peer_table);
+            sink.emit_record(record, diagnostics, &self.peer_table);
         }
     }
 

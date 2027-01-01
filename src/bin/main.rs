@@ -262,20 +262,14 @@ impl DiagnosticSink for TeeSink {
         self.sinks.iter().any(|sink| sink.accepts(severity))
     }
 
-    fn emit_record(&self, record: &MrtRecord, diagnostics: &[ParserDiagnostic]) {
-        for sink in &self.sinks {
-            sink.emit_record(record, diagnostics);
-        }
-    }
-
-    fn emit_record_with_peer_table(
+    fn emit_record(
         &self,
         record: &MrtRecord,
         diagnostics: &[ParserDiagnostic],
         peer_table: &std::collections::HashMap<u16, bgpkit_parser::models::Peer>,
     ) {
         for sink in &self.sinks {
-            sink.emit_record_with_peer_table(record, diagnostics, peer_table);
+            sink.emit_record(record, diagnostics, peer_table);
         }
     }
 }
@@ -296,7 +290,7 @@ fn write_stats_output(stats: &DiagnosticStats, file: &File) -> Result<(), String
 
 fn canonical_output_path(path: &Path) -> PathBuf {
     let mut resolved = path.to_path_buf();
-    for _ in 0..16 {
+    for _ in 0..64 {
         let Ok(metadata) = std::fs::symlink_metadata(&resolved) else {
             break;
         };
@@ -491,43 +485,57 @@ fn main() {
             std::process::exit(1);
         }
     }
+    fn open_output_file(path: &Path) -> Result<File, std::io::Error> {
+        use std::fs::OpenOptions;
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+    }
+    let diagnostics_file = diagnostics_json_path.map(|path| {
+        open_output_file(path).unwrap_or_else(|error| {
+            eprintln!(
+                "Error creating diagnostics output {}: {error}",
+                path.display()
+            );
+            std::process::exit(1);
+        })
+    });
+    let stats_file = diagnostics_stats_path.map(|path| {
+        open_output_file(path).unwrap_or_else(|error| {
+            eprintln!(
+                "Error creating diagnostics stats output {}: {error}",
+                path.display()
+            );
+            std::process::exit(1);
+        })
+    });
+    if let Some(file) = &diagnostics_file {
+        if let Err(error) = file.set_len(0) {
+            eprintln!("Error truncating diagnostics output: {error}");
+            std::process::exit(1);
+        }
+    }
+    if let Some(file) = &stats_file {
+        if let Err(error) = file.set_len(0) {
+            eprintln!("Error truncating diagnostics stats output: {error}");
+            std::process::exit(1);
+        }
+    }
     let mut sinks: Vec<Arc<dyn DiagnosticSink>> = Vec::new();
-    let diagnostics_sink = if let Some(path) = diagnostics_json_path {
-        let file = match File::create(path) {
-            Ok(file) => file,
-            Err(error) => {
-                eprintln!(
-                    "Error creating diagnostics output {}: {error}",
-                    path.display()
-                );
-                std::process::exit(1);
-            }
-        };
+    let diagnostics_sink = diagnostics_file.map(|file| {
         let sink = Arc::new(JsonLinesSink::new(file));
         sinks.push(sink.clone() as Arc<dyn DiagnosticSink>);
-        Some(sink)
-    } else {
-        None
-    };
-    let stats_output = if let Some(path) = diagnostics_stats_path {
-        let file = match File::create(path) {
-            Ok(file) => file,
-            Err(error) => {
-                eprintln!(
-                    "Error creating diagnostics stats output {}: {error}",
-                    path.display()
-                );
-                std::process::exit(1);
-            }
-        };
+        sink
+    });
+    let stats_output = stats_file.map(|file| {
         let stats = Arc::new(DiagnosticStats::new(Some(
             opts.file_path.to_string_lossy().into_owned(),
         )));
         sinks.push(stats.clone() as Arc<dyn DiagnosticSink>);
-        Some((stats, file))
-    } else {
-        None
-    };
+        (stats, file)
+    });
     if !sinks.is_empty() {
         parser = parser.with_diagnostic_sink(Arc::new(TeeSink { sinks }));
     }

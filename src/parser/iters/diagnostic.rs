@@ -107,30 +107,22 @@ pub trait DiagnosticSink: Send + Sync {
         true
     }
 
-    /// Called once per parsed MRT record with all diagnostics belonging to it.
-    ///
-    /// Implementations that only implement `emit` keep the previous per-event
-    /// behavior through the default forwarding loop. Stats or message-linked
-    /// consumers override this to see clean records and the owning record
-    /// together with its diagnostics.
-    fn emit_record(&self, _record: &MrtRecord, diagnostics: &[ParserDiagnostic]) {
+    /// Called once per parsed MRT record with all diagnostics belonging to it
+    /// and the parser-local TABLE_DUMP_V2 peer table (for resolving RIB peer
+    /// indexes without shared mutable state). Implementations that only
+    /// implement `emit` keep the previous per-event behavior through the
+    /// default forwarding loop.
+    fn emit_record(
+        &self,
+        _record: &MrtRecord,
+        diagnostics: &[ParserDiagnostic],
+        _peer_table: &HashMap<u16, Peer>,
+    ) {
         for diagnostic in diagnostics {
             if self.accepts(diagnostic.severity) {
                 self.emit(diagnostic);
             }
         }
-    }
-
-    /// Record-level callback with the owning parser's current TABLE_DUMP_V2
-    /// peer table, so stats can resolve RIB entry peers per parser without
-    /// sharing mutable peer-table state across parsers.
-    fn emit_record_with_peer_table(
-        &self,
-        record: &MrtRecord,
-        diagnostics: &[ParserDiagnostic],
-        _peer_table: &HashMap<u16, Peer>,
-    ) {
-        self.emit_record(record, diagnostics);
     }
 }
 
@@ -399,11 +391,7 @@ impl DiagnosticSink for DiagnosticStats {
         *inner.errors.entry(diagnostic.code).or_default() += 1;
     }
 
-    fn emit_record(&self, record: &MrtRecord, diagnostics: &[ParserDiagnostic]) {
-        self.emit_record_with_peer_table(record, diagnostics, &HashMap::new());
-    }
-
-    fn emit_record_with_peer_table(
+    fn emit_record(
         &self,
         record: &MrtRecord,
         diagnostics: &[ParserDiagnostic],
@@ -594,13 +582,19 @@ impl<R: Read> DiagnosticIterator<R> {
             self.parser.warn_zebra_compat_once();
         }
 
-        let warnings = record_validation_warnings_with_raw(&record, &raw_record);
         self.parser.diagnostics.observe_record(&record);
         let diagnostics = self.parser.diagnostics.build_record_diagnostics(
             &record,
             &raw_record.common_header,
             &raw_record.message_bytes,
         );
+        let warnings = diagnostics
+            .iter()
+            .filter_map(|diagnostic| match &diagnostic.details {
+                Some(DiagnosticDetails::Validation { warning, .. }) => Some(warning.clone()),
+                _ => None,
+            })
+            .collect();
         Some(DiagnosticEvent::Record {
             record,
             raw: raw_record,

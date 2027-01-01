@@ -372,12 +372,16 @@ fn lean_diagnostic_iterator_emits_once_to_sink() {
 }
 
 fn rib_afi_warning_wire() -> Vec<u8> {
+    rib_afi_warning_wire_for(64501, Ipv4Addr::new(198, 51, 100, 1))
+}
+
+fn rib_afi_warning_wire_for(asn: u32, peer_ip: Ipv4Addr) -> Vec<u8> {
     let mut peer_table = PeerIndexTable::default();
     peer_table
         .add_peer(Peer::new(
             Ipv4Addr::new(192, 0, 2, 1),
-            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-            Asn::new_32bit(64501),
+            IpAddr::V4(peer_ip),
+            Asn::new_32bit(asn),
         ))
         .unwrap();
     let mut wire = MrtRecord {
@@ -579,7 +583,12 @@ impl DiagnosticSink for RecordCountingSink {
         severity != DiagnosticSeverity::Warning || self.accepts_warning.load(Ordering::Relaxed)
     }
 
-    fn emit_record(&self, _record: &MrtRecord, diagnostics: &[ParserDiagnostic]) {
+    fn emit_record(
+        &self,
+        _record: &MrtRecord,
+        diagnostics: &[ParserDiagnostic],
+        _peer_table: &std::collections::HashMap<u16, Peer>,
+    ) {
         self.records.fetch_add(1, Ordering::Relaxed);
         if self.accepts(DiagnosticSeverity::Warning) {
             self.warnings
@@ -620,6 +629,41 @@ fn stats_sink_counts_error_rows() {
             ..
         }
     )));
+}
+
+#[cfg(feature = "oneio")]
+#[test]
+fn shared_stats_keeps_peer_tables_local_to_each_parser() {
+    let stats = Arc::new(DiagnosticStats::new(Some("shared".to_string())));
+    for (asn, ip) in [
+        (64501, Ipv4Addr::new(198, 51, 100, 1)),
+        (64503, Ipv4Addr::new(198, 51, 100, 3)),
+    ] {
+        let parser = BgpkitParser::from_reader(Cursor::new(rib_afi_warning_wire_for(asn, ip)))
+            .with_diagnostic_sink(stats.clone());
+        assert_eq!(parser.into_record_iter().count(), 2);
+    }
+    let rows = stats.rows();
+    for asn in [64501, 64503] {
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            bgpkit_parser::DiagnosticStatRow::Total {
+                peer_asn: Some(found),
+                unit: DiagnosticUnit::RibEntry,
+                total: 1,
+                ..
+            } if *found == asn
+        )));
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            bgpkit_parser::DiagnosticStatRow::Warning {
+                peer_asn: Some(found),
+                unit: DiagnosticUnit::RibEntry,
+                total: 1,
+                ..
+            } if *found == asn
+        )));
+    }
 }
 
 #[test]
@@ -715,6 +759,7 @@ fn stats_sink_counts_update_warnings_per_peer() {
     assert_eq!(warning, Some((ValidationAction::TreatAsWithdraw, 1, 1, 2)));
 }
 
+#[cfg(feature = "oneio")]
 #[test]
 fn stats_sink_counts_rib_entries_per_resolved_peer() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
