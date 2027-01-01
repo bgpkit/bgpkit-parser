@@ -11,7 +11,7 @@
 //! For full Wireshark-style field trees on every record, upgrade the
 //! iterator with [`DiagnosticIterator::with_dissection`].
 
-use crate::error::{BgpValidationWarning, ParserError};
+use crate::error::{BgpValidationWarning, ParserError, ValidationAction};
 use crate::models::*;
 use crate::parser::mrt::dissect::{dissect_mrt_bytes, dissect_mrt_record};
 use crate::parser::mrt::mrt_record::{chunk_mrt_record_with_context, raw_record_uses_zebra_compat};
@@ -19,6 +19,80 @@ use crate::parser::mrt::RawMrtRecord;
 use crate::parser::BgpkitParser;
 use std::collections::HashMap;
 use std::io::Read;
+
+/// Severity of one parser diagnostic. The schema is shared by both levels;
+/// warnings never change parser control flow, errors follow the iterator's
+/// existing recovery/termination policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum DiagnosticSeverity {
+    Warning,
+    Error,
+}
+
+impl std::fmt::Display for DiagnosticSeverity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DiagnosticSeverity::Warning => "warning",
+            DiagnosticSeverity::Error => "error",
+        })
+    }
+}
+
+/// One machine-readable MRT parsing diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[non_exhaustive]
+pub struct ParserDiagnostic {
+    pub severity: DiagnosticSeverity,
+    /// Stable machine code: `BgpValidationWarning::code()` for warnings,
+    /// `ParserError::code()` for errors.
+    pub code: &'static str,
+    /// Human-readable Display text; not a machine matching key.
+    pub message: String,
+    /// Input label (path/URL, or `with_diagnostic_source` value); never opened.
+    pub file: Option<String>,
+    /// 0-based record parsing attempt index (filters included, EOF excluded).
+    pub record_index: u64,
+    /// Absolute offset of the record start in the decompressed MRT stream.
+    pub record_offset: u64,
+    /// Absolute offset of the finding; equals `record_offset` without a span.
+    pub byte_offset: u64,
+    /// Span length when available; `None` for record-level findings.
+    pub byte_length: Option<u32>,
+    /// MRT common-header timestamp in Unix seconds, when the header parsed.
+    pub timestamp: Option<u32>,
+    /// MRT entry type code (e.g. 13 = TABLE_DUMP_V2, 16 = BGP4MP).
+    pub record_type: Option<u16>,
+    /// MRT entry subtype code.
+    pub record_subtype: Option<u16>,
+    /// Structured payload; `None` for errors.
+    pub details: Option<DiagnosticDetails>,
+}
+
+/// Structured warning payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(tag = "kind", rename_all = "snake_case"))]
+#[non_exhaustive]
+pub enum DiagnosticDetails {
+    Validation {
+        action: ValidationAction,
+        warning: BgpValidationWarning,
+    },
+}
+
+/// Callback-style sink attached to a parser. `emit` runs synchronously on the
+/// parsing thread; implementations own their error state and can filter by
+/// overriding `accepts`.
+pub trait DiagnosticSink: Send + Sync {
+    fn emit(&self, diagnostic: &ParserDiagnostic);
+
+    fn accepts(&self, _severity: DiagnosticSeverity) -> bool {
+        true
+    }
+}
 
 /// A record-level parsing outcome for malformed-data investigation.
 #[derive(Debug)]
@@ -76,10 +150,10 @@ impl<R> DiagnosticIterator<R> {
     }
 }
 
-impl<R: Read> Iterator for DiagnosticIterator<R> {
-    type Item = DiagnosticEvent;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl<R: Read> DiagnosticIterator<R> {
+    /// Produce the next event without emitting to the sink. Shared by the lean
+    /// and dissecting iterators so each diagnostic is emitted exactly once.
+    fn next_raw_event(&mut self) -> Option<DiagnosticEvent> {
         // Text dumps have no MRT record boundary or raw MRT representation.
         if self.terminated || self.parser.text_dump_iter.is_some() {
             return None;
@@ -129,6 +203,45 @@ impl<R: Read> Iterator for DiagnosticIterator<R> {
             warnings,
         })
     }
+
+    fn emit_event_diagnostics(&mut self, event: &DiagnosticEvent, record_offset: u64) {
+        match event {
+            DiagnosticEvent::Record { raw, warnings, .. } => {
+                self.parser.diagnostics.emit_warning_values(
+                    warnings,
+                    &raw.common_header,
+                    record_offset,
+                );
+                self.parser
+                    .diagnostics
+                    .advance(raw.total_bytes_len() as u64);
+            }
+            DiagnosticEvent::ParseError {
+                error,
+                common_header,
+                raw_bytes,
+                ..
+            } => {
+                self.parser
+                    .diagnostics
+                    .emit_error(error, common_header.as_ref(), record_offset);
+                self.parser
+                    .diagnostics
+                    .advance(raw_bytes.as_ref().map_or(0, |bytes| bytes.len() as u64));
+            }
+        }
+    }
+}
+
+impl<R: Read> Iterator for DiagnosticIterator<R> {
+    type Item = DiagnosticEvent;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let record_start = self.parser.diagnostics.stream_offset;
+        let event = self.next_raw_event()?;
+        self.emit_event_diagnostics(&event, record_start);
+        Some(event)
+    }
 }
 
 /// A record-level diagnostic with a full dissection tree attached.
@@ -172,7 +285,9 @@ impl<R: Read> Iterator for DissectingDiagnosticIterator<R> {
     type Item = DissectedDiagnosticEvent;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|event| match event {
+        let record_start = self.inner.parser.diagnostics.stream_offset;
+        let event = self.inner.next_raw_event()?;
+        match event {
             DiagnosticEvent::Record {
                 record,
                 raw,
@@ -180,25 +295,45 @@ impl<R: Read> Iterator for DissectingDiagnosticIterator<R> {
             } => {
                 let tree = dissect_mrt_record(&raw);
                 let warnings = span_record_warnings(&warnings, &tree);
-                DissectedDiagnosticEvent::Record {
+                self.inner.parser.diagnostics.emit_spanned_warnings(
+                    &warnings,
+                    &raw.common_header,
+                    record_start,
+                );
+                self.inner
+                    .parser
+                    .diagnostics
+                    .advance(raw.total_bytes_len() as u64);
+                Some(DissectedDiagnosticEvent::Record {
                     record,
                     raw,
                     warnings,
                     tree,
-                }
+                })
             }
             DiagnosticEvent::ParseError {
                 error,
                 common_header,
                 raw_bytes,
                 partial,
-            } => DissectedDiagnosticEvent::ParseError {
-                error,
-                common_header,
-                raw_bytes,
-                partial,
-            },
-        })
+            } => {
+                self.inner.parser.diagnostics.emit_error(
+                    &error,
+                    common_header.as_ref(),
+                    record_start,
+                );
+                self.inner
+                    .parser
+                    .diagnostics
+                    .advance(raw_bytes.as_ref().map_or(0, |bytes| bytes.len() as u64));
+                Some(DissectedDiagnosticEvent::ParseError {
+                    error,
+                    common_header,
+                    raw_bytes,
+                    partial,
+                })
+            }
+        }
     }
 }
 
@@ -212,6 +347,17 @@ pub fn record_validation_warnings_with_raw(
     record: &MrtRecord,
     raw: &RawMrtRecord,
 ) -> Vec<BgpValidationWarning> {
+    record_validation_warnings_with_body(record, &raw.common_header, &raw.message_bytes)
+}
+
+/// Same as [`record_validation_warnings_with_raw`], using the header and body
+/// bytes already in hand during normal parsing. Header findings for non-UPDATE
+/// BGP messages are collected without repeating the parse-time log lines.
+pub fn record_validation_warnings_with_body(
+    record: &MrtRecord,
+    header: &CommonHeader,
+    body: &[u8],
+) -> Vec<BgpValidationWarning> {
     let mut warnings = record_validation_warnings(record);
     let is_update = match &record.message {
         MrtMessage::Bgp4Mp(Bgp4MpEnum::Message(message)) => {
@@ -223,9 +369,11 @@ pub fn record_validation_warnings_with_raw(
         _ => false,
     };
     if !is_update {
-        if let Some(mut bgp_bytes) = raw_bgp_message_bytes(raw) {
+        if let Some(mut bgp_bytes) = bgp_message_bytes_from_body(header, body) {
             if let Ok((_, _, header_warnings)) =
-                crate::parser::bgp::messages::read_bgp_message_header_with_warnings(&mut bgp_bytes)
+                crate::parser::bgp::messages::read_bgp_message_header_with_warnings_quiet(
+                    &mut bgp_bytes,
+                )
             {
                 let mut all = header_warnings;
                 all.append(&mut warnings);
@@ -280,12 +428,12 @@ fn update_warnings(message: &BgpMessage) -> Vec<BgpValidationWarning> {
 ///
 /// Only message-carrying subtypes are handled (State Change carries no BGP
 /// message); the legacy BGP entry type is not a full 19-octet-header message.
-fn raw_bgp_message_bytes(raw: &RawMrtRecord) -> Option<bytes::Bytes> {
+fn bgp_message_bytes_from_body(header: &CommonHeader, body: &[u8]) -> Option<bytes::Bytes> {
     use crate::parser::mrt::frame::bgp4mp_asn_len;
     use crate::parser::mrt::messages::bgp4mp::is_short_zebra_open;
     use crate::parser::ReadUtils;
-    let entry_type = raw.common_header.entry_type as u16;
-    let subtype = raw.common_header.entry_subtype;
+    let entry_type = header.entry_type as u16;
+    let subtype = header.entry_subtype;
     // BGP4MP_ET (17) strips the microsecond timestamp into the common header,
     // so its body has the same layout as BGP4MP (16).
     if !matches!(entry_type, 16 | 17) {
@@ -306,10 +454,11 @@ fn raw_bgp_message_bytes(raw: &RawMrtRecord) -> Option<bytes::Bytes> {
     ) {
         return None;
     }
-    if is_short_zebra_open(&raw.message_bytes, &asn_len) {
-        return Some(raw.message_bytes.slice(asn_len.bytes() * 2..));
+    let message_bytes = bytes::Bytes::copy_from_slice(body);
+    if is_short_zebra_open(&message_bytes, &asn_len) {
+        return Some(message_bytes.slice(asn_len.bytes() * 2..));
     }
-    let mut data = raw.message_bytes.clone();
+    let mut data = message_bytes;
     data.read_asn(asn_len).ok()?;
     data.read_asn(asn_len).ok()?;
     data.read_u16().ok()?; // interface index

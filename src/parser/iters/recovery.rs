@@ -21,10 +21,11 @@ use crate::parser::iters::{record_matches_filters, write_mrt_core_dump};
 use crate::parser::mrt::messages::bgp4mp::uses_zebra_compat;
 use crate::parser::mrt::mrt_header::parse_common_header_with_bytes;
 use crate::parser::mrt::mrt_record::{
-    chunk_mrt_record, parse_mrt_record_with_zebra_compat, raw_record_uses_zebra_compat,
+    chunk_mrt_record_with_context, parse_mrt_record_with_zebra_compat, raw_record_uses_zebra_compat,
 };
 use crate::parser::{
-    BgpkitParser, Elementor, Filter, ParserError, ParserErrorWithBytes, ParserOptions,
+    BgpkitParser, DiagnosticState, Elementor, Filter, ParserError, ParserErrorWithBytes,
+    ParserOptions,
 };
 use crate::Filterable;
 use bytes::Bytes;
@@ -165,6 +166,7 @@ pub struct RecoveringRecordIterator<R> {
     core_dump: bool,
     unsupported_input: Option<String>,
     finished: bool,
+    diagnostics: DiagnosticState,
 }
 
 impl<R> RecoveringRecordIterator<R> {
@@ -173,8 +175,9 @@ impl<R> RecoveringRecordIterator<R> {
             "text-dump parsers have no MRT record representation; iterate elements instead"
                 .to_string()
         });
+        let stream_offset = parser.diagnostics.stream_offset;
         Self {
-            reader: CarryoverReader::new(parser.reader),
+            reader: CarryoverReader::new_at(parser.reader, stream_offset),
             config,
             filters: parser.filters,
             elementor: Elementor::new(),
@@ -182,6 +185,7 @@ impl<R> RecoveringRecordIterator<R> {
             core_dump: parser.core_dump,
             unsupported_input,
             finished: false,
+            diagnostics: parser.diagnostics,
         }
     }
 }
@@ -195,16 +199,18 @@ impl<R: Read> Iterator for RecoveringRecordIterator<R> {
         }
         if let Some(message) = self.unsupported_input.take() {
             self.finished = true;
+            let error = ParserError::Unsupported(message);
+            self.diagnostics.emit_error(&error, None, 0);
             return Some(Err(RecoveryError {
                 offset: 0,
                 scanned_bytes: 0,
-                error: ParserErrorWithBytes::from(ParserError::Unsupported(message)),
+                error: ParserErrorWithBytes::from(error),
             }));
         }
 
         loop {
             let record_start = self.reader.position();
-            let raw_record = match chunk_mrt_record(&mut self.reader) {
+            let raw_record = match chunk_mrt_record_with_context(&mut self.reader) {
                 Ok(raw_record) => raw_record,
                 Err(error) if matches!(error.error, ParserError::EofExpected) => {
                     self.finished = true;
@@ -212,18 +218,52 @@ impl<R: Read> Iterator for RecoveringRecordIterator<R> {
                 }
                 Err(error) if is_non_eof_io_error(&error.error) => {
                     self.finished = true;
+                    self.diagnostics.emit_error(
+                        &error.error,
+                        error.common_header.as_ref(),
+                        record_start,
+                    );
+                    self.diagnostics
+                        .advance(error.bytes.as_ref().map_or(0, |bytes| bytes.len() as u64));
                     return Some(Err(RecoveryError {
                         offset: record_start,
                         scanned_bytes: 0,
-                        error,
+                        error: ParserErrorWithBytes {
+                            error: error.error,
+                            bytes: error.bytes,
+                        },
                     }));
                 }
-                Err(error) => return self.recover(record_start, None, error),
+                Err(error) => {
+                    self.diagnostics.emit_error(
+                        &error.error,
+                        error.common_header.as_ref(),
+                        record_start,
+                    );
+                    let consumed = error.bytes.as_ref().map_or(0, |bytes| bytes.len() as u64);
+                    self.diagnostics.advance(consumed);
+                    let failure = ParserErrorWithBytes {
+                        error: error.error,
+                        bytes: error.bytes,
+                    };
+                    return self.recover(record_start, None, failure);
+                }
             };
 
+            let header = raw_record.common_header;
             let used_zebra_compat = raw_record_uses_zebra_compat(&raw_record);
+            let consumed = (raw_record.header_bytes.len() + raw_record.message_bytes.len()) as u64;
             match raw_record.clone().parse() {
                 Ok(record) => {
+                    // Emit diagnostics before filtering: the stream covers every
+                    // decoded physical record, independent of element filters.
+                    self.diagnostics.emit_warnings(
+                        &record,
+                        &header,
+                        &raw_record.message_bytes,
+                        record_start,
+                    );
+                    self.diagnostics.advance(consumed);
                     if used_zebra_compat {
                         self.options.warn_zebra_compat_once();
                     }
@@ -235,6 +275,9 @@ impl<R: Read> Iterator for RecoveringRecordIterator<R> {
                     // The header and declared length were consumed exactly, so the
                     // stream may still be aligned even though the body is unparsable.
                     let framed_end = self.reader.position();
+                    self.diagnostics
+                        .emit_error(&error, Some(&header), record_start);
+                    self.diagnostics.advance(consumed);
                     let error = ParserErrorWithBytes {
                         error,
                         bytes: Some(raw_record.raw_bytes().to_vec()),
@@ -265,6 +308,7 @@ impl<R: Read> RecoveringRecordIterator<R> {
                 Ok(Some(confirmed_records)) => {
                     let leftover = window.into_leftover(framed_end);
                     self.reader.resume_with(leftover, framed_end);
+                    self.diagnostics.stream_offset = framed_end;
                     return Some(Ok(RecoveryEvent::Gap(RecoveryGap {
                         start_offset: record_start,
                         end_offset: framed_end,
@@ -276,10 +320,13 @@ impl<R: Read> RecoveringRecordIterator<R> {
                 Ok(None) => {}
                 Err(io_error) => {
                     self.finished = true;
+                    let scan_position = window.position();
+                    let error = ParserError::IoError(io_error);
+                    self.diagnostics.emit_error(&error, None, scan_position);
                     return Some(Err(RecoveryError {
                         offset: record_start,
-                        scanned_bytes: 0,
-                        error: ParserErrorWithBytes::from(ParserError::IoError(io_error)),
+                        scanned_bytes: scan_position.saturating_sub(record_start),
+                        error: ParserErrorWithBytes::from(error),
                     }));
                 }
             }
@@ -293,6 +340,7 @@ impl<R: Read> RecoveringRecordIterator<R> {
             }) => {
                 let leftover = window.into_leftover(offset);
                 self.reader.resume_with(leftover, offset);
+                self.diagnostics.stream_offset = offset;
                 Some(Ok(RecoveryEvent::Gap(RecoveryGap {
                     start_offset: record_start,
                     end_offset: offset,
@@ -304,6 +352,7 @@ impl<R: Read> RecoveringRecordIterator<R> {
             Ok(ScanOutcome::EndOfStream { end_offset }) => {
                 let leftover = window.into_leftover(end_offset);
                 self.reader.resume_with(leftover, end_offset);
+                self.diagnostics.stream_offset = end_offset;
                 Some(Ok(RecoveryEvent::Gap(RecoveryGap {
                     start_offset: record_start,
                     end_offset,
@@ -322,10 +371,13 @@ impl<R: Read> RecoveringRecordIterator<R> {
             }
             Err(io_error) => {
                 self.finished = true;
+                let scan_position = window.position();
+                let error = ParserError::IoError(io_error);
+                self.diagnostics.emit_error(&error, None, scan_position);
                 Some(Err(RecoveryError {
                     offset: record_start,
-                    scanned_bytes: window.position().saturating_sub(record_start),
-                    error: ParserErrorWithBytes::from(ParserError::IoError(io_error)),
+                    scanned_bytes: scan_position.saturating_sub(record_start),
+                    error: ParserErrorWithBytes::from(error),
                 }))
             }
         }
@@ -674,12 +726,12 @@ struct CarryoverReader<R> {
 }
 
 impl<R> CarryoverReader<R> {
-    fn new(inner: R) -> Self {
+    fn new_at(inner: R, offset: u64) -> Self {
         Self {
             inner,
             carryover: Vec::new(),
             carry_pos: 0,
-            offset: 0,
+            offset,
         }
     }
 

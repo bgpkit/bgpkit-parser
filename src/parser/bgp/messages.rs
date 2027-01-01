@@ -45,13 +45,15 @@ struct RawRouteRefreshHeader {
 
 const _: () = assert!(size_of::<RawRouteRefreshHeader>() == 4);
 
-pub(crate) fn read_and_validate_bgp_marker(data: &mut Bytes) -> Result<bool, ParserError> {
+fn read_and_validate_bgp_marker_mode(data: &mut Bytes, quiet: bool) -> Result<bool, ParserError> {
     data.has_n_remaining(16)?;
 
     let mut marker = [0u8; 16];
     data.copy_to_slice(&mut marker);
     if marker != [0xFF; 16] {
-        warn_on_bad_bgp_marker();
+        if !quiet {
+            warn_on_bad_bgp_marker();
+        }
         return Ok(true);
     }
 
@@ -75,9 +77,11 @@ pub(crate) fn warn_on_bad_bgp_marker() {
 /// could never report the truncated case.
 ///
 /// The caller has already rejected a `length` below 19.
-pub(crate) fn bgp_body_length(length: u16, available: usize) -> usize {
+fn bgp_body_length_mode(length: u16, available: usize, quiet: bool) -> usize {
     let declared = (length as usize).saturating_sub(19);
-    warn_on_body_length_mismatch(declared, available);
+    if !quiet {
+        warn_on_body_length_mismatch(declared, available);
+    }
     declared.min(available)
 }
 
@@ -220,13 +224,29 @@ pub(crate) fn read_bgp_message_header_with_warnings(
     read_bgp_message_header_with_mode(data, true)
 }
 
+/// Read the BGP header for diagnostics collection without repeating `log::warn!`
+/// messages that the record's parse already emitted.
+pub(crate) fn read_bgp_message_header_with_warnings_quiet(
+    data: &mut Bytes,
+) -> Result<(BgpMessageType, Bytes, Vec<BgpValidationWarning>), ParserError> {
+    read_bgp_message_header_with_mode_and_quiet(data, true, true)
+}
+
 fn read_bgp_message_header_with_mode(
     data: &mut Bytes,
     require_exact_length: bool,
 ) -> Result<(BgpMessageType, Bytes, Vec<BgpValidationWarning>), ParserError> {
+    read_bgp_message_header_with_mode_and_quiet(data, require_exact_length, false)
+}
+
+fn read_bgp_message_header_with_mode_and_quiet(
+    data: &mut Bytes,
+    require_exact_length: bool,
+    quiet: bool,
+) -> Result<(BgpMessageType, Bytes, Vec<BgpValidationWarning>), ParserError> {
     data.has_n_remaining(19)?;
     let mut warnings = Vec::new();
-    if read_and_validate_bgp_marker(data)? {
+    if read_and_validate_bgp_marker_mode(data, quiet)? {
         warnings.push(BgpValidationWarning::MessageHeaderConnectionNotSynchronized);
     }
 
@@ -281,7 +301,7 @@ fn read_bgp_message_header_with_mode(
         });
     }
 
-    let bgp_msg_length = bgp_body_length(length, available);
+    let bgp_msg_length = bgp_body_length_mode(length, available, quiet);
     let msg_data = data.split_to(bgp_msg_length);
     Ok((msg_type, msg_data, warnings))
 }

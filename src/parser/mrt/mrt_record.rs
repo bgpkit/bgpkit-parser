@@ -199,10 +199,19 @@ pub(crate) fn raw_record_uses_zebra_compat(raw_record: &RawMrtRecord) -> bool {
 pub(crate) fn parse_mrt_record_with_zebra_compat(
     input: &mut impl Read,
 ) -> Result<(MrtRecord, bool), ParserErrorWithBytes> {
+    parse_mrt_record_with_zebra_compat_consumed(input).map(|(record, used, _)| (record, used))
+}
+
+/// Like `parse_mrt_record_with_zebra_compat`, also returning the number of
+/// decompressed stream bytes consumed by the record attempt.
+pub(crate) fn parse_mrt_record_with_zebra_compat_consumed(
+    input: &mut impl Read,
+) -> Result<(MrtRecord, bool, usize), ParserErrorWithBytes> {
     let chunk = read_chunk(input).map_err(|error| ParserErrorWithBytes {
         error: error.error,
         bytes: error.bytes,
     })?;
+    let consumed = chunk.header_bytes().len() + chunk.body.len();
 
     let common_header = chunk.common_header;
     // Only the error path needs the wire bytes; cloning the `Bytes` handle below is a refcount
@@ -233,6 +242,7 @@ pub(crate) fn parse_mrt_record_with_zebra_compat(
                 message,
             },
             used_zebra_compat,
+            consumed,
         )),
         Err(error) => {
             let mut bytes = Vec::with_capacity(header_len + wire_bytes.len());

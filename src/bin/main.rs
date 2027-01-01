@@ -1,11 +1,16 @@
 use itertools::Itertools;
 use serde_json::json;
-use std::io::{IsTerminal, Write};
+use std::fs::File;
+use std::io::{BufWriter, IsTerminal, Write};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use bgpkit_parser::render::text::Style;
-use bgpkit_parser::{BgpElem, BgpkitParser, Elementor, RecoveryConfig, RecoveryEvent, RecoveryGap};
+use bgpkit_parser::{
+    BgpElem, BgpkitParser, DiagnosticSink, Elementor, ParserDiagnostic, RecoveryConfig,
+    RecoveryEvent, RecoveryGap,
+};
 use clap::{Parser, ValueEnum};
 use ipnet::IpNet;
 
@@ -107,6 +112,10 @@ struct Opts {
     #[clap(long)]
     recover: bool,
 
+    /// Write MRT parse diagnostics (warnings and errors) as JSON Lines
+    #[clap(long, value_name = "PATH")]
+    diagnostics_json: Option<PathBuf>,
+
     #[clap(flatten)]
     filters: Filters,
 }
@@ -172,6 +181,92 @@ struct Filters {
     /// Filter by community regular expression (e.g. 64512:100 or no-export)
     #[clap(short = 'C', long)]
     community: Option<String>,
+}
+
+/// Streaming JSON Lines writer for parser diagnostics. The CLI owns the
+/// result file and explicitly checks write/flush errors after parsing.
+struct JsonLinesSink {
+    writer: Mutex<DiagnosticWriter>,
+}
+
+struct DiagnosticWriter {
+    writer: BufWriter<File>,
+    error: Option<String>,
+}
+
+impl JsonLinesSink {
+    fn new(file: File) -> Self {
+        Self {
+            writer: Mutex::new(DiagnosticWriter {
+                writer: BufWriter::new(file),
+                error: None,
+            }),
+        }
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        let mut inner = self
+            .writer
+            .lock()
+            .map_err(|_| "diagnostic writer lock poisoned".to_string())?;
+        if let Some(error) = inner.error.take() {
+            return Err(error);
+        }
+        inner
+            .writer
+            .flush()
+            .map_err(|error| format!("write diagnostics output: {error}"))
+    }
+}
+
+impl DiagnosticSink for JsonLinesSink {
+    fn emit(&self, diagnostic: &ParserDiagnostic) {
+        let Ok(mut inner) = self.writer.lock() else {
+            return;
+        };
+        if inner.error.is_some() {
+            return;
+        }
+        let result = serde_json::to_writer(&mut inner.writer, diagnostic)
+            .map_err(|error| error.to_string())
+            .and_then(|_| {
+                inner
+                    .writer
+                    .write_all(b"\n")
+                    .map_err(|error| error.to_string())
+            });
+        if let Err(error) = result {
+            inner.error = Some(format!("write diagnostics output: {error}"));
+        }
+    }
+}
+
+fn canonical_output_path(path: &Path) -> PathBuf {
+    if let Ok(path) = path.canonicalize() {
+        return path;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    match path.file_name() {
+        Some(name) => parent.join(name),
+        None => parent,
+    }
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    if canonical_output_path(left) == canonical_output_path(right) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(left), Ok(right)) = (std::fs::metadata(left), std::fs::metadata(right)) {
+            return left.dev() == right.dev() && left.ino() == right.ino();
+        }
+    }
+    false
 }
 
 fn main() {
@@ -300,6 +395,28 @@ fn main() {
         }
     }
 
+    let diagnostics_sink = if let Some(path) = opts.diagnostics_json.as_ref() {
+        if same_file(path, &opts.file_path) {
+            eprintln!("Error: --diagnostics-json output must not overwrite the input file");
+            std::process::exit(1);
+        }
+        let file = match File::create(path) {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!(
+                    "Error creating diagnostics output {}: {error}",
+                    path.display()
+                );
+                std::process::exit(1);
+            }
+        };
+        let sink = Arc::new(JsonLinesSink::new(file));
+        parser = parser.with_diagnostic_sink(sink.clone() as Arc<dyn DiagnosticSink>);
+        Some(sink)
+    } else {
+        None
+    };
+
     // Counting elements only, with no filters and no recovery, does not need an owned element per
     // entry: the borrowed view counts the same elements without decoding an attribute. A parser the
     // borrowed view cannot answer for (filters, a text dump) returns None and takes the old path.
@@ -371,7 +488,17 @@ fn main() {
             ),
         }
     };
+    let diagnostics_result = diagnostics_sink
+        .as_ref()
+        .map_or(Ok(()), |sink| sink.finish());
     if let Err(error) = result {
+        eprintln!("{error}");
+        if let Err(diag_error) = diagnostics_result {
+            eprintln!("{diag_error}");
+        }
+        std::process::exit(1);
+    }
+    if let Err(error) = diagnostics_result {
         eprintln!("{error}");
         std::process::exit(1);
     }

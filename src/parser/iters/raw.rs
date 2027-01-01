@@ -12,8 +12,10 @@ warning messages and core dump generation for debugging purposes.
 */
 
 use crate::parser::iters::{handle_record_parse_error, record_matches_filters};
-use crate::parser::mrt::mrt_record::raw_record_uses_zebra_compat;
-use crate::{chunk_mrt_record, BgpkitParser, Elementor, Filter, MrtRecord, RawMrtRecord};
+use crate::parser::mrt::mrt_record::{chunk_mrt_record_with_context, raw_record_uses_zebra_compat};
+use crate::{
+    chunk_mrt_record, BgpkitParser, Elementor, Filter, MrtRecord, ParserError, RawMrtRecord,
+};
 use std::io::Read;
 
 pub struct RawRecordIterator<R> {
@@ -99,10 +101,66 @@ impl<R> FilteredRawRecordIterator<R> {
     }
 }
 
+impl<R: Read> FilteredRawRecordIterator<R> {
+    fn next_with_diagnostics(&mut self) -> Option<(RawMrtRecord, MrtRecord)> {
+        loop {
+            let parser = &mut self.inner.parser;
+            let record_start = parser.diagnostics.stream_offset;
+            let raw = match chunk_mrt_record_with_context(&mut parser.reader) {
+                Ok(raw) => raw,
+                Err(err) => {
+                    if matches!(err.error, ParserError::EofExpected) {
+                        return None;
+                    }
+                    parser.emit_diagnostic_error(
+                        &err.error,
+                        err.common_header.as_ref(),
+                        record_start,
+                    );
+                    parser.advance_diagnostics_consumed(
+                        err.bytes.as_ref().map_or(0, |bytes| bytes.len() as u64),
+                    );
+                    if !handle_record_parse_error(parser, err.error, err.bytes) {
+                        return None;
+                    }
+                    continue;
+                }
+            };
+            let header = raw.common_header;
+            let used_zebra = raw_record_uses_zebra_compat(&raw);
+            let consumed = (raw.header_bytes.len() + raw.message_bytes.len()) as u64;
+            let record = match raw.clone().parse() {
+                Ok(record) => record,
+                Err(error) => {
+                    parser.emit_diagnostic_error(&error, Some(&header), record_start);
+                    parser.advance_diagnostics_consumed(consumed);
+                    if !handle_record_parse_error(parser, error, Some(raw.raw_bytes().to_vec())) {
+                        return None;
+                    }
+                    continue;
+                }
+            };
+            parser.emit_diagnostic_warnings(&record, &header, &raw.message_bytes, record_start);
+            parser.advance_diagnostics_consumed(consumed);
+            if used_zebra {
+                parser.warn_zebra_compat_once();
+            }
+            if self.filters.is_empty()
+                || record_matches_filters(&record, &self.filters, &mut self.elementor)
+            {
+                return Some((raw, record));
+            }
+        }
+    }
+}
+
 impl<R: Read> Iterator for FilteredRawRecordIterator<R> {
     type Item = (RawMrtRecord, MrtRecord);
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.inner.parser.has_diagnostic_sink() {
+            return self.next_with_diagnostics();
+        }
         loop {
             let raw = self.inner.next()?;
             self.warn_zebra_once(&raw);

@@ -170,9 +170,25 @@ fn validate_geo_peer_table(data: &[u8]) -> Result<(), ParserError> {
 pub(crate) fn frame_next<R: Read>(
     parser: &mut BgpkitParser<R>,
 ) -> Result<(CommonHeader, HeaderBuf, usize), FrameError> {
-    let state = &mut parser.elem_view_state;
-    let frame = state.framer.next(&mut parser.reader, &mut state.body_buf)?;
-    Ok((frame.header, frame.raw_header, frame.body.len()))
+    let framed = {
+        let state = &mut parser.elem_view_state;
+        state.framer.next(&mut parser.reader, &mut state.body_buf)
+    };
+    match framed {
+        Ok(frame) => {
+            let consumed = (frame.raw_header.as_slice().len() + frame.body.len()) as u64;
+            parser.diagnostics.advance(consumed);
+            Ok((frame.header, frame.raw_header, frame.body.len()))
+        }
+        Err(failure) => {
+            if !matches!(failure.error, ParserError::EofExpected) {
+                parser
+                    .diagnostics
+                    .advance(failure.bytes.as_ref().map_or(0, |bytes| bytes.len() as u64));
+            }
+            Err(failure)
+        }
+    }
 }
 
 /// Frame the next record, consuming the peer index and geo peer tables into the state.
