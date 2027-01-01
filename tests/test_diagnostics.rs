@@ -10,6 +10,7 @@ use bgpkit_parser::{
 use bytes::Bytes;
 use std::io::Cursor;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn build_update(attrs: &[u8], announced: &[u8]) -> Bytes {
@@ -290,6 +291,15 @@ fn diagnostic_iterator_dissection_emits_spans_once() {
     let parser = BgpkitParser::from_reader(Cursor::new(input)).with_diagnostic_sink(sink.clone());
     let events: Vec<_> = parser.into_diagnostic_iter().with_dissection().collect();
     assert_eq!(events.len(), 1);
+    let bgpkit_parser::DissectedDiagnosticEvent::Record {
+        diagnostics: event_diagnostics,
+        ..
+    } = &events[0]
+    else {
+        panic!("expected dissected record event");
+    };
+    assert_eq!(event_diagnostics.len(), 1);
+    assert_eq!(event_diagnostics[0].peer_asn, Some(64496));
     let diagnostics = sink.items();
     assert_eq!(diagnostics.len(), 1);
     let diagnostic = &diagnostics[0];
@@ -458,6 +468,189 @@ fn rib_entry_diagnostics_carry_peer_and_entry_context() {
             total: 1,
             ..
         }
+    )));
+}
+
+fn geo_peer_warning_wire() -> Vec<u8> {
+    let table = GeoPeerTable {
+        collector_bgp_id: Ipv4Addr::new(192, 0, 2, 1),
+        view_name: "test".to_string(),
+        collector_latitude: 0.0,
+        collector_longitude: 0.0,
+        geo_peers: vec![GeoPeer::new(
+            Peer::new(
+                Ipv4Addr::new(192, 0, 2, 2),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+                Asn::new_32bit(64502),
+            ),
+            f32::NAN,
+            0.0,
+        )],
+    };
+    MrtRecord {
+        common_header: CommonHeader {
+            timestamp: 1_700_000_000,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::GeoPeerTable as u16,
+            length: 0,
+        },
+        message: MrtMessage::TableDumpV2Message(TableDumpV2Message::GeoPeerTable(table)),
+    }
+    .encode()
+    .unwrap()
+    .to_vec()
+}
+
+#[test]
+fn stats_sink_counts_geo_peer_warning_with_peer_total() {
+    let stats = Arc::new(DiagnosticStats::new(Some("geo.mrt".to_string())));
+    let parser = BgpkitParser::from_reader(Cursor::new(geo_peer_warning_wire()))
+        .with_diagnostic_sink(stats.clone());
+    assert_eq!(parser.into_record_iter().count(), 1);
+    let rows = stats.rows();
+    assert!(rows.iter().any(|row| matches!(
+        row,
+        bgpkit_parser::DiagnosticStatRow::Total {
+            unit: DiagnosticUnit::Other,
+            peer_asn: Some(64502),
+            peer_index: Some(0),
+            total: 1,
+            ..
+        }
+    )));
+    assert!(rows.iter().any(|row| matches!(
+        row,
+        bgpkit_parser::DiagnosticStatRow::Warning {
+            unit: DiagnosticUnit::Other,
+            peer_asn: Some(64502),
+            peer_index: Some(0),
+            code: "geo_peer_table_mixed_nan_coordinates",
+            warnings: 1,
+            affected: 1,
+            total: 1,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn stats_sink_resolves_peers_when_attached_midstream() {
+    let wire = rib_afi_warning_wire();
+    let mut parser = BgpkitParser::from_reader(Cursor::new(wire));
+    assert!(parser.next_record().is_ok()); // consumes PeerIndexTable
+    let stats = Arc::new(DiagnosticStats::new(Some("rib.mrt".to_string())));
+    parser.set_diagnostic_sink(Some(stats.clone()));
+    assert_eq!(parser.into_record_iter().count(), 1);
+    let rows = stats.rows();
+    assert!(rows.iter().any(|row| matches!(
+        row,
+        bgpkit_parser::DiagnosticStatRow::Total {
+            unit: DiagnosticUnit::RibEntry,
+            peer_asn: Some(64501),
+            total: 1,
+            ..
+        }
+    )));
+    assert!(rows.iter().any(|row| matches!(
+        row,
+        bgpkit_parser::DiagnosticStatRow::Warning {
+            unit: DiagnosticUnit::RibEntry,
+            peer_asn: Some(64501),
+            total: 1,
+            ..
+        }
+    )));
+}
+
+#[derive(Default)]
+struct RecordCountingSink {
+    records: AtomicUsize,
+    warnings: AtomicUsize,
+    accepts_warning: AtomicBool,
+}
+
+impl DiagnosticSink for RecordCountingSink {
+    fn emit(&self, _diagnostic: &ParserDiagnostic) {
+        self.warnings.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn accepts(&self, severity: DiagnosticSeverity) -> bool {
+        severity != DiagnosticSeverity::Warning || self.accepts_warning.load(Ordering::Relaxed)
+    }
+
+    fn emit_record(&self, _record: &MrtRecord, diagnostics: &[ParserDiagnostic]) {
+        self.records.fetch_add(1, Ordering::Relaxed);
+        if self.accepts(DiagnosticSeverity::Warning) {
+            self.warnings
+                .fetch_add(diagnostics.len(), Ordering::Relaxed);
+        }
+    }
+}
+
+#[test]
+fn record_callback_runs_even_when_warning_level_is_not_accepted() {
+    let input = prefixed_warning_record(1_700_000_000, 113);
+    for diagnostic_mode in [false, true] {
+        let sink = Arc::new(RecordCountingSink::default());
+        let parser = BgpkitParser::from_reader(Cursor::new(input.clone()))
+            .with_diagnostic_sink(sink.clone());
+        if diagnostic_mode {
+            assert_eq!(parser.into_diagnostic_iter().count(), 1);
+        } else {
+            assert_eq!(parser.into_record_iter().count(), 1);
+        }
+        assert_eq!(sink.records.load(Ordering::Relaxed), 1);
+        assert_eq!(sink.warnings.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn stats_sink_counts_error_rows() {
+    let stats = Arc::new(DiagnosticStats::new(Some("bad.mrt".to_string())));
+    let parser = BgpkitParser::from_reader(Cursor::new(malformed_body_record(1_700_000_000)))
+        .with_diagnostic_sink(stats.clone());
+    let _ = parser.into_fallible_record_iter().count();
+    let rows = stats.rows();
+    assert!(rows.iter().any(|row| matches!(
+        row,
+        bgpkit_parser::DiagnosticStatRow::Error {
+            code: "parse_error",
+            count: 1,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn stats_sink_counts_legacy_table_dump_warnings_with_peer_context() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/ripe/rrc00/2000.01/bview.20000111.0032.gz");
+    if !fixture.exists() {
+        return;
+    }
+    let stats = Arc::new(DiagnosticStats::new(Some("legacy.mrt".to_string())));
+    let parser = BgpkitParser::new(fixture.to_str().unwrap())
+        .unwrap()
+        .with_diagnostic_sink(stats.clone());
+    assert!(parser.into_record_iter().count() > 0);
+    let rows = stats.rows();
+    assert!(rows.iter().any(|row| matches!(
+        row,
+        bgpkit_parser::DiagnosticStatRow::Total {
+            unit: DiagnosticUnit::RibEntry,
+            peer_asn: Some(_),
+            ..
+        }
+    )));
+    assert!(rows.iter().any(|row| matches!(
+        row,
+        bgpkit_parser::DiagnosticStatRow::Warning {
+            unit: DiagnosticUnit::RibEntry,
+            peer_asn: Some(_),
+            total,
+            ..
+        } if *total > 0
     )));
 }
 
@@ -637,6 +830,37 @@ fn parser_error_codes_are_stable() {
     );
     assert_eq!(DiagnosticSeverity::Warning.to_string(), "warning");
     assert_eq!(DiagnosticSeverity::Error.to_string(), "error");
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_rejects_relative_alias_between_diagnostics_outputs() {
+    let unique = format!(
+        "bgpkit-parser-paths-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("input.mrt");
+    std::fs::write(&input, clean_record(1_700_000_000, 113)).unwrap();
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_bgpkit-parser"))
+        .current_dir(&dir)
+        .args([
+            input.to_str().unwrap(),
+            "--diagnostics-json",
+            "out.jsonl",
+            "--diagnostics-stats",
+            "./out.jsonl",
+        ])
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    assert!(!dir.join("out.jsonl").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(feature = "cli")]

@@ -267,6 +267,15 @@ impl DiagnosticSink for TeeSink {
             sink.emit_record(record, diagnostics);
         }
     }
+
+    fn observe_peer_table(
+        &self,
+        peer_table: &std::collections::HashMap<u16, bgpkit_parser::models::Peer>,
+    ) {
+        for sink in &self.sinks {
+            sink.observe_peer_table(peer_table);
+        }
+    }
 }
 
 fn write_stats_output(stats: &DiagnosticStats, file: &File) -> Result<(), String> {
@@ -287,7 +296,10 @@ fn canonical_output_path(path: &Path) -> PathBuf {
     if let Ok(path) = path.canonicalize() {
         return path;
     }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let parent = parent
         .canonicalize()
         .unwrap_or_else(|_| parent.to_path_buf());
@@ -437,20 +449,28 @@ fn main() {
         }
     }
 
-    let mut sinks: Vec<Arc<dyn DiagnosticSink>> = Vec::new();
-    let diagnostics_sink = if let Some(path) = opts.diagnostics_json.as_ref() {
+    let diagnostics_json_path = opts.diagnostics_json.as_ref();
+    let diagnostics_stats_path = opts.diagnostics_stats.as_ref();
+    if let Some(path) = diagnostics_json_path {
         if same_file(path, &opts.file_path) {
             eprintln!("Error: --diagnostics-json output must not overwrite the input file");
             std::process::exit(1);
         }
-        if opts
-            .diagnostics_stats
-            .as_ref()
-            .is_some_and(|stats_path| same_file(path, stats_path))
-        {
+    }
+    if let Some(path) = diagnostics_stats_path {
+        if same_file(path, &opts.file_path) {
+            eprintln!("Error: --diagnostics-stats output must not overwrite the input file");
+            std::process::exit(1);
+        }
+    }
+    if let (Some(json_path), Some(stats_path)) = (diagnostics_json_path, diagnostics_stats_path) {
+        if same_file(json_path, stats_path) {
             eprintln!("Error: --diagnostics-json and --diagnostics-stats must use different paths");
             std::process::exit(1);
         }
+    }
+    let mut sinks: Vec<Arc<dyn DiagnosticSink>> = Vec::new();
+    let diagnostics_sink = if let Some(path) = diagnostics_json_path {
         let file = match File::create(path) {
             Ok(file) => file,
             Err(error) => {
@@ -467,11 +487,7 @@ fn main() {
     } else {
         None
     };
-    let stats_output = if let Some(path) = opts.diagnostics_stats.as_ref() {
-        if same_file(path, &opts.file_path) {
-            eprintln!("Error: --diagnostics-stats output must not overwrite the input file");
-            std::process::exit(1);
-        }
+    let stats_output = if let Some(path) = diagnostics_stats_path {
         let file = match File::create(path) {
             Ok(file) => file,
             Err(error) => {

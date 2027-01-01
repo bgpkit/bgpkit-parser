@@ -85,6 +85,16 @@ impl DiagnosticState {
             &record.message
         {
             self.peer_table = table.id_peer_map.clone();
+            if let Some(sink) = self.sink.as_ref() {
+                sink.observe_peer_table(&self.peer_table);
+            }
+        }
+    }
+
+    pub(crate) fn set_sink(&mut self, sink: Option<Arc<dyn iters::DiagnosticSink>>) {
+        self.sink = sink;
+        if let Some(sink) = self.sink.as_ref() {
+            sink.observe_peer_table(&self.peer_table);
         }
     }
 
@@ -96,6 +106,9 @@ impl DiagnosticState {
     ) -> Vec<iters::ParserDiagnostic> {
         let occurrences =
             iters::collect_record_diagnostics_occurrences(record, header, body, &self.peer_table);
+        if occurrences.is_empty() {
+            return Vec::new();
+        }
         let file = self.source_label.clone();
         occurrences
             .into_iter()
@@ -179,9 +192,6 @@ impl DiagnosticState {
         let Some(sink) = self.sink.as_ref() else {
             return;
         };
-        if !sink.accepts(iters::DiagnosticSeverity::Warning) {
-            return;
-        }
         let diagnostics = self.build_record_diagnostics(record, header, body);
         // `record_offset` equals stream_offset at the record boundary; use the
         // explicit argument so callers that captured it before state changes
@@ -736,13 +746,13 @@ impl BgpkitParser<Box<dyn Read + Send>> {
 impl<R> BgpkitParser<R> {
     /// Attach an opt-in diagnostic sink to this parser.
     pub fn with_diagnostic_sink(mut self, sink: Arc<dyn iters::DiagnosticSink>) -> Self {
-        self.diagnostics.sink = Some(sink);
+        self.diagnostics.set_sink(Some(sink));
         self
     }
 
     /// Replace or clear this parser's diagnostic sink.
     pub fn set_diagnostic_sink(&mut self, sink: Option<Arc<dyn iters::DiagnosticSink>>) {
-        self.diagnostics.sink = sink;
+        self.diagnostics.set_sink(sink);
     }
 
     /// Set the source label reported in diagnostic `file` fields for readers

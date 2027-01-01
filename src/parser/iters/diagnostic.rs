@@ -120,6 +120,11 @@ pub trait DiagnosticSink: Send + Sync {
             }
         }
     }
+
+    /// Called when a TABLE_DUMP_V2 PeerIndexTable is observed or a sink is
+    /// attached mid-stream, so stats can keep peer resolution aligned with
+    /// the owning parser.
+    fn observe_peer_table(&self, _peer_table: &HashMap<u16, Peer>) {}
 }
 
 /// Counting unit for diagnostic statistics: one BGP message type or one RIB entry.
@@ -363,11 +368,27 @@ fn record_totals_for(record: &MrtRecord) -> Vec<RecordTotal> {
                 )
             })
             .collect(),
+        MrtMessage::TableDumpV2Message(TableDumpV2Message::GeoPeerTable(table)) => {
+            let mut totals = vec![(DiagnosticUnit::Other, None, None, None)];
+            for (index, geo) in table.geo_peers.iter().enumerate() {
+                totals.push((
+                    DiagnosticUnit::Other,
+                    Some(geo.peer.peer_asn.to_u32()),
+                    Some(geo.peer.peer_ip),
+                    u16::try_from(index).ok(),
+                ));
+            }
+            totals
+        }
         _ => Vec::new(),
     }
 }
 
 impl DiagnosticSink for DiagnosticStats {
+    fn observe_peer_table(&self, peer_table: &HashMap<u16, Peer>) {
+        self.lock().peer_table = peer_table.clone();
+    }
+
     fn emit(&self, diagnostic: &ParserDiagnostic) {
         if diagnostic.severity != DiagnosticSeverity::Error {
             return;
@@ -465,6 +486,7 @@ impl DiagnosticSink for DiagnosticStats {
 pub enum DiagnosticEvent {
     /// A parsed record, with its raw bytes and any recoverable validation
     /// findings. An empty `warnings` vector means the record parsed clean.
+    #[non_exhaustive]
     Record {
         /// The parsed MRT record.
         record: MrtRecord,
@@ -640,6 +662,7 @@ impl<R: Read> Iterator for DiagnosticIterator<R> {
 #[non_exhaustive]
 pub enum DissectedDiagnosticEvent {
     /// A parsed record with its dissection tree and spanned warnings.
+    #[non_exhaustive]
     Record {
         /// The parsed MRT record.
         record: MrtRecord,
@@ -915,7 +938,11 @@ pub(crate) fn collect_record_diagnostics_occurrences(
                     peer_ip: peer.map(|peer| peer.peer_ip),
                     peer_index: Some(entry.peer_index),
                     entry_index: Some(entry_index as u32),
-                    prefix: Some(rib.prefix),
+                    prefix: Some({
+                        let mut prefix = rib.prefix;
+                        prefix.path_id = entry.path_id.or(rib.prefix.path_id);
+                        prefix
+                    }),
                     message_type: None,
                 };
                 extend_occurrences(
@@ -933,7 +960,11 @@ pub(crate) fn collect_record_diagnostics_occurrences(
                     peer_ip: peer.map(|peer| peer.peer_ip),
                     peer_index: Some(entry.peer_index),
                     entry_index: Some(entry_index as u32),
-                    prefix: Some(rib.nlri),
+                    prefix: Some({
+                        let mut prefix = rib.nlri;
+                        prefix.path_id = entry.path_id.or(rib.nlri.path_id);
+                        prefix
+                    }),
                     message_type: None,
                 };
                 extend_occurrences(
@@ -944,15 +975,31 @@ pub(crate) fn collect_record_diagnostics_occurrences(
             }
         }
         MrtMessage::TableDumpV2Message(TableDumpV2Message::GeoPeerTable(table)) => {
-            let context = OccurrenceContext {
-                peer_asn: None,
-                peer_ip: None,
-                peer_index: None,
-                entry_index: None,
-                prefix: None,
-                message_type: None,
-            };
-            extend_occurrences(&mut output, table.validation_warnings(), context);
+            for warning in table.validation_warnings() {
+                let geo_peer = match &warning {
+                    BgpValidationWarning::GeoPeerTableMixedNanCoordinates {
+                        peer_index: Some(index),
+                    } => table.geo_peers.get(*index).map(|geo| (*index, geo.peer)),
+                    _ => None,
+                };
+                let context = OccurrenceContext {
+                    peer_asn: geo_peer.map(|(_, peer)| peer.peer_asn.to_u32()),
+                    peer_ip: geo_peer.map(|(_, peer)| peer.peer_ip),
+                    peer_index: geo_peer.and_then(|(index, _)| u16::try_from(index).ok()),
+                    entry_index: None,
+                    prefix: None,
+                    message_type: None,
+                };
+                output.push(DiagnosticOccurrence {
+                    warning,
+                    peer_asn: context.peer_asn,
+                    peer_ip: context.peer_ip,
+                    peer_index: context.peer_index,
+                    entry_index: context.entry_index,
+                    prefix: context.prefix,
+                    message_type: context.message_type,
+                });
+            }
         }
         _ => {}
     }
