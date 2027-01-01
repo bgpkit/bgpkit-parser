@@ -383,8 +383,60 @@ fn parser_error_codes_are_stable() {
         ParserError::OversizedRecord { length: 1 }.code(),
         "oversized_record"
     );
+    assert_eq!(
+        ParserError::EofError(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "eof"
+        ))
+        .code(),
+        "eof_error"
+    );
     assert_eq!(ParserError::EofExpected.code(), "eof_expected");
+    assert_eq!(
+        ParserError::FilterError("bad filter".into()).code(),
+        "filter_error"
+    );
+    assert_eq!(
+        ParserError::InvalidLabeledNlriLength.code(),
+        "invalid_labeled_nlri_length"
+    );
+    assert_eq!(
+        ParserError::TruncatedLabeledNlri.code(),
+        "truncated_labeled_nlri"
+    );
+    assert_eq!(ParserError::TruncatedPrefix.code(), "truncated_prefix");
+    assert_eq!(
+        ParserError::MaxLabelStackDepthExceeded.code(),
+        "max_label_stack_depth_exceeded"
+    );
     assert_eq!(ParserError::InvalidPrefix.code(), "invalid_prefix");
+    assert_eq!(
+        ParserError::MpReachNextHopLengthMismatch {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            next_hop_length: 1,
+        }
+        .code(),
+        "mp_reach_next_hop_length_mismatch"
+    );
+    assert_eq!(
+        ParserError::MalformedFlowSpecNlri {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            reason: "bad".into(),
+        }
+        .code(),
+        "malformed_flow_spec_nlri"
+    );
+    assert_eq!(
+        ParserError::MalformedBgpsecPath {
+            reason: "bad".into(),
+        }
+        .code(),
+        "malformed_bgpsec_path"
+    );
+    assert_eq!(DiagnosticSeverity::Warning.to_string(), "warning");
+    assert_eq!(DiagnosticSeverity::Error.to_string(), "error");
 }
 
 #[cfg(feature = "cli")]
