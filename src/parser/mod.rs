@@ -437,11 +437,12 @@ impl<R: Read> BgpkitParser<R> {
     /// This is used in for loop `for item in parser{}`
     pub fn next_record(&mut self) -> Result<MrtRecord, ParserErrorWithBytes> {
         if self.text_dump_iter.is_some() {
-            return Err(ParserError::Unsupported(
+            let error = ParserError::Unsupported(
                 "text-dump parsers have no MRT record representation; iterate elements instead"
                     .to_string(),
-            )
-            .into());
+            );
+            self.emit_diagnostic_error(&error, None, self.diagnostics.stream_offset);
+            return Err(error.into());
         }
         if self.has_diagnostic_sink() {
             return self.next_record_with_diagnostics();

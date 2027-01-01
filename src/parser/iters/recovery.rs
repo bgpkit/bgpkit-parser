@@ -175,8 +175,9 @@ impl<R> RecoveringRecordIterator<R> {
             "text-dump parsers have no MRT record representation; iterate elements instead"
                 .to_string()
         });
+        let stream_offset = parser.diagnostics.stream_offset;
         Self {
-            reader: CarryoverReader::new(parser.reader),
+            reader: CarryoverReader::new_at(parser.reader, stream_offset),
             config,
             filters: parser.filters,
             elementor: Elementor::new(),
@@ -725,12 +726,12 @@ struct CarryoverReader<R> {
 }
 
 impl<R> CarryoverReader<R> {
-    fn new(inner: R) -> Self {
+    fn new_at(inner: R, offset: u64) -> Self {
         Self {
             inner,
             carryover: Vec::new(),
             carry_pos: 0,
-            offset: 0,
+            offset,
         }
     }
 

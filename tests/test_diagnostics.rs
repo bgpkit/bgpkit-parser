@@ -328,6 +328,38 @@ fn sink_disables_borrowed_counting_paths_without_consuming_records() {
 }
 
 #[test]
+fn recovering_iterator_preserves_midstream_offset_and_index() {
+    let first = clean_record(1_700_000_000, 113);
+    let first_len = first.len() as u64;
+    let mut input = first;
+    input.extend_from_slice(&prefixed_warning_record(1_700_000_001, 114));
+    let mut parser = BgpkitParser::from_reader(Cursor::new(input));
+    assert!(parser.next_record().is_ok());
+    let sink = CollectSink::new();
+    parser.set_diagnostic_sink(Some(sink.clone()));
+    let mut recovering = parser.into_recovering_record_iter(Default::default());
+    assert!(recovering.next().is_some());
+    let diagnostics = sink.items();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].record_index, 1);
+    assert_eq!(diagnostics[0].record_offset, first_len);
+}
+
+#[test]
+fn lean_diagnostic_iterator_emits_once_to_sink() {
+    let input = prefixed_warning_record(1_700_000_000, 113);
+    let sink = CollectSink::new();
+    let parser = BgpkitParser::from_reader(Cursor::new(input)).with_diagnostic_sink(sink.clone());
+    let events: Vec<_> = parser.into_diagnostic_iter().collect();
+    assert_eq!(events.len(), 1);
+    let diagnostics = sink.items();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].record_index, 0);
+    assert_eq!(diagnostics[0].byte_offset, 0);
+    assert!(diagnostics[0].byte_length.is_none());
+}
+
+#[test]
 fn parser_error_codes_are_stable() {
     assert_eq!(
         ParserError::IoError(std::io::Error::new(
