@@ -1,0 +1,414 @@
+//! MRT diagnostic export behavior: unified sink, offsets, filters, errors,
+//! diagnostic iterator parity, and the CLI JSONL writer.
+
+use bgpkit_parser::error::BgpValidationWarning;
+use bgpkit_parser::models::*;
+use bgpkit_parser::{
+    BgpkitParser, DiagnosticSeverity, DiagnosticSink, ParserDiagnostic, ParserError,
+};
+use bytes::Bytes;
+use std::io::Cursor;
+use std::sync::{Arc, Mutex};
+
+fn build_update(attrs: &[u8], announced: &[u8]) -> Bytes {
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&0u16.to_be_bytes());
+    msg.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+    msg.extend_from_slice(attrs);
+    msg.extend_from_slice(announced);
+    Bytes::from(msg)
+}
+
+fn bgp4mp_record(timestamp: u32, bgp_message: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&64496u32.to_be_bytes());
+    body.extend_from_slice(&64497u32.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&[192, 0, 2, 1]);
+    body.extend_from_slice(&[192, 0, 2, 2]);
+    body.extend_from_slice(bgp_message);
+
+    let header = CommonHeader {
+        timestamp,
+        microsecond_timestamp: None,
+        entry_type: EntryType::BGP4MP,
+        entry_subtype: Bgp4MpType::MessageAs4 as u16,
+        length: body.len() as u32,
+    };
+    let mut wire = header.encode().to_vec();
+    wire.extend_from_slice(&body);
+    wire
+}
+
+fn bgp_update_wire(attrs: &[u8], announced: &[u8]) -> Vec<u8> {
+    let body = build_update(attrs, announced);
+    let mut msg = vec![0xFF; 16];
+    msg.extend_from_slice(&((19 + body.len()) as u16).to_be_bytes());
+    msg.push(BgpMessageType::UPDATE as u8);
+    msg.extend_from_slice(&body);
+    msg
+}
+
+fn clean_attrs() -> Vec<u8> {
+    vec![
+        0x40, 0x01, 0x01, 0x00, 0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xFB, 0xF0, 0x40, 0x03,
+        0x04, 192, 0, 2, 254,
+    ]
+}
+
+fn as0_warning_attrs() -> Vec<u8> {
+    vec![
+        0x40, 0x01, 0x01, 0x00, // AS_SEQUENCE [64496, 0]
+        0x40, 0x02, 0x0A, 0x02, 0x02, 0x00, 0x00, 0xFB, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x40, 0x03,
+        0x04, 192, 0, 2, 254,
+    ]
+}
+
+fn prefixed_warning_record(timestamp: u32, last_octet: u8) -> Vec<u8> {
+    let announced = [24, 203, 0, last_octet];
+    bgp4mp_record(
+        timestamp,
+        &bgp_update_wire(&as0_warning_attrs(), &announced),
+    )
+}
+
+fn clean_record(timestamp: u32, last_octet: u8) -> Vec<u8> {
+    let announced = [24, 203, 0, last_octet];
+    bgp4mp_record(timestamp, &bgp_update_wire(&clean_attrs(), &announced))
+}
+
+fn malformed_body_record(timestamp: u32) -> Vec<u8> {
+    // A complete BGP4MP envelope whose embedded BGP message header declares
+    // an illegal length (< 19). The MRT framing is complete, so the record
+    // boundary is known and the iterator continues after it.
+    let mut bgp = vec![0xFF; 16];
+    bgp.extend_from_slice(&18u16.to_be_bytes());
+    bgp.push(BgpMessageType::UPDATE as u8);
+    bgp4mp_record(timestamp, &bgp)
+}
+
+#[derive(Default)]
+struct CollectSink {
+    items: Mutex<Vec<ParserDiagnostic>>,
+    accept: Option<DiagnosticSeverity>,
+}
+
+impl CollectSink {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn only(severity: DiagnosticSeverity) -> Arc<Self> {
+        Arc::new(Self {
+            items: Mutex::new(Vec::new()),
+            accept: Some(severity),
+        })
+    }
+
+    fn items(&self) -> Vec<ParserDiagnostic> {
+        self.items.lock().unwrap().clone()
+    }
+}
+
+impl DiagnosticSink for CollectSink {
+    fn emit(&self, diagnostic: &ParserDiagnostic) {
+        self.items.lock().unwrap().push(diagnostic.clone());
+    }
+
+    fn accepts(&self, severity: DiagnosticSeverity) -> bool {
+        self.accept.is_none_or(|accepted| accepted == severity)
+    }
+}
+
+#[test]
+fn sink_matches_diagnostic_iterator_and_offsets() {
+    let first = prefixed_warning_record(1_700_000_000, 113);
+    let second = clean_record(1_700_000_001, 114);
+    let mut input = first;
+    input.extend_from_slice(&second);
+
+    let sink = CollectSink::new();
+    let parser = BgpkitParser::from_reader(Cursor::new(input.clone()))
+        .with_diagnostic_source("fixture.mrt")
+        .with_diagnostic_sink(sink.clone());
+    let records: Vec<_> = parser.into_record_iter().collect();
+    assert_eq!(records.len(), 2);
+
+    let diagnostics = sink.items();
+    assert_eq!(diagnostics.len(), 1);
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic.severity, DiagnosticSeverity::Warning);
+    assert_eq!(diagnostic.code, "as_path_contains_as0");
+    assert_eq!(diagnostic.file.as_deref(), Some("fixture.mrt"));
+    assert_eq!(diagnostic.record_index, 0);
+    assert_eq!(diagnostic.record_offset, 0);
+    assert_eq!(diagnostic.byte_offset, 0);
+    assert!(diagnostic.byte_length.is_none());
+    assert_eq!(diagnostic.timestamp, Some(1_700_000_000));
+    assert_eq!(diagnostic.record_type, Some(EntryType::BGP4MP as u16));
+    assert_eq!(
+        diagnostic.record_subtype,
+        Some(Bgp4MpType::MessageAs4 as u16)
+    );
+    assert!(matches!(
+        diagnostic.details,
+        Some(bgpkit_parser::DiagnosticDetails::Validation { .. })
+    ));
+
+    // The diagnostic iterator's warning list must match the sink's codes.
+    let iterator_warnings: Vec<_> = BgpkitParser::from_reader(Cursor::new(input))
+        .into_diagnostic_iter()
+        .filter_map(|event| match event {
+            bgpkit_parser::DiagnosticEvent::Record { warnings, .. } => Some(warnings),
+            _ => None,
+        })
+        .flatten()
+        .map(|warning| warning.code())
+        .collect();
+    assert_eq!(iterator_warnings, vec!["as_path_contains_as0"]);
+
+    // A clean record occupies index 0 and advances the stream offset before
+    // the following warning record is reported.
+    let sink2 = CollectSink::new();
+    let first_clean = clean_record(1_700_000_003, 116);
+    let first_clean_len = first_clean.len() as u64;
+    let mut input2 = first_clean;
+    input2.extend_from_slice(&prefixed_warning_record(1_700_000_002, 115));
+    let parser2 =
+        BgpkitParser::from_reader(Cursor::new(input2)).with_diagnostic_sink(sink2.clone());
+    let _ = parser2.into_record_iter().count();
+    let diagnostics2 = sink2.items();
+    assert_eq!(diagnostics2.len(), 1);
+    assert_eq!(diagnostics2[0].record_index, 1);
+    assert_eq!(diagnostics2[0].record_offset, first_clean_len);
+}
+
+fn open_bad_marker_record(timestamp: u32) -> Vec<u8> {
+    let body: Vec<u8> = vec![4, 0xFC, 0x00, 0x00, 180, 192, 0, 2, 1, 0];
+    let mut msg = vec![0xFF; 16];
+    msg[0] = 0xFE;
+    msg.extend_from_slice(&((19 + body.len()) as u16).to_be_bytes());
+    msg.push(BgpMessageType::OPEN as u8);
+    msg.extend_from_slice(&body);
+    bgp4mp_record(timestamp, &msg)
+}
+
+#[test]
+fn non_update_header_warnings_reach_sink() {
+    let sink = CollectSink::new();
+    let parser = BgpkitParser::from_reader(Cursor::new(open_bad_marker_record(1_700_000_000)))
+        .with_diagnostic_sink(sink.clone());
+    let records: Vec<_> = parser.into_record_iter().collect();
+    assert_eq!(records.len(), 1);
+    let diagnostics = sink.items();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        diagnostics[0].code,
+        BgpValidationWarning::MessageHeaderConnectionNotSynchronized.code()
+    );
+    assert_eq!(diagnostics[0].record_type, Some(EntryType::BGP4MP as u16));
+}
+
+#[test]
+fn filtered_elem_iterator_still_reports_all_record_warnings() {
+    let included = prefixed_warning_record(1_700_000_000, 113);
+    let excluded = prefixed_warning_record(1_700_000_001, 200);
+    let mut input = included;
+    input.extend_from_slice(&excluded);
+
+    let sink = CollectSink::new();
+    let parser = BgpkitParser::from_reader(Cursor::new(input))
+        .add_filter("prefix", "203.0.113.0/24")
+        .unwrap()
+        .with_diagnostic_sink(sink.clone());
+    let elems: Vec<_> = parser.into_elem_iter().collect();
+    assert!(!elems.is_empty());
+    assert!(elems
+        .iter()
+        .all(|elem| elem.prefix.prefix == "203.0.113.0/24".parse().unwrap()));
+
+    let diagnostics = sink.items();
+    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(diagnostics[0].record_index, 0);
+    assert_eq!(diagnostics[1].record_index, 1);
+    assert!(diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.code == "as_path_contains_as0"));
+}
+
+#[test]
+fn parse_error_and_next_record_offsets_are_reported() {
+    let bad = malformed_body_record(1_700_000_000);
+    let bad_len = bad.len();
+    let good = clean_record(1_700_000_001, 113);
+    let mut input = bad;
+    input.extend_from_slice(&good);
+
+    let sink = CollectSink::new();
+    let parser = BgpkitParser::from_reader(Cursor::new(input)).with_diagnostic_sink(sink.clone());
+    let results: Vec<_> = parser.into_fallible_record_iter().collect();
+    assert_eq!(results.len(), 2);
+    assert!(results[0].is_err());
+    assert!(results[1].is_ok());
+
+    let diagnostics = sink.items();
+    assert_eq!(diagnostics.len(), 1);
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic.severity, DiagnosticSeverity::Error);
+    assert_eq!(diagnostic.code, "parse_error");
+    assert_eq!(diagnostic.record_index, 0);
+    assert_eq!(diagnostic.record_offset, 0);
+    assert_eq!(diagnostic.timestamp, Some(1_700_000_000));
+    assert_eq!(diagnostic.record_type, Some(EntryType::BGP4MP as u16));
+    assert!(diagnostic.details.is_none());
+    assert_eq!(diagnostic.byte_offset, 0);
+    assert!(bad_len > 0);
+}
+
+#[test]
+fn sink_accepts_can_filter_by_severity() {
+    let input = {
+        let mut bytes = malformed_body_record(1_700_000_000);
+        bytes.extend_from_slice(&prefixed_warning_record(1_700_000_001, 113));
+        bytes
+    };
+    let sink = CollectSink::only(DiagnosticSeverity::Error);
+    let parser = BgpkitParser::from_reader(Cursor::new(input)).with_diagnostic_sink(sink.clone());
+    let _ = parser.into_fallible_record_iter().count();
+    let diagnostics = sink.items();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].severity, DiagnosticSeverity::Error);
+}
+
+#[test]
+fn diagnostic_iterator_dissection_emits_spans_once() {
+    let input = prefixed_warning_record(1_700_000_000, 113);
+    let sink = CollectSink::new();
+    let parser = BgpkitParser::from_reader(Cursor::new(input)).with_diagnostic_sink(sink.clone());
+    let events: Vec<_> = parser.into_diagnostic_iter().with_dissection().collect();
+    assert_eq!(events.len(), 1);
+    let diagnostics = sink.items();
+    assert_eq!(diagnostics.len(), 1);
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic.code, "as_path_contains_as0");
+    assert!(diagnostic.byte_offset >= diagnostic.record_offset);
+    assert!(diagnostic.byte_length.is_some());
+}
+
+#[test]
+fn parser_error_codes_are_stable() {
+    assert_eq!(
+        ParserError::IoError(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "eof"
+        ))
+        .code(),
+        "eof_error"
+    );
+    assert_eq!(
+        ParserError::IoError(std::io::Error::other("other")).code(),
+        "io_error"
+    );
+    assert_eq!(ParserError::ParseError("bad".into()).code(), "parse_error");
+    assert_eq!(
+        ParserError::TruncatedMsg("bad".into()).code(),
+        "truncated_msg"
+    );
+    assert_eq!(ParserError::Unsupported("bad".into()).code(), "unsupported");
+    assert_eq!(
+        ParserError::OversizedRecord { length: 1 }.code(),
+        "oversized_record"
+    );
+    assert_eq!(ParserError::EofExpected.code(), "eof_expected");
+    assert_eq!(ParserError::InvalidPrefix.code(), "invalid_prefix");
+}
+
+#[test]
+fn cli_diagnostics_json_writes_a_single_leveled_stream() {
+    let unique = format!(
+        "bgpkit-parser-diagnostics-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("input.mrt");
+    let output = dir.join("diagnostics.jsonl");
+    let mut bytes = prefixed_warning_record(1_700_000_000, 113);
+    bytes.extend_from_slice(&malformed_body_record(1_700_000_001));
+    bytes.extend_from_slice(&clean_record(1_700_000_002, 114));
+    std::fs::write(&input, &bytes).unwrap();
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_bgpkit-parser"))
+        .args([
+            input.to_str().unwrap(),
+            "--records-count",
+            "--diagnostics-json",
+            output.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let text = std::fs::read_to_string(&output).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(first["severity"], "warning");
+    assert_eq!(first["code"], "as_path_contains_as0");
+    assert_eq!(first["record_index"], 0);
+    assert_eq!(second["severity"], "error");
+    assert_eq!(second["code"], "parse_error");
+    assert_eq!(second["record_index"], 1);
+    assert_eq!(second["details"], serde_json::Value::Null);
+    assert!(first["details"]["warning"].is_string());
+
+    // The same stream is produced by the hex and recover pipelines.
+    for extra in [
+        vec!["--hex", "--format", "json"],
+        vec!["--records-count", "--recover"],
+    ] {
+        let path = dir.join(format!(
+            "diagnostics-{}.jsonl",
+            extra[0].trim_start_matches('-')
+        ));
+        let mut args = vec![
+            input.to_str().unwrap().to_string(),
+            "--diagnostics-json".to_string(),
+            path.to_str().unwrap().to_string(),
+        ];
+        args.extend(extra.into_iter().map(str::to_string));
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_bgpkit-parser"))
+            .args(&args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("\"severity\":\"warning\"")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("\"severity\":\"error\"")));
+    }
+
+    // Refuses to overwrite the input file.
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_bgpkit-parser"))
+        .args([
+            input.to_str().unwrap(),
+            "--diagnostics-json",
+            input.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    assert_eq!(std::fs::read(&input).unwrap(), bytes);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

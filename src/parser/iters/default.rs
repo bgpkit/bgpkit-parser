@@ -60,6 +60,7 @@ impl<R: Read> Iterator for RecordIterator<R> {
         // A record skipped here never raises its parse error, and core-dump mode stops at the
         // first one, so pushdown is off while dumping.
         let record_pushdown = !self.parser.core_dump
+            && !self.parser.has_diagnostic_sink()
             && crate::parser::filter::has_record_level_constraint(&self.parser.filters);
         loop {
             let next_record = if record_pushdown {
@@ -120,7 +121,7 @@ impl<R> ElemIterator<R> {
     pub(crate) fn new(parser: BgpkitParser<R>) -> Self {
         // The framed path reads records through the parser's own buffer; the element loop applies
         // the screen and the filters to what it produces.
-        let framed = !parser.core_dump;
+        let framed = !parser.core_dump && !parser.has_diagnostic_sink();
         let screen =
             crate::parser::attr_scan::EntryScreen::new(&parser.filters).map(std::sync::Arc::new);
         ElemIterator {

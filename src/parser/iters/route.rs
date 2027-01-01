@@ -536,7 +536,10 @@ pub struct RouteIterator<R> {
 }
 
 impl<R> RouteIterator<R> {
-    pub(crate) fn new(parser: BgpkitParser<R>) -> Self {
+    pub(crate) fn new(mut parser: BgpkitParser<R>) -> Self {
+        if parser.has_diagnostic_sink() {
+            parser.warn_diagnostics_unsupported_once("into_route_iter");
+        }
         Self {
             parser,
             pending_routes: RouteRecordIter::Empty,
@@ -628,7 +631,10 @@ pub struct FallibleRouteIterator<R> {
 }
 
 impl<R> FallibleRouteIterator<R> {
-    pub(crate) fn new(parser: BgpkitParser<R>) -> Self {
+    pub(crate) fn new(mut parser: BgpkitParser<R>) -> Self {
+        if parser.has_diagnostic_sink() {
+            parser.warn_diagnostics_unsupported_once("into_fallible_route_iter");
+        }
         Self {
             parser,
             pending_routes: RouteRecordIter::Empty,

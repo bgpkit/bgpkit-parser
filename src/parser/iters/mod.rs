@@ -29,8 +29,10 @@ mod update;
 // Re-export all iterator types for convenience
 pub use default::{ElemIterator, RecordIterator};
 pub use diagnostic::{
-    record_validation_warnings, record_validation_warnings_with_raw, span_record_warnings,
-    DiagnosticEvent, DiagnosticIterator, DissectedDiagnosticEvent, DissectingDiagnosticIterator,
+    record_validation_warnings, record_validation_warnings_with_body,
+    record_validation_warnings_with_raw, span_record_warnings, DiagnosticDetails, DiagnosticEvent,
+    DiagnosticIterator, DiagnosticSeverity, DiagnosticSink, DissectedDiagnosticEvent,
+    DissectingDiagnosticIterator, ParserDiagnostic,
 };
 pub use elem_ref::{
     AsPathIter, AsPathView, AsnsIter, AsnsView, CommunitiesIter, CommunitiesView, ElemRef,
@@ -98,10 +100,79 @@ fn next_fallible_raw_record(
     }
 }
 
+fn next_fallible_record_with_diagnostics<R: Read>(
+    parser: &mut BgpkitParser<R>,
+    finished: &mut bool,
+) -> Option<Result<MrtRecord, ParserErrorWithBytes>> {
+    if *finished {
+        return None;
+    }
+    let record_start = parser.diagnostics.stream_offset;
+    let raw_record =
+        match crate::parser::mrt::mrt_record::chunk_mrt_record_with_context(&mut parser.reader) {
+            Ok(record) => record,
+            Err(err) => {
+                if matches!(err.error, ParserError::EofExpected) {
+                    *finished = true;
+                    return None;
+                }
+                match &err.error {
+                    ParserError::IoError(io_error) | ParserError::EofError(io_error) => {
+                        let nothing_consumed = err.bytes.as_ref().is_none_or(Vec::is_empty);
+                        *finished = !(nothing_consumed
+                            && matches!(
+                                io_error.kind(),
+                                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                            ));
+                    }
+                    ParserError::OversizedRecord { .. } => *finished = true,
+                    _ => {}
+                }
+                parser.emit_diagnostic_error(&err.error, err.common_header.as_ref(), record_start);
+                parser.advance_diagnostics_consumed(
+                    err.bytes.as_ref().map_or(0, |bytes| bytes.len() as u64),
+                );
+                return Some(Err(ParserErrorWithBytes {
+                    error: err.error,
+                    bytes: err.bytes,
+                }));
+            }
+        };
+    let header = raw_record.common_header;
+    let used_zebra = crate::parser::mrt::mrt_record::raw_record_uses_zebra_compat(&raw_record);
+    let consumed = (raw_record.header_bytes.len() + raw_record.message_bytes.len()) as u64;
+    match raw_record.clone().parse() {
+        Ok(record) => {
+            parser.emit_diagnostic_warnings(
+                &record,
+                &header,
+                &raw_record.message_bytes,
+                record_start,
+            );
+            parser.advance_diagnostics_consumed(consumed);
+            if used_zebra {
+                parser.warn_zebra_compat_once();
+            }
+            Some(Ok(record))
+        }
+        Err(error) => {
+            parser.emit_diagnostic_error(&error, Some(&header), record_start);
+            parser.advance_diagnostics_consumed(consumed);
+            Some(Err(ParserErrorWithBytes {
+                error,
+                bytes: Some(raw_record.raw_bytes().to_vec()),
+            }))
+        }
+    }
+}
+
 fn next_fallible_record<R: Read>(
     parser: &mut BgpkitParser<R>,
     finished: &mut bool,
 ) -> Option<Result<MrtRecord, ParserErrorWithBytes>> {
+    if parser.has_diagnostic_sink() {
+        return next_fallible_record_with_diagnostics(parser, finished);
+    }
     let raw_record = match next_fallible_raw_record(&mut parser.reader, finished)? {
         Ok(record) => record,
         Err(error) => return Some(Err(error)),
@@ -288,7 +359,10 @@ impl<R> BgpkitParser<R> {
         ElemIterator::new(self)
     }
 
-    pub fn into_raw_record_iter(self) -> RawRecordIterator<R> {
+    pub fn into_raw_record_iter(mut self) -> RawRecordIterator<R> {
+        if self.has_diagnostic_sink() {
+            self.warn_diagnostics_unsupported_once("into_raw_record_iter");
+        }
         RawRecordIterator::new(self)
     }
 
@@ -550,11 +624,14 @@ impl<R> BgpkitParser<R> {
     /// ```
     ///
     pub fn into_elementor_and_raw_record_iter(
-        self,
+        mut self,
     ) -> (Elementor, impl Iterator<Item = RawMrtRecord>)
     where
         R: Read,
     {
+        if self.has_diagnostic_sink() {
+            self.warn_diagnostics_unsupported_once("into_elementor_and_raw_record_iter");
+        }
         let mut raw_iter = RawRecordIterator::new(self).peekable();
         let elementor = match raw_iter.peek().cloned().and_then(|r| r.parse().ok()) {
             Some(MrtRecord {

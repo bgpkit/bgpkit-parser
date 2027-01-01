@@ -506,6 +506,7 @@ Options:
   -e, --elems-count              Count BGP elems
   -r, --records-count            Count MRT records
       --recover                  Recover after damaged MRT framing and report skipped byte ranges on stderr
+      --diagnostics-json <PATH>  Write MRT parse diagnostics (warnings and errors) as JSON Lines
   -o, --origin-asn <ORIGIN_ASN>  Filter by origin AS Number
   -f, --filter <FILTERS>         Generic filter expression (key=value or key!=value)
   -p, --prefix <PREFIX>          Filter by network prefix
@@ -554,6 +555,13 @@ bgpkit-parser -e updates.20211001.0000.bz2
 ### Recover records after damaged framing
 ```bash
 bgpkit-parser --recover -e damaged-updates.gz
+```
+
+### Export MRT parse diagnostics as JSON Lines
+```bash
+bgpkit-parser updates.mrt.gz --diagnostics-json diagnostics.jsonl
+# filter one severity with jq
+jq -c 'select(.severity == "warning") | {record_index, code, message, byte_offset}' diagnostics.jsonl
 ```
 
 ### Cache remote files for faster repeated access

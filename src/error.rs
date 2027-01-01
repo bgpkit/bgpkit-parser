@@ -67,6 +67,36 @@ pub enum ParserError {
 
 impl Error for ParserError {}
 
+impl ParserError {
+    /// Stable snake_case machine-readable code for diagnostics export.
+    ///
+    /// This is a public contract: never localize it, reuse a code for a
+    /// different failure class, or derive it from the Display text.
+    pub fn code(&self) -> &'static str {
+        match self {
+            ParserError::IoError(error) if error.kind() == ErrorKind::UnexpectedEof => "eof_error",
+            ParserError::IoError(_) => "io_error",
+            ParserError::EofError(_) => "eof_error",
+            #[cfg(feature = "oneio")]
+            ParserError::OneIoError(_) => "oneio_error",
+            ParserError::EofExpected => "eof_expected",
+            ParserError::ParseError(_) => "parse_error",
+            ParserError::TruncatedMsg(_) => "truncated_msg",
+            ParserError::Unsupported(_) => "unsupported",
+            ParserError::OversizedRecord { .. } => "oversized_record",
+            ParserError::FilterError(_) => "filter_error",
+            ParserError::InvalidLabeledNlriLength => "invalid_labeled_nlri_length",
+            ParserError::TruncatedLabeledNlri => "truncated_labeled_nlri",
+            ParserError::TruncatedPrefix => "truncated_prefix",
+            ParserError::MaxLabelStackDepthExceeded => "max_label_stack_depth_exceeded",
+            ParserError::InvalidPrefix => "invalid_prefix",
+            ParserError::MpReachNextHopLengthMismatch { .. } => "mp_reach_next_hop_length_mismatch",
+            ParserError::MalformedFlowSpecNlri { .. } => "malformed_flow_spec_nlri",
+            ParserError::MalformedBgpsecPath { .. } => "malformed_bgpsec_path",
+        }
+    }
+}
+
 /// Errors that can occur when encoding BGP/MRT messages to wire format.
 ///
 /// These arise when in-memory data structures contain values that cannot be

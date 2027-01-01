@@ -8,6 +8,7 @@ parser module maintains the main logic for processing BGP and MRT messages.
 use crate::models::{BgpElem, MrtRecord};
 use log::{debug, error, warn};
 use std::io::{BufReader, Cursor, Read};
+use std::sync::Arc;
 pub use text_dump::{detect_text_dump, infer_timestamp_from_path, TextDumpElemIterator};
 
 #[macro_use]
@@ -49,6 +50,137 @@ pub use rislive::{
     parse_ris_live_message_raw, parse_ris_live_message_raw_full, RisLiveElemIter,
 };
 
+/// Opt-in diagnostic stream state owned by the parser.
+pub(crate) struct DiagnosticState {
+    pub(crate) sink: Option<Arc<dyn iters::DiagnosticSink>>,
+    pub(crate) source_label: Option<String>,
+    pub(crate) record_index: u64,
+    pub(crate) stream_offset: u64,
+    pub(crate) warned_unsupported: bool,
+}
+
+impl DiagnosticState {
+    pub(crate) fn new(source_label: Option<String>) -> Self {
+        Self {
+            sink: None,
+            source_label,
+            record_index: 0,
+            stream_offset: 0,
+            warned_unsupported: false,
+        }
+    }
+
+    pub(crate) fn advance(&mut self, consumed: u64) {
+        self.record_index = self.record_index.saturating_add(1);
+        self.stream_offset = self.stream_offset.saturating_add(consumed);
+    }
+
+    pub(crate) fn emit_error(
+        &self,
+        error: &ParserError,
+        header: Option<&crate::models::CommonHeader>,
+        record_offset: u64,
+    ) {
+        if matches!(error, ParserError::EofExpected) {
+            return;
+        }
+        let Some(sink) = self.sink.as_ref() else {
+            return;
+        };
+        if !sink.accepts(iters::DiagnosticSeverity::Error) {
+            return;
+        }
+        let diagnostic = iters::ParserDiagnostic {
+            severity: iters::DiagnosticSeverity::Error,
+            code: error.code(),
+            message: error.to_string(),
+            file: self.source_label.clone(),
+            record_index: self.record_index,
+            record_offset,
+            byte_offset: record_offset,
+            byte_length: None,
+            timestamp: header.map(|h| h.timestamp),
+            record_type: header.map(|h| h.entry_type as u16),
+            record_subtype: header.map(|h| h.entry_subtype),
+            details: None,
+        };
+        sink.emit(&diagnostic);
+    }
+
+    pub(crate) fn emit_spanned_warnings(
+        &self,
+        warnings: &[crate::models::SpannedWarning],
+        header: &crate::models::CommonHeader,
+        record_offset: u64,
+    ) {
+        let Some(sink) = self.sink.as_ref() else {
+            return;
+        };
+        if !sink.accepts(iters::DiagnosticSeverity::Warning) {
+            return;
+        }
+        let file = self.source_label.clone();
+        for spanned in warnings {
+            let byte_offset = record_offset.saturating_add(u64::from(spanned.span.offset));
+            let diagnostic = iters::ParserDiagnostic {
+                severity: iters::DiagnosticSeverity::Warning,
+                code: spanned.warning.code(),
+                message: spanned.warning.to_string(),
+                file: file.clone(),
+                record_index: self.record_index,
+                record_offset,
+                byte_offset,
+                byte_length: Some(spanned.span.length),
+                timestamp: Some(header.timestamp),
+                record_type: Some(header.entry_type as u16),
+                record_subtype: Some(header.entry_subtype),
+                details: Some(iters::DiagnosticDetails::Validation {
+                    action: spanned.warning.action(),
+                    warning: spanned.warning.clone(),
+                }),
+            };
+            sink.emit(&diagnostic);
+        }
+    }
+
+    pub(crate) fn emit_warnings(
+        &self,
+        record: &MrtRecord,
+        header: &crate::models::CommonHeader,
+        body: &[u8],
+        record_offset: u64,
+    ) {
+        let Some(sink) = self.sink.as_ref() else {
+            return;
+        };
+        if !sink.accepts(iters::DiagnosticSeverity::Warning) {
+            return;
+        }
+        let warnings = iters::record_validation_warnings_with_body(record, header, body);
+        let file = self.source_label.clone();
+        for warning in warnings {
+            let diagnostic = iters::ParserDiagnostic {
+                severity: iters::DiagnosticSeverity::Warning,
+                code: warning.code(),
+                message: warning.to_string(),
+                file: file.clone(),
+                record_index: self.record_index,
+                record_offset,
+                byte_offset: record_offset,
+                byte_length: None,
+                timestamp: Some(header.timestamp),
+                record_type: Some(header.entry_type as u16),
+                record_subtype: Some(header.entry_subtype),
+                details: Some(iters::DiagnosticDetails::Validation {
+                    action: warning.action(),
+                    warning,
+                }),
+            };
+            sink.emit(&diagnostic);
+        }
+    }
+}
+
 pub struct BgpkitParser<R> {
     reader: R,
     core_dump: bool,
@@ -59,6 +191,8 @@ pub struct BgpkitParser<R> {
     text_dump_iter: Option<Box<dyn Iterator<Item = BgpElem> + Send>>,
     /// Reusable buffer/table state for [`Self::next_record_elems`].
     elem_view_state: iters::elem_ref::ElemViewState,
+    /// Opt-in MRT diagnostic sink and stream position state.
+    pub(crate) diagnostics: DiagnosticState,
 }
 
 pub(crate) struct ParserOptions {
@@ -144,6 +278,7 @@ impl BgpkitParser<Box<dyn Read + Send>> {
             options: ParserOptions::default(),
             text_dump_iter: None,
             elem_view_state: Default::default(),
+            diagnostics: DiagnosticState::new(Some(path.to_string())),
         })
     }
 
@@ -177,6 +312,7 @@ impl BgpkitParser<Box<dyn Read + Send>> {
             options: ParserOptions::default(),
             text_dump_iter: None,
             elem_view_state: Default::default(),
+            diagnostics: DiagnosticState::new(Some(path.to_string())),
         })
     }
 
@@ -199,6 +335,7 @@ impl BgpkitParser<Box<dyn Read + Send>> {
             options: ParserOptions::default(),
             text_dump_iter: None,
             elem_view_state: Default::default(),
+            diagnostics: DiagnosticState::new(Some(path.to_string())),
         })
     }
 
@@ -227,7 +364,9 @@ impl BgpkitParser<Box<dyn Read + Send>> {
     pub fn new_text(path: &str) -> Result<Self, ParserErrorWithBytes> {
         let timestamp = infer_timestamp_from_path(path).unwrap_or(0.0);
         let reader = get_reader(path)?;
-        Self::from_text_reader_with_timestamp(reader, timestamp)
+        let mut parser = Self::from_text_reader_with_timestamp(reader, timestamp)?;
+        parser.diagnostics.source_label = Some(path.to_string());
+        Ok(parser)
     }
 
     /// Create a parser that auto-detects whether the input is an MRT file or a
@@ -250,7 +389,10 @@ impl BgpkitParser<Box<dyn Read + Send>> {
     /// ```
     pub fn new_auto(path: &str) -> Result<Self, ParserErrorWithBytes> {
         let reader = get_reader(path)?;
-        Self::from_auto_reader_with_timestamp(reader, infer_timestamp_from_path(path))
+        let mut parser =
+            Self::from_auto_reader_with_timestamp(reader, infer_timestamp_from_path(path))?;
+        parser.diagnostics.source_label = Some(path.to_string());
+        Ok(parser)
     }
 }
 
@@ -272,6 +414,7 @@ impl<R: Read> BgpkitParser<R> {
             options: ParserOptions::default(),
             text_dump_iter: None,
             elem_view_state: Default::default(),
+            diagnostics: DiagnosticState::new(None),
         }
     }
 
@@ -283,6 +426,9 @@ impl<R: Read> BgpkitParser<R> {
                     .to_string(),
             )
             .into());
+        }
+        if self.has_diagnostic_sink() {
+            return self.next_record_with_diagnostics();
         }
         let parsed = mrt::mrt_record::parse_mrt_record_with_zebra_compat(&mut self.reader);
         if let Err(error) = &parsed {
@@ -301,6 +447,53 @@ impl<R: Read> BgpkitParser<R> {
         // remainder.
         self.elem_view_state.advanced = true;
         Ok(record)
+    }
+
+    fn next_record_with_diagnostics(&mut self) -> Result<MrtRecord, ParserErrorWithBytes> {
+        let record_start = self.diagnostics.stream_offset;
+        let raw = match mrt::mrt_record::chunk_mrt_record_with_context(&mut self.reader) {
+            Ok(raw) => raw,
+            Err(err) => {
+                if matches!(err.error, ParserError::EofExpected) {
+                    return Err(ParserErrorWithBytes {
+                        error: err.error,
+                        bytes: err.bytes,
+                    });
+                }
+                self.emit_diagnostic_error(&err.error, err.common_header.as_ref(), record_start);
+                self.advance_diagnostics_consumed(
+                    err.bytes.as_ref().map_or(0, |bytes| bytes.len() as u64),
+                );
+                self.elem_view_state.advanced = true;
+                return Err(ParserErrorWithBytes {
+                    error: err.error,
+                    bytes: err.bytes,
+                });
+            }
+        };
+        let header = raw.common_header;
+        let used_zebra_compat = mrt::mrt_record::raw_record_uses_zebra_compat(&raw);
+        let consumed = (raw.header_bytes.len() + raw.message_bytes.len()) as u64;
+        match raw.clone().parse() {
+            Ok(record) => {
+                self.emit_diagnostic_warnings(&record, &header, &raw.message_bytes, record_start);
+                self.advance_diagnostics_consumed(consumed);
+                self.elem_view_state.advanced = true;
+                if used_zebra_compat {
+                    self.warn_zebra_compat_once();
+                }
+                Ok(record)
+            }
+            Err(error) => {
+                self.emit_diagnostic_error(&error, Some(&header), record_start);
+                self.advance_diagnostics_consumed(consumed);
+                self.elem_view_state.advanced = true;
+                Err(ParserErrorWithBytes {
+                    error,
+                    bytes: Some(raw.raw_bytes().to_vec()),
+                })
+            }
+        }
     }
 
     /// Advance to the next record, skipping records that provably yield no element `filters` keeps.
@@ -412,6 +605,10 @@ impl<R: Read> BgpkitParser<R> {
     /// asked for a filter is worse than refusing. Use [`into_elem_iter`](Self::into_elem_iter) when
     /// the parser carries filters.
     pub fn next_record_elems(&mut self) -> Option<RecordElems<'_>> {
+        if self.has_diagnostic_sink() {
+            self.warn_diagnostics_unsupported_once("next_record_elems");
+            return None;
+        }
         iters::elem_ref::next_record_elems_impl(self)
     }
 
@@ -426,7 +623,7 @@ impl<R: Read> BgpkitParser<R> {
     /// borrowed view refuses rather than return unfiltered elements. Use [`Self::into_elem_iter`]
     /// for those.
     pub fn count_elems(&mut self) -> Option<usize> {
-        if !self.filters.is_empty() {
+        if !self.filters.is_empty() || self.has_diagnostic_sink() {
             return None;
         }
         iters::elem_ref::count_elems(self)
@@ -459,6 +656,7 @@ impl BgpkitParser<Box<dyn Read + Send>> {
             options: ParserOptions::default(),
             text_dump_iter: Some(Box::new(iter)),
             elem_view_state: Default::default(),
+            diagnostics: DiagnosticState::new(None),
         })
     }
 
@@ -490,6 +688,7 @@ impl BgpkitParser<Box<dyn Read + Send>> {
                 options: ParserOptions::default(),
                 text_dump_iter: Some(Box::new(iter)),
                 elem_view_state: Default::default(),
+                diagnostics: DiagnosticState::new(None),
             })
         } else {
             Ok(BgpkitParser {
@@ -499,12 +698,68 @@ impl BgpkitParser<Box<dyn Read + Send>> {
                 options: ParserOptions::default(),
                 text_dump_iter: None,
                 elem_view_state: Default::default(),
+                diagnostics: DiagnosticState::new(None),
             })
         }
     }
 }
 
 impl<R> BgpkitParser<R> {
+    /// Attach an opt-in diagnostic sink to this parser.
+    pub fn with_diagnostic_sink(mut self, sink: Arc<dyn iters::DiagnosticSink>) -> Self {
+        self.diagnostics.sink = Some(sink);
+        self
+    }
+
+    /// Replace or clear this parser's diagnostic sink.
+    pub fn set_diagnostic_sink(&mut self, sink: Option<Arc<dyn iters::DiagnosticSink>>) {
+        self.diagnostics.sink = sink;
+    }
+
+    /// Set the source label reported in diagnostic `file` fields for readers
+    /// created without a path.
+    pub fn with_diagnostic_source(mut self, source: impl Into<String>) -> Self {
+        self.diagnostics.source_label = Some(source.into());
+        self
+    }
+
+    pub(crate) fn has_diagnostic_sink(&self) -> bool {
+        self.diagnostics.sink.is_some()
+    }
+
+    pub(crate) fn warn_diagnostics_unsupported_once(&mut self, api: &str) {
+        if self.options.show_warnings && !self.diagnostics.warned_unsupported {
+            warn!(
+                "{api} does not emit MRT diagnostics; use into_record_iter, into_elem_iter, into_diagnostic_iter, or the recovering iterators when recovering (further calls will not be logged)."
+            );
+            self.diagnostics.warned_unsupported = true;
+        }
+    }
+
+    pub(crate) fn emit_diagnostic_error(
+        &self,
+        error: &ParserError,
+        header: Option<&crate::models::CommonHeader>,
+        record_offset: u64,
+    ) {
+        self.diagnostics.emit_error(error, header, record_offset);
+    }
+
+    pub(crate) fn emit_diagnostic_warnings(
+        &self,
+        record: &MrtRecord,
+        header: &crate::models::CommonHeader,
+        body: &[u8],
+        record_offset: u64,
+    ) {
+        self.diagnostics
+            .emit_warnings(record, header, body, record_offset);
+    }
+
+    pub(crate) fn advance_diagnostics_consumed(&mut self, consumed: u64) {
+        self.diagnostics.advance(consumed);
+    }
+
     pub(crate) fn warn_zebra_compat_once(&mut self) {
         self.options.warn_zebra_compat_once();
     }
@@ -523,6 +778,7 @@ impl<R> BgpkitParser<R> {
             options: self.options,
             text_dump_iter: self.text_dump_iter,
             elem_view_state: self.elem_view_state,
+            diagnostics: self.diagnostics,
         }
     }
 
@@ -536,6 +792,7 @@ impl<R> BgpkitParser<R> {
             options,
             text_dump_iter: self.text_dump_iter,
             elem_view_state: self.elem_view_state,
+            diagnostics: self.diagnostics,
         }
     }
 
@@ -616,6 +873,7 @@ impl<R> BgpkitParser<R> {
             options: self.options,
             text_dump_iter: self.text_dump_iter,
             elem_view_state: self.elem_view_state,
+            diagnostics: self.diagnostics,
         })
     }
 
