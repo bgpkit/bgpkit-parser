@@ -509,7 +509,8 @@ Options:
   -e, --elems-count              Count BGP elems
   -r, --records-count            Count MRT records
       --recover                  Recover after damaged MRT framing and report skipped byte ranges on stderr
-      --diagnostics-json <PATH>  Write MRT parse diagnostics (warnings and errors) as JSON Lines
+      --diagnostics-json <PATH>   Write MRT parse diagnostics (warnings and errors) as JSON Lines
+      --diagnostics-stats <PATH>  Write aggregated MRT diagnostic statistics as JSON Lines
   -o, --origin-asn <ORIGIN_ASN>  Filter by origin AS Number
   -f, --filter <FILTERS>         Generic filter expression (key=value or key!=value)
   -p, --prefix <PREFIX>          Filter by network prefix
@@ -565,6 +566,14 @@ bgpkit-parser --recover -e damaged-updates.gz
 bgpkit-parser updates.mrt.gz --diagnostics-json diagnostics.jsonl
 # filter one severity with jq
 jq -c 'select(.severity == "warning") | {record_index, code, message, byte_offset}' diagnostics.jsonl
+```
+
+#### Export aggregated per-peer diagnostic statistics
+```bash
+bgpkit-parser updates.mrt.gz --diagnostics-stats stats.jsonl
+# stats.jsonl has kind=total/warning/error rows with peer_asn, peer_ip,
+# unit (update/open/notification/rib_entry), code, action, warnings,
+# affected, and total; RIB entries resolve peer_index via PeerIndexTable.
 ```
 
 #### Cache remote files for faster repeated access

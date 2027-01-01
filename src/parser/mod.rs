@@ -5,8 +5,9 @@ parser module maintains the main logic for processing BGP and MRT messages.
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
-use crate::models::{BgpElem, MrtRecord};
+use crate::models::{BgpElem, MrtMessage, MrtRecord, Peer, TableDumpV2Message};
 use log::{debug, error, warn};
+use std::collections::HashMap;
 use std::io::{BufReader, Cursor, Read};
 use std::sync::Arc;
 pub use text_dump::{detect_text_dump, infer_timestamp_from_path, TextDumpElemIterator};
@@ -57,6 +58,7 @@ pub(crate) struct DiagnosticState {
     pub(crate) record_index: u64,
     pub(crate) stream_offset: u64,
     pub(crate) warned_unsupported: bool,
+    peer_table: HashMap<u16, Peer>,
 }
 
 impl DiagnosticState {
@@ -67,12 +69,66 @@ impl DiagnosticState {
             record_index: 0,
             stream_offset: 0,
             warned_unsupported: false,
+            peer_table: HashMap::new(),
         }
     }
 
     pub(crate) fn advance(&mut self, consumed: u64) {
         self.record_index = self.record_index.saturating_add(1);
         self.stream_offset = self.stream_offset.saturating_add(consumed);
+    }
+
+    /// Track TABLE_DUMP_V2 peer tables so RIB entry diagnostics can resolve
+    /// peer_index to peer ASN/IP. One parser consumes one MRT source.
+    pub(crate) fn observe_record(&mut self, record: &MrtRecord) {
+        if let MrtMessage::TableDumpV2Message(TableDumpV2Message::PeerIndexTable(table)) =
+            &record.message
+        {
+            self.peer_table = table.id_peer_map.clone();
+        }
+    }
+
+    pub(crate) fn build_record_diagnostics(
+        &self,
+        record: &MrtRecord,
+        header: &crate::models::CommonHeader,
+        body: &[u8],
+    ) -> Vec<iters::ParserDiagnostic> {
+        let occurrences =
+            iters::collect_record_diagnostics_occurrences(record, header, body, &self.peer_table);
+        let file = self.source_label.clone();
+        occurrences
+            .into_iter()
+            .map(|occurrence| iters::ParserDiagnostic {
+                severity: iters::DiagnosticSeverity::Warning,
+                code: occurrence.warning.code(),
+                message: occurrence.warning.to_string(),
+                file: file.clone(),
+                record_index: self.record_index,
+                record_offset: self.stream_offset,
+                byte_offset: self.stream_offset,
+                byte_length: None,
+                timestamp: Some(header.timestamp),
+                record_type: Some(header.entry_type as u16),
+                record_subtype: Some(header.entry_subtype),
+                peer_asn: occurrence.peer_asn,
+                peer_ip: occurrence.peer_ip,
+                peer_index: occurrence.peer_index,
+                entry_index: occurrence.entry_index,
+                prefix: occurrence.prefix,
+                message_type: occurrence.message_type,
+                details: Some(iters::DiagnosticDetails::Validation {
+                    action: occurrence.warning.action(),
+                    warning: occurrence.warning,
+                }),
+            })
+            .collect()
+    }
+
+    pub(crate) fn emit_record(&self, record: &MrtRecord, diagnostics: &[iters::ParserDiagnostic]) {
+        if let Some(sink) = self.sink.as_ref() {
+            sink.emit_record(record, diagnostics);
+        }
     }
 
     pub(crate) fn emit_error(
@@ -102,45 +158,15 @@ impl DiagnosticState {
             timestamp: header.map(|h| h.timestamp),
             record_type: header.map(|h| h.entry_type as u16),
             record_subtype: header.map(|h| h.entry_subtype),
+            peer_asn: None,
+            peer_ip: None,
+            peer_index: None,
+            entry_index: None,
+            prefix: None,
+            message_type: None,
             details: None,
         };
         sink.emit(&diagnostic);
-    }
-
-    pub(crate) fn emit_spanned_warnings(
-        &self,
-        warnings: &[crate::models::SpannedWarning],
-        header: &crate::models::CommonHeader,
-        record_offset: u64,
-    ) {
-        let Some(sink) = self.sink.as_ref() else {
-            return;
-        };
-        if !sink.accepts(iters::DiagnosticSeverity::Warning) {
-            return;
-        }
-        let file = self.source_label.clone();
-        for spanned in warnings {
-            let byte_offset = record_offset.saturating_add(u64::from(spanned.span.offset));
-            let diagnostic = iters::ParserDiagnostic {
-                severity: iters::DiagnosticSeverity::Warning,
-                code: spanned.warning.code(),
-                message: spanned.warning.to_string(),
-                file: file.clone(),
-                record_index: self.record_index,
-                record_offset,
-                byte_offset,
-                byte_length: Some(spanned.span.length),
-                timestamp: Some(header.timestamp),
-                record_type: Some(header.entry_type as u16),
-                record_subtype: Some(header.entry_subtype),
-                details: Some(iters::DiagnosticDetails::Validation {
-                    action: spanned.warning.action(),
-                    warning: spanned.warning.clone(),
-                }),
-            };
-            sink.emit(&diagnostic);
-        }
     }
 
     pub(crate) fn emit_warnings(
@@ -150,49 +176,28 @@ impl DiagnosticState {
         body: &[u8],
         record_offset: u64,
     ) {
-        if !self
-            .sink
-            .as_ref()
-            .is_some_and(|sink| sink.accepts(iters::DiagnosticSeverity::Warning))
-        {
-            return;
-        }
-        let warnings = iters::record_validation_warnings_with_body(record, header, body);
-        self.emit_warning_values(&warnings, header, record_offset);
-    }
-
-    pub(crate) fn emit_warning_values(
-        &self,
-        warnings: &[crate::error::BgpValidationWarning],
-        header: &crate::models::CommonHeader,
-        record_offset: u64,
-    ) {
         let Some(sink) = self.sink.as_ref() else {
             return;
         };
         if !sink.accepts(iters::DiagnosticSeverity::Warning) {
             return;
         }
-        let file = self.source_label.clone();
-        for warning in warnings {
-            let diagnostic = iters::ParserDiagnostic {
-                severity: iters::DiagnosticSeverity::Warning,
-                code: warning.code(),
-                message: warning.to_string(),
-                file: file.clone(),
-                record_index: self.record_index,
-                record_offset,
-                byte_offset: record_offset,
-                byte_length: None,
-                timestamp: Some(header.timestamp),
-                record_type: Some(header.entry_type as u16),
-                record_subtype: Some(header.entry_subtype),
-                details: Some(iters::DiagnosticDetails::Validation {
-                    action: warning.action(),
-                    warning: warning.clone(),
-                }),
-            };
-            sink.emit(&diagnostic);
+        let diagnostics = self.build_record_diagnostics(record, header, body);
+        // `record_offset` equals stream_offset at the record boundary; use the
+        // explicit argument so callers that captured it before state changes
+        // still pin the diagnostic to this record.
+        if record_offset != self.stream_offset {
+            let diagnostics = diagnostics
+                .into_iter()
+                .map(|mut diagnostic| {
+                    diagnostic.record_offset = record_offset;
+                    diagnostic.byte_offset = record_offset;
+                    diagnostic
+                })
+                .collect::<Vec<_>>();
+            sink.emit_record(record, &diagnostics);
+        } else {
+            sink.emit_record(record, &diagnostics);
         }
     }
 }
@@ -458,6 +463,7 @@ impl<R: Read> BgpkitParser<R> {
             }
         }
         let (record, used_zebra_compat, consumed) = parsed?;
+        self.diagnostics.observe_record(&record);
         self.diagnostics.advance(consumed as u64);
         if used_zebra_compat {
             self.warn_zebra_compat_once();
@@ -496,6 +502,7 @@ impl<R: Read> BgpkitParser<R> {
         let consumed = (raw.header_bytes.len() + raw.message_bytes.len()) as u64;
         match raw.clone().parse() {
             Ok(record) => {
+                self.diagnostics.observe_record(&record);
                 self.emit_diagnostic_warnings(&record, &header, &raw.message_bytes, record_start);
                 self.advance_diagnostics_consumed(consumed);
                 self.elem_view_state.advanced = true;
@@ -582,10 +589,12 @@ impl<R: Read> BgpkitParser<R> {
                 if used_zebra_compat {
                     self.warn_zebra_compat_once();
                 }
-                Ok(MrtRecord {
+                let record = MrtRecord {
                     common_header: header,
                     message,
-                })
+                };
+                self.diagnostics.observe_record(&record);
+                Ok(record)
             }
             // A core dump must replay as MRT, so the header travels with the body.
             Err(error) => Err(ParserErrorWithBytes {

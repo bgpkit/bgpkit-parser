@@ -37,7 +37,7 @@ use std::net::Ipv4Addr;
 pub type BgpIdentifier = Ipv4Addr;
 
 #[allow(non_camel_case_types)]
-#[derive(Debug, TryFromPrimitive, IntoPrimitive, Copy, Clone, PartialEq, Hash)]
+#[derive(Debug, TryFromPrimitive, IntoPrimitive, Copy, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(u8)]
 pub enum BgpMessageType {

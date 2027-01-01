@@ -1,13 +1,15 @@
 //! MRT diagnostic export behavior: unified sink, offsets, filters, errors,
 //! diagnostic iterator parity, and the CLI JSONL writer.
 
-use bgpkit_parser::error::BgpValidationWarning;
+use bgpkit_parser::error::{BgpValidationWarning, ValidationAction};
 use bgpkit_parser::models::*;
 use bgpkit_parser::{
-    BgpkitParser, DiagnosticSeverity, DiagnosticSink, ParserDiagnostic, ParserError,
+    BgpkitParser, DiagnosticSeverity, DiagnosticSink, DiagnosticStats, DiagnosticUnit,
+    ParserDiagnostic, ParserError,
 };
 use bytes::Bytes;
 use std::io::Cursor;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 
 fn build_update(attrs: &[u8], announced: &[u8]) -> Bytes {
@@ -359,6 +361,204 @@ fn lean_diagnostic_iterator_emits_once_to_sink() {
     assert!(diagnostics[0].byte_length.is_none());
 }
 
+fn rib_afi_warning_wire() -> Vec<u8> {
+    let mut peer_table = PeerIndexTable::default();
+    peer_table
+        .add_peer(Peer::new(
+            Ipv4Addr::new(192, 0, 2, 1),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            Asn::new_32bit(64501),
+        ))
+        .unwrap();
+    let mut wire = MrtRecord {
+        common_header: CommonHeader {
+            timestamp: 1_700_000_000,
+            microsecond_timestamp: None,
+            entry_type: EntryType::TABLE_DUMP_V2,
+            entry_subtype: TableDumpV2Type::PeerIndexTable as u16,
+            length: 0,
+        },
+        message: MrtMessage::TableDumpV2Message(TableDumpV2Message::PeerIndexTable(peer_table)),
+    }
+    .encode()
+    .unwrap()
+    .to_vec();
+    let attrs = as0_warning_attrs();
+    let mut body = Vec::new();
+    body.extend_from_slice(&1u32.to_be_bytes());
+    body.push(24);
+    body.extend_from_slice(&[203, 0, 113]);
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&1_700_000_000u32.to_be_bytes());
+    body.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+    body.extend_from_slice(&attrs);
+    let header = CommonHeader {
+        timestamp: 1_700_000_000,
+        microsecond_timestamp: None,
+        entry_type: EntryType::TABLE_DUMP_V2,
+        entry_subtype: TableDumpV2Type::RibIpv4Unicast as u16,
+        length: body.len() as u32,
+    };
+    wire.extend_from_slice(&header.encode());
+    wire.extend_from_slice(&body);
+    wire
+}
+
+#[test]
+fn rib_entry_diagnostics_carry_peer_and_entry_context() {
+    let wire = rib_afi_warning_wire();
+    let events: Vec<_> = BgpkitParser::from_reader(Cursor::new(wire.clone()))
+        .into_diagnostic_iter()
+        .collect();
+    let record_event = events.iter().find(|event| {
+        matches!(
+            event,
+            bgpkit_parser::DiagnosticEvent::Record { record, .. }
+                if matches!(
+                    record.message,
+                    MrtMessage::TableDumpV2Message(TableDumpV2Message::RibAfi(_))
+                )
+        )
+    });
+    let Some(bgpkit_parser::DiagnosticEvent::Record { diagnostics, .. }) = record_event else {
+        panic!("missing RIB record event");
+    };
+    assert_eq!(diagnostics.len(), 1);
+    let diagnostic = &diagnostics[0];
+    assert_eq!(diagnostic.peer_asn, Some(64501));
+    assert_eq!(diagnostic.peer_ip, Some("198.51.100.1".parse().unwrap()));
+    assert_eq!(diagnostic.peer_index, Some(0));
+    assert_eq!(diagnostic.entry_index, Some(0));
+    assert_eq!(diagnostic.prefix.unwrap().to_string(), "203.0.113.0/24");
+    assert_eq!(diagnostic.code, "as_path_contains_as0");
+
+    let stats = Arc::new(DiagnosticStats::new(Some("rib.mrt".to_string())));
+    let parser = BgpkitParser::from_reader(Cursor::new(wire)).with_diagnostic_sink(stats.clone());
+    assert_eq!(parser.into_record_iter().count(), 2);
+    let rows = stats.rows();
+    assert!(rows.iter().any(|row| matches!(
+        row,
+        bgpkit_parser::DiagnosticStatRow::Total {
+            unit: DiagnosticUnit::RibEntry,
+            peer_asn: Some(64501),
+            peer_ip: Some(_),
+            total: 1,
+            ..
+        }
+    )));
+    assert!(rows.iter().any(|row| matches!(
+        row,
+        bgpkit_parser::DiagnosticStatRow::Warning {
+            unit: DiagnosticUnit::RibEntry,
+            peer_asn: Some(64501),
+            code: "as_path_contains_as0",
+            warnings: 1,
+            affected: 1,
+            total: 1,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn diagnostic_event_exposes_peer_context_for_updates() {
+    let input = prefixed_warning_record(1_700_000_000, 113);
+    let events: Vec<_> = BgpkitParser::from_reader(Cursor::new(input))
+        .into_diagnostic_iter()
+        .collect();
+    let bgpkit_parser::DiagnosticEvent::Record {
+        diagnostics,
+        warnings,
+        ..
+    } = &events[0]
+    else {
+        panic!("expected record event");
+    };
+    assert_eq!(diagnostics.len(), warnings.len());
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(diagnostics[0].peer_asn, Some(64496));
+    assert_eq!(diagnostics[0].peer_ip, Some("192.0.2.1".parse().unwrap()));
+    assert_eq!(diagnostics[0].message_type, Some(BgpMessageType::UPDATE));
+    assert_eq!(diagnostics[0].record_index, 0);
+}
+
+#[test]
+fn stats_sink_counts_update_warnings_per_peer() {
+    let input = {
+        let mut bytes = prefixed_warning_record(1_700_000_000, 113);
+        bytes.extend_from_slice(&clean_record(1_700_000_001, 114));
+        bytes
+    };
+    let stats = Arc::new(DiagnosticStats::new(Some("updates.mrt".to_string())));
+    let parser = BgpkitParser::from_reader(Cursor::new(input)).with_diagnostic_sink(stats.clone());
+    assert_eq!(parser.into_record_iter().count(), 2);
+    let rows = stats.rows();
+    let total = rows.iter().find_map(|row| match row {
+        bgpkit_parser::DiagnosticStatRow::Total {
+            unit: DiagnosticUnit::Update,
+            peer_asn,
+            total,
+            ..
+        } if *peer_asn == Some(64496) => Some(*total),
+        _ => None,
+    });
+    assert_eq!(total, Some(2));
+    let warning = rows.iter().find_map(|row| match row {
+        bgpkit_parser::DiagnosticStatRow::Warning {
+            unit: DiagnosticUnit::Update,
+            peer_asn,
+            code,
+            action,
+            warnings,
+            affected,
+            total,
+            ..
+        } if *peer_asn == Some(64496) && *code == "as_path_contains_as0" => {
+            Some((*action, *warnings, *affected, *total))
+        }
+        _ => None,
+    });
+    assert_eq!(warning, Some((ValidationAction::TreatAsWithdraw, 1, 1, 2)));
+}
+
+#[test]
+fn stats_sink_counts_rib_entries_per_resolved_peer() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/routeviews/bview.slice.gz");
+    if !fixture.exists() {
+        return;
+    }
+    let stats = Arc::new(DiagnosticStats::new(Some("bview.slice.gz".to_string())));
+    let parser = BgpkitParser::new(fixture.to_str().unwrap())
+        .unwrap()
+        .with_diagnostic_sink(stats.clone());
+    let records = parser.into_record_iter().count();
+    assert!(records > 0);
+    let rows = stats.rows();
+    let rib_total: u64 = rows
+        .iter()
+        .filter_map(|row| match row {
+            bgpkit_parser::DiagnosticStatRow::Total {
+                unit: DiagnosticUnit::RibEntry,
+                total,
+                ..
+            } => Some(*total),
+            _ => None,
+        })
+        .sum();
+    assert!(rib_total > 0);
+    assert!(rows.iter().any(|row| matches!(
+        row,
+        bgpkit_parser::DiagnosticStatRow::Total {
+            unit: DiagnosticUnit::RibEntry,
+            peer_asn: Some(_),
+            peer_ip: Some(_),
+            ..
+        }
+    )));
+}
+
 #[test]
 fn parser_error_codes_are_stable() {
     assert_eq!(
@@ -437,6 +637,58 @@ fn parser_error_codes_are_stable() {
     );
     assert_eq!(DiagnosticSeverity::Warning.to_string(), "warning");
     assert_eq!(DiagnosticSeverity::Error.to_string(), "error");
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_diagnostics_stats_writes_normalized_rows() {
+    let unique = format!(
+        "bgpkit-parser-stats-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("input.mrt");
+    let stats = dir.join("stats.jsonl");
+    let raw = dir.join("diagnostics.jsonl");
+    let bytes = {
+        let mut bytes = prefixed_warning_record(1_700_000_000, 113);
+        bytes.extend_from_slice(&clean_record(1_700_000_001, 114));
+        bytes
+    };
+    std::fs::write(&input, &bytes).unwrap();
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_bgpkit-parser"))
+        .args([
+            input.to_str().unwrap(),
+            "--records-count",
+            "--diagnostics-stats",
+            stats.to_str().unwrap(),
+            "--diagnostics-json",
+            raw.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&stats)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(rows.iter().any(|row| row["kind"] == "total"
+        && row["unit"] == "update"
+        && row["peer_asn"] == 64496
+        && row["total"] == 2));
+    assert!(rows.iter().any(|row| row["kind"] == "warning"
+        && row["code"] == "as_path_contains_as0"
+        && row["warnings"] == 1
+        && row["affected"] == 1));
+    let raw_lines = std::fs::read_to_string(&raw).unwrap().lines().count();
+    assert_eq!(raw_lines, 1);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(feature = "cli")]

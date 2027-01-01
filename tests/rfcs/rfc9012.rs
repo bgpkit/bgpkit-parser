@@ -1342,6 +1342,7 @@ fn rfc9012_3_3_2_27_diagnostic_iterator_reports_tunnel_finding_and_keeps_raw() {
             record,
             raw,
             warnings,
+            ..
         } => {
             let tunnel_warning = warnings
                 .iter()

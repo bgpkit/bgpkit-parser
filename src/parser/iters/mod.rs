@@ -28,11 +28,12 @@ mod update;
 
 // Re-export all iterator types for convenience
 pub use default::{ElemIterator, RecordIterator};
+pub(crate) use diagnostic::collect_record_diagnostics_occurrences;
 pub use diagnostic::{
     record_validation_warnings, record_validation_warnings_with_body,
     record_validation_warnings_with_raw, span_record_warnings, DiagnosticDetails, DiagnosticEvent,
-    DiagnosticIterator, DiagnosticSeverity, DiagnosticSink, DissectedDiagnosticEvent,
-    DissectingDiagnosticIterator, ParserDiagnostic,
+    DiagnosticIterator, DiagnosticSeverity, DiagnosticSink, DiagnosticStatRow, DiagnosticStats,
+    DiagnosticUnit, DissectedDiagnosticEvent, DissectingDiagnosticIterator, ParserDiagnostic,
 };
 pub use elem_ref::{
     AsPathIter, AsPathView, AsnsIter, AsnsView, CommunitiesIter, CommunitiesView, ElemRef,
@@ -143,6 +144,7 @@ fn next_fallible_record_with_diagnostics<R: Read>(
     let consumed = (raw_record.header_bytes.len() + raw_record.message_bytes.len()) as u64;
     match raw_record.clone().parse() {
         Ok(record) => {
+            parser.diagnostics.observe_record(&record);
             parser.emit_diagnostic_warnings(
                 &record,
                 &header,
@@ -585,7 +587,7 @@ impl<R> BgpkitParser<R> {
     ///
     /// for event in BgpkitParser::new("updates.mrt")?.into_diagnostic_iter() {
     ///     match event {
-    ///         DiagnosticEvent::Record { record, raw, warnings } => {
+    ///         DiagnosticEvent::Record { record, raw, warnings, .. } => {
     ///             if warnings.is_empty() {
     ///                 println!("{record}");
     ///             } else {
