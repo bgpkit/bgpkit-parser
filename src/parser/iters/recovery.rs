@@ -198,10 +198,12 @@ impl<R: Read> Iterator for RecoveringRecordIterator<R> {
         }
         if let Some(message) = self.unsupported_input.take() {
             self.finished = true;
+            let error = ParserError::Unsupported(message);
+            self.diagnostics.emit_error(&error, None, 0);
             return Some(Err(RecoveryError {
                 offset: 0,
                 scanned_bytes: 0,
-                error: ParserErrorWithBytes::from(ParserError::Unsupported(message)),
+                error: ParserErrorWithBytes::from(error),
             }));
         }
 
@@ -317,10 +319,13 @@ impl<R: Read> RecoveringRecordIterator<R> {
                 Ok(None) => {}
                 Err(io_error) => {
                     self.finished = true;
+                    let scan_position = window.position();
+                    let error = ParserError::IoError(io_error);
+                    self.diagnostics.emit_error(&error, None, scan_position);
                     return Some(Err(RecoveryError {
                         offset: record_start,
-                        scanned_bytes: 0,
-                        error: ParserErrorWithBytes::from(ParserError::IoError(io_error)),
+                        scanned_bytes: scan_position.saturating_sub(record_start),
+                        error: ParserErrorWithBytes::from(error),
                     }));
                 }
             }

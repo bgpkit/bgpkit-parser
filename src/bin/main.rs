@@ -255,6 +255,20 @@ fn canonical_output_path(path: &Path) -> PathBuf {
     }
 }
 
+fn same_file(left: &Path, right: &Path) -> bool {
+    if canonical_output_path(left) == canonical_output_path(right) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(left), Ok(right)) = (std::fs::metadata(left), std::fs::metadata(right)) {
+            return left.dev() == right.dev() && left.ino() == right.ino();
+        }
+    }
+    false
+}
+
 fn main() {
     let opts: Opts = Opts::parse();
 
@@ -382,7 +396,7 @@ fn main() {
     }
 
     let diagnostics_sink = if let Some(path) = opts.diagnostics_json.as_ref() {
-        if canonical_output_path(path) == canonical_output_path(&opts.file_path) {
+        if same_file(path, &opts.file_path) {
             eprintln!("Error: --diagnostics-json output must not overwrite the input file");
             std::process::exit(1);
         }

@@ -150,13 +150,29 @@ impl DiagnosticState {
         body: &[u8],
         record_offset: u64,
     ) {
+        if !self
+            .sink
+            .as_ref()
+            .is_some_and(|sink| sink.accepts(iters::DiagnosticSeverity::Warning))
+        {
+            return;
+        }
+        let warnings = iters::record_validation_warnings_with_body(record, header, body);
+        self.emit_warning_values(&warnings, header, record_offset);
+    }
+
+    pub(crate) fn emit_warning_values(
+        &self,
+        warnings: &[crate::error::BgpValidationWarning],
+        header: &crate::models::CommonHeader,
+        record_offset: u64,
+    ) {
         let Some(sink) = self.sink.as_ref() else {
             return;
         };
         if !sink.accepts(iters::DiagnosticSeverity::Warning) {
             return;
         }
-        let warnings = iters::record_validation_warnings_with_body(record, header, body);
         let file = self.source_label.clone();
         for warning in warnings {
             let diagnostic = iters::ParserDiagnostic {
@@ -173,7 +189,7 @@ impl DiagnosticState {
                 record_subtype: Some(header.entry_subtype),
                 details: Some(iters::DiagnosticDetails::Validation {
                     action: warning.action(),
-                    warning,
+                    warning: warning.clone(),
                 }),
             };
             sink.emit(&diagnostic);
@@ -430,15 +446,18 @@ impl<R: Read> BgpkitParser<R> {
         if self.has_diagnostic_sink() {
             return self.next_record_with_diagnostics();
         }
-        let parsed = mrt::mrt_record::parse_mrt_record_with_zebra_compat(&mut self.reader);
+        let parsed = mrt::mrt_record::parse_mrt_record_with_zebra_compat_consumed(&mut self.reader);
         if let Err(error) = &parsed {
             // A framing or body error can consume bytes before it fails; a later count would start
             // from the shifted position. EOF is the one case where nothing was consumed.
             if !matches!(error.error, ParserError::EofExpected) {
                 self.elem_view_state.advanced = true;
+                self.diagnostics
+                    .advance(error.bytes.as_ref().map_or(0, |bytes| bytes.len() as u64));
             }
         }
-        let (record, used_zebra_compat) = parsed?;
+        let (record, used_zebra_compat, consumed) = parsed?;
+        self.diagnostics.advance(consumed as u64);
         if used_zebra_compat {
             self.warn_zebra_compat_once();
         }

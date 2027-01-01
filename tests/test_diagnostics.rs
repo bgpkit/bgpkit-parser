@@ -297,6 +297,37 @@ fn diagnostic_iterator_dissection_emits_spans_once() {
 }
 
 #[test]
+fn midstream_sink_uses_true_record_index_and_offset() {
+    let first = clean_record(1_700_000_000, 113);
+    let first_len = first.len() as u64;
+    let mut input = first;
+    input.extend_from_slice(&prefixed_warning_record(1_700_000_001, 114));
+    let mut parser = BgpkitParser::from_reader(Cursor::new(input));
+    assert!(parser.next_record().is_ok());
+    let sink = CollectSink::new();
+    parser.set_diagnostic_sink(Some(sink.clone()));
+    assert!(parser.next_record().is_ok());
+    let diagnostics = sink.items();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].record_index, 1);
+    assert_eq!(diagnostics[0].record_offset, first_len);
+}
+
+#[test]
+fn sink_disables_borrowed_counting_paths_without_consuming_records() {
+    let input = clean_record(1_700_000_000, 113);
+    let sink = CollectSink::new();
+    let mut parser =
+        BgpkitParser::from_reader(Cursor::new(input)).with_diagnostic_sink(sink.clone());
+    assert!(parser.count_elems().is_none());
+    assert!(parser.next_record_elems().is_none());
+    // next_record_elems refused before reading, so the first record remains.
+    let record = parser.next_record().unwrap();
+    assert_eq!(record.common_header.timestamp, 1_700_000_000);
+    assert!(sink.items().is_empty());
+}
+
+#[test]
 fn parser_error_codes_are_stable() {
     assert_eq!(
         ParserError::IoError(std::io::Error::new(
@@ -324,6 +355,7 @@ fn parser_error_codes_are_stable() {
     assert_eq!(ParserError::InvalidPrefix.code(), "invalid_prefix");
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn cli_diagnostics_json_writes_a_single_leveled_stream() {
     let unique = format!(
@@ -371,6 +403,7 @@ fn cli_diagnostics_json_writes_a_single_leveled_stream() {
     for extra in [
         vec!["--hex", "--format", "json"],
         vec!["--records-count", "--recover"],
+        vec!["--elems-count"],
     ] {
         let path = dir.join(format!(
             "diagnostics-{}.jsonl",
@@ -410,5 +443,23 @@ fn cli_diagnostics_json_writes_a_single_leveled_stream() {
         .unwrap();
     assert!(!status.success());
     assert_eq!(std::fs::read(&input).unwrap(), bytes);
+
+    // On Unix a hard link is a distinct path to the same inode: it must be
+    // rejected as well, without truncating the input.
+    #[cfg(unix)]
+    {
+        let link = dir.join("hardlink.mrt");
+        std::fs::hard_link(&input, &link).unwrap();
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_bgpkit-parser"))
+            .args([
+                input.to_str().unwrap(),
+                "--diagnostics-json",
+                link.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        assert_eq!(std::fs::read(&input).unwrap(), bytes);
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

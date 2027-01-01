@@ -206,11 +206,10 @@ impl<R: Read> DiagnosticIterator<R> {
 
     fn emit_event_diagnostics(&mut self, event: &DiagnosticEvent, record_offset: u64) {
         match event {
-            DiagnosticEvent::Record { record, raw, .. } => {
-                self.parser.diagnostics.emit_warnings(
-                    record,
+            DiagnosticEvent::Record { raw, warnings, .. } => {
+                self.parser.diagnostics.emit_warning_values(
+                    warnings,
                     &raw.common_header,
-                    &raw.message_bytes,
                     record_offset,
                 );
                 self.parser
